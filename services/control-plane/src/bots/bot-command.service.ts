@@ -556,8 +556,8 @@ export class BotCommandService {
       refId: input.eventId,
       dedupeKey: `reply:${input.dedupKey}:${tag}`,
       replyToMessageId: context.replyToMessageId,
-      identityId: context.authorization.identity.id,
-      chatId: context.authorization.chat.id,
+      identityId: context.authorization.identity.id || null,
+      chatId: context.authorization.chat.id || null,
       authorizationMode: "reply",
     });
   }

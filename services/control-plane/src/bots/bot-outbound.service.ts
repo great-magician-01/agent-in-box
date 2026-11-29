@@ -241,6 +241,9 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
     if (row.authorization_mode !== "local") {
       const authorized = await this.authorizationStillValid(row);
       if (!authorized) {
+        this.logger.warn(
+          `Bot outbound ${row.id} dropped: identity or chat authorization was revoked`,
+        );
         await this.failClaimed(row.id, "机器人身份或群聊授权已被撤销");
         return false;
       }
@@ -295,24 +298,35 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
     conversation_id: string;
     identity_id: string | null;
     chat_id: string | null;
+    authorization_mode: string;
   }): Promise<boolean> {
-    if (!row.identity_id || !row.chat_id) return false;
+    if (!row.chat_id) return false;
     const [identity, chat] = await Promise.all([
-      this.db
-        .selectFrom("bot_identities")
-        .select(["id", "bound"])
-        .where("id", "=", row.identity_id)
-        .where("platform", "=", row.platform)
-        .executeTakeFirst(),
+      row.identity_id
+        ? this.db
+            .selectFrom("bot_identities")
+            .select(["id", "bound"])
+            .where("id", "=", row.identity_id)
+            .where("platform", "=", row.platform)
+            .executeTakeFirst()
+        : Promise.resolve({ id: "", bound: 1 }),
       this.db
         .selectFrom("bot_chats")
-        .select(["id", "allowed"])
+        .select(["id", "allowed", "kind"])
         .where("id", "=", row.chat_id)
         .where("platform", "=", row.platform)
         .where("conversation_id", "=", row.conversation_id)
         .executeTakeFirst(),
     ]);
-    return Boolean(identity?.bound && chat?.allowed);
+    if (!identity || !chat) return false;
+    // A reply answers an inbound event the user just sent (for example the
+    // /bind prompt before the identity is bound, which has no persisted
+    // identity id yet). Deleting the chat still revokes it; proactive session
+    // notifications additionally require a bound identity and allowed chat.
+    if (row.authorization_mode === "reply") {
+      return chat.kind === "p2p" || chat.allowed === 1;
+    }
+    return Boolean(row.identity_id && identity.bound && chat.allowed);
   }
 
   private async failClaimed(id: string, error: string): Promise<void> {

@@ -88,10 +88,9 @@ $vncSecretFile = [IO.Path]::Combine([IO.Path]::GetTempPath(), "aib-vnc-$([Guid]:
 $vncPasswordBytes = New-Object byte[] 32
 [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($vncPasswordBytes)
 [IO.File]::WriteAllText($vncSecretFile, [Convert]::ToBase64String($vncPasswordBytes))
-try {
-    # 127.0.0.2 is the host alias other SLIRP guests cannot reach through
-    # 10.0.2.2. The build console also requires the per-build password secret.
-    $arguments = @(
+# 127.0.0.2 is the host alias other SLIRP guests cannot reach through 10.0.2.2.
+# The build console also requires the per-build password secret.
+$arguments = @(
         "-name", "agent-in-box-windows-build",
         "-machine", "q35",
         "-accel", "whpx,kernel-irqchip=off",
@@ -122,7 +121,7 @@ if ($VirtioIso) {
 }
 
 $argumentLine = ($arguments | ForEach-Object { Quote-Argument $_ }) -join " "
-Write-Host "Starting Windows unattended installation. VNC: 127.0.0.1:$VncDisplay"
+Write-Host "Starting Windows unattended installation. VNC: 127.0.0.2:$VncDisplay (password is per-build)"
 Write-Host "This is a build-only vvfat provisioning medium; do not use it for production VMs."
 $process = $null
 try {

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type {
   DesktopUpdateRollbackView,
   DesktopUpdateState,
@@ -484,10 +485,36 @@ interface RollbackManifest {
   entries: Record<string, RollbackEntryDigest>;
 }
 
+async function streamFileIntoHash(
+  file: string,
+  hasher: ReturnType<typeof createHash>,
+): Promise<number> {
+  let bytes = 0;
+  for await (const chunk of fs.createReadStream(file)) {
+    const data = chunk as Buffer;
+    hasher.update(data);
+    bytes += data.length;
+  }
+  return bytes;
+}
+
 async function hashTree(root: string): Promise<RollbackEntryDigest> {
   const hasher = createHash("sha256");
   let files = 0;
   let bytes = 0;
+  const hashFile = async (file: string, name: string, sizeBytes: number): Promise<void> => {
+    // Length-prefixed path and size keep the digest unambiguous. Stream the
+    // contents so large runtime assets never need to fit in memory at once.
+    hasher.update(`${Buffer.byteLength(name)}:`);
+    hasher.update(name);
+    hasher.update(`:${sizeBytes}:`);
+    const streamed = await streamFileIntoHash(file, hasher);
+    if (streamed !== sizeBytes) {
+      throw new Error(`回滚资源在哈希期间发生变化：${name}`);
+    }
+    files += 1;
+    bytes += streamed;
+  };
   const walk = async (directory: string, relative: string): Promise<void> => {
     const entries = await fs.promises.readdir(directory, { withFileTypes: true });
     entries.sort((left, right) => left.name.localeCompare(right.name));
@@ -504,25 +531,23 @@ async function hashTree(root: string): Promise<RollbackEntryDigest> {
       if (!entry.isFile()) {
         throw new Error(`回滚资源包含非普通文件，已拒绝：${name}`);
       }
-      const data = await fs.promises.readFile(absolute);
-      // Length-prefixed path and size keep the digest unambiguous.
-      hasher.update(`${Buffer.byteLength(name)}:`);
-      hasher.update(name);
-      hasher.update(`:${data.length}:`);
-      hasher.update(data);
-      files += 1;
-      bytes += data.length;
+      const info = await fs.promises.stat(absolute);
+      await hashFile(absolute, name, info.size);
     }
   };
   const stats = await fs.promises.stat(root);
   if (stats.isDirectory()) {
     await walk(root, "");
   } else if (stats.isFile()) {
-    const data = await fs.promises.readFile(root);
-    hasher.update(`${path.basename(root)}:${data.length}:`);
-    hasher.update(data);
+    const name = path.basename(root);
+    // Keep the historical single-file digest framing unchanged.
+    hasher.update(`${name}:${stats.size}:`);
+    const streamed = await streamFileIntoHash(root, hasher);
+    if (streamed !== stats.size) {
+      throw new Error(`回滚资源在哈希期间发生变化：${name}`);
+    }
     files = 1;
-    bytes = data.length;
+    bytes = streamed;
   }
   return { files, bytes, sha256: hasher.digest("hex") };
 }
@@ -665,95 +690,251 @@ export async function restoreRollbackSnapshot(input: {
   }
 }
 
+const DATABASE_BACKUP_MANIFEST = "manifest.json";
+const DATABASE_BACKUP_SUFFIXES = ["", "-wal", "-shm"] as const;
+type DatabaseBackupSuffix = (typeof DATABASE_BACKUP_SUFFIXES)[number];
+type DatabaseBackupFileName = `agent-in-box.sqlite${DatabaseBackupSuffix}`;
+
+interface DatabaseBackupFileDigest {
+  sizeBytes: number;
+  sha256: string;
+}
+
+interface DatabaseBackupManifest {
+  version: 1;
+  createdAt: string;
+  appVersion: string;
+  files: Partial<Record<DatabaseBackupFileName, DatabaseBackupFileDigest>>;
+}
+
+function databaseBackupFileName(suffix: DatabaseBackupSuffix): DatabaseBackupFileName {
+  return `agent-in-box.sqlite${suffix}`;
+}
+
+async function digestDatabaseFile(file: string): Promise<DatabaseBackupFileDigest> {
+  const info = await fs.promises.lstat(file).catch(() => null);
+  if (!info?.isFile() || info.isSymbolicLink()) {
+    throw new Error(`数据库备份不存在或不是普通文件：${file}`);
+  }
+  const hasher = createHash("sha256");
+  const sizeBytes = await streamFileIntoHash(file, hasher);
+  return { sizeBytes, sha256: hasher.digest("hex") };
+}
+
+function verifySqliteIntegrity(databasePath: string): void {
+  const database = new DatabaseSync(databasePath, { readOnly: true });
+  try {
+    const rows = database.prepare("PRAGMA integrity_check").all() as Array<{
+      integrity_check?: unknown;
+    }>;
+    if (rows.length !== 1 || rows[0]?.integrity_check !== "ok") {
+      const detail = rows
+        .map((row) => String(row.integrity_check ?? "未知错误"))
+        .filter((value) => value !== "ok")
+        .join("; ");
+      throw new Error(`数据库完整性检查失败：${detail || "没有返回结果"}`);
+    }
+  } finally {
+    database.close();
+  }
+}
+
+async function readDatabaseBackupManifest(backupPath: string): Promise<DatabaseBackupManifest> {
+  const manifestPath = path.join(backupPath, DATABASE_BACKUP_MANIFEST);
+  const info = await fs.promises.lstat(manifestPath).catch(() => null);
+  if (
+    !info?.isFile() ||
+    info.isSymbolicLink() ||
+    info.size === 0 ||
+    info.size > MAX_MANIFEST_BYTES
+  ) {
+    throw new Error(`数据库备份 Manifest 不存在、过大或不是普通文件：${manifestPath}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await fs.promises.readFile(manifestPath, "utf8")) as unknown;
+  } catch {
+    throw new Error(`数据库备份 Manifest 不是有效 JSON：${manifestPath}`);
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error("数据库备份 Manifest 无效");
+  }
+  const candidate = parsed as Record<string, unknown>;
+  if (
+    candidate.version !== 1 ||
+    typeof candidate.createdAt !== "string" ||
+    candidate.createdAt.length === 0 ||
+    typeof candidate.appVersion !== "string" ||
+    candidate.appVersion.length === 0 ||
+    typeof candidate.files !== "object" ||
+    candidate.files === null ||
+    Array.isArray(candidate.files)
+  ) {
+    throw new Error("数据库备份 Manifest 缺少有效的版本或文件信息");
+  }
+  const files: DatabaseBackupManifest["files"] = {};
+  for (const [name, value] of Object.entries(candidate.files)) {
+    if (!DATABASE_BACKUP_SUFFIXES.some((suffix) => databaseBackupFileName(suffix) === name)) {
+      throw new Error(`数据库备份 Manifest 包含未知文件：${name}`);
+    }
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      throw new Error(`数据库备份 Manifest 文件信息无效：${name}`);
+    }
+    const digest = value as Record<string, unknown>;
+    if (
+      typeof digest.sizeBytes !== "number" ||
+      !Number.isSafeInteger(digest.sizeBytes) ||
+      digest.sizeBytes < 0 ||
+      (name === databaseBackupFileName("") && digest.sizeBytes === 0) ||
+      typeof digest.sha256 !== "string" ||
+      !SHA256_PATTERN.test(digest.sha256)
+    ) {
+      throw new Error(`数据库备份 Manifest 文件大小或 SHA-256 无效：${name}`);
+    }
+    files[name as DatabaseBackupFileName] = {
+      sizeBytes: digest.sizeBytes,
+      sha256: digest.sha256.toLowerCase(),
+    };
+  }
+  if (!files[databaseBackupFileName("")]) {
+    throw new Error("数据库备份 Manifest 缺少主数据库文件");
+  }
+  return {
+    version: 1,
+    createdAt: candidate.createdAt,
+    appVersion: candidate.appVersion,
+    files,
+  };
+}
+
+async function verifyDatabaseBackupFiles(
+  directory: string,
+  manifest: DatabaseBackupManifest,
+): Promise<void> {
+  for (const suffix of DATABASE_BACKUP_SUFFIXES) {
+    const name = databaseBackupFileName(suffix);
+    const expected = manifest.files[name];
+    if (!expected) continue;
+    const actual = await digestDatabaseFile(path.join(directory, name));
+    if (actual.sizeBytes !== expected.sizeBytes) {
+      throw new Error(`数据库备份文件大小校验失败：${name}`);
+    }
+    if (actual.sha256 !== expected.sha256) {
+      throw new Error(`数据库备份 SHA-256 校验失败：${name}`);
+    }
+  }
+}
+
 export async function backupDatabase(input: {
   databasePath: string;
   destination: string;
+  appVersion?: string;
 }): Promise<string> {
-  await fs.promises.mkdir(input.destination, { recursive: true, mode: 0o700 });
-  let copied = false;
-  for (const suffix of ["", "-wal", "-shm"]) {
-    const source = `${input.databasePath}${suffix}`;
-    if (!fs.existsSync(source)) continue;
-    await fs.promises.copyFile(
-      source,
-      path.join(input.destination, `agent-in-box.sqlite${suffix}`),
+  const sourceInfo = await fs.promises.lstat(input.databasePath).catch(() => null);
+  if (!sourceInfo?.isFile() || sourceInfo.isSymbolicLink() || sourceInfo.size === 0) {
+    throw new Error(`数据库文件不存在、为空或不是普通文件：${input.databasePath}`);
+  }
+  const parent = path.dirname(input.destination);
+  await fs.promises.mkdir(parent, { recursive: true, mode: 0o700 });
+  const staging = path.join(parent, `.${path.basename(input.destination)}.staging-${randomUUID()}`);
+  await fs.promises.mkdir(staging, { recursive: false, mode: 0o700 });
+  try {
+    for (const suffix of DATABASE_BACKUP_SUFFIXES) {
+      const source = `${input.databasePath}${suffix}`;
+      if (suffix !== "" && !fs.existsSync(source)) continue;
+      const info = await fs.promises.lstat(source);
+      if (!info.isFile() || info.isSymbolicLink()) {
+        throw new Error(`数据库备份源不是普通文件：${source}`);
+      }
+      await fs.promises.copyFile(source, path.join(staging, databaseBackupFileName(suffix)));
+    }
+
+    verifySqliteIntegrity(path.join(staging, databaseBackupFileName("")));
+    const files: DatabaseBackupManifest["files"] = {};
+    for (const suffix of DATABASE_BACKUP_SUFFIXES) {
+      const name = databaseBackupFileName(suffix);
+      const file = path.join(staging, name);
+      if (!fs.existsSync(file)) continue;
+      const digest = await digestDatabaseFile(file);
+      if (suffix === "" && digest.sizeBytes === 0) {
+        throw new Error("数据库备份的主数据库文件为空");
+      }
+      files[name] = digest;
+    }
+    const manifest: DatabaseBackupManifest = {
+      version: 1,
+      createdAt: new Date().toISOString(),
+      appVersion: input.appVersion ?? "unknown",
+      files,
+    };
+    await fs.promises.writeFile(
+      path.join(staging, DATABASE_BACKUP_MANIFEST),
+      JSON.stringify(manifest, null, 2),
+      { mode: 0o600 },
     );
-    copied = true;
+    await fs.promises.rename(staging, input.destination);
+    return input.destination;
+  } catch (error) {
+    await fs.promises.rm(staging, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
   }
-  if (!copied) {
-    throw new Error(`数据库文件不存在：${input.databasePath}`);
-  }
-  return input.destination;
 }
 
 export async function restoreDatabase(input: {
   backupPath: string;
   databasePath: string;
 }): Promise<void> {
-  const suffixes = ["", "-wal", "-shm"] as const;
-  const backupFile = path.join(input.backupPath, "agent-in-box.sqlite");
-  const backupInfo = await fs.promises.lstat(backupFile).catch(() => null);
-  if (!backupInfo?.isFile() || backupInfo.isSymbolicLink() || backupInfo.size === 0) {
-    throw new Error(`数据库备份不存在或不是普通文件：${backupFile}`);
-  }
-  for (const suffix of suffixes) {
-    const source = path.join(input.backupPath, `agent-in-box.sqlite${suffix}`);
-    if (!fs.existsSync(source)) continue;
-    const info = await fs.promises.lstat(source);
-    if (!info.isFile() || info.isSymbolicLink()) {
-      throw new Error(`数据库备份条目不是普通文件：${source}`);
-    }
-  }
+  const manifest = await readDatabaseBackupManifest(input.backupPath);
+  // Validate the source before creating any restore files or moving live data.
+  await verifyDatabaseBackupFiles(input.backupPath, manifest);
 
   const directory = path.dirname(input.databasePath);
   const staging = path.join(directory, `.restore-${randomUUID()}`);
   const recovery = path.join(directory, `.recovery-${randomUUID()}`);
   await fs.promises.mkdir(staging, { recursive: false, mode: 0o700 });
   try {
-    // Stage a complete restore set first. The live database is not touched
-    // until every backup file has been copied successfully.
-    for (const suffix of suffixes) {
-      const source = path.join(input.backupPath, `agent-in-box.sqlite${suffix}`);
-      if (!fs.existsSync(source)) continue;
-      await fs.promises.copyFile(source, path.join(staging, `agent-in-box.sqlite${suffix}`));
+    // Repeat every check on the staged copy. The live database remains
+    // untouched until the copy, hashes and SQLite contents are all valid.
+    for (const suffix of DATABASE_BACKUP_SUFFIXES) {
+      const name = databaseBackupFileName(suffix);
+      if (!manifest.files[name]) continue;
+      await fs.promises.copyFile(path.join(input.backupPath, name), path.join(staging, name));
     }
+    await verifyDatabaseBackupFiles(staging, manifest);
+    verifySqliteIntegrity(path.join(staging, databaseBackupFileName("")));
 
-    const movedAside: string[] = [];
+    const movedAside: DatabaseBackupSuffix[] = [];
+    const installed: DatabaseBackupSuffix[] = [];
     try {
-      for (const suffix of suffixes) {
+      for (const suffix of DATABASE_BACKUP_SUFFIXES) {
         const current = `${input.databasePath}${suffix}`;
         if (!fs.existsSync(current)) continue;
         await fs.promises.rename(current, `${recovery}${suffix}`);
         movedAside.push(suffix);
       }
-      const installed: string[] = [];
-      try {
-        for (const suffix of suffixes) {
-          const staged = path.join(staging, `agent-in-box.sqlite${suffix}`);
-          if (!fs.existsSync(staged)) continue;
-          await fs.promises.rename(staged, `${input.databasePath}${suffix}`);
-          installed.push(suffix);
-        }
-      } catch (error) {
-        // Revert a partially installed restore before reporting failure.
-        for (const suffix of installed) {
-          await fs.promises.rm(`${input.databasePath}${suffix}`, { force: true });
-        }
-        for (const suffix of movedAside) {
-          await fs.promises
-            .rename(`${recovery}${suffix}`, `${input.databasePath}${suffix}`)
-            .catch(() => undefined);
-        }
-        throw error;
-      }
-      // Success: the previous database is no longer needed.
-      for (const suffix of movedAside) {
-        await fs.promises.rm(`${recovery}${suffix}`, { force: true });
+      for (const suffix of DATABASE_BACKUP_SUFFIXES) {
+        const name = databaseBackupFileName(suffix);
+        if (!manifest.files[name]) continue;
+        await fs.promises.rename(path.join(staging, name), `${input.databasePath}${suffix}`);
+        installed.push(suffix);
       }
     } catch (error) {
-      // If we failed before touching the live files, recovery does not exist.
+      // Also handles a failure part-way through moving the live files aside.
+      for (const suffix of installed) {
+        await fs.promises.rm(`${input.databasePath}${suffix}`, { force: true });
+      }
+      for (const suffix of movedAside) {
+        await fs.promises
+          .rename(`${recovery}${suffix}`, `${input.databasePath}${suffix}`)
+          .catch(() => undefined);
+      }
       await fs.promises.rm(recovery, { force: true, recursive: true }).catch(() => undefined);
       throw error;
+    }
+    // Success: the previous database is no longer needed. Cleanup failures do
+    // not undo an otherwise complete restore.
+    for (const suffix of movedAside) {
+      await fs.promises.rm(`${recovery}${suffix}`, { force: true }).catch(() => undefined);
     }
   } finally {
     await fs.promises.rm(staging, { force: true, recursive: true }).catch(() => undefined);

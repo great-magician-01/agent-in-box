@@ -730,6 +730,7 @@ async function installUpdate(): Promise<void> {
       databaseBackupPath = await backupDatabase({
         databasePath,
         destination: path.join(updatesDirectory, "backups", stamp),
+        appVersion: app.getVersion(),
       });
     }
     resourcesBackupPath = path.join(updatesDirectory, "rollback", app.getVersion());

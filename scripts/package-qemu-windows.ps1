@@ -46,8 +46,9 @@ This archive is assembled from the MSYS2 UCRT64 package for local VM execution.
 # drift would otherwise publish an archive whose manifest version is a lie.
 $qemuVersionOutput = & (Join-Path $qemuRoot "bin\qemu-system-x86_64.exe") --version
 if ($LASTEXITCODE -ne 0) { throw "packaged qemu-system-x86_64 --version failed" }
-if ($qemuVersionOutput -notmatch [regex]::Escape("version $Version")) {
-  throw "QEMU version mismatch: expected $Version, got $qemuVersionOutput"
+$qemuVersionText = $qemuVersionOutput -join "`n"
+if ($qemuVersionText -notmatch [regex]::Escape("version $Version")) {
+  throw "QEMU version mismatch: expected $Version, got $qemuVersionText"
 }
 
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null

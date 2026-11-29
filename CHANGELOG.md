@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/great-magician-01/agent-in-box/compare/v0.1.1...v0.1.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* harden execution fencing, recovery, and security boundaries ([36a7971](https://github.com/great-magician-01/agent-in-box/commit/36a7971afab4d8fe513890c47191d38bbd94ae86))
+
 ## [0.1.1](https://github.com/great-magician-01/agent-in-box/compare/v0.1.0...v0.1.1) (2026-11-28)
 
 

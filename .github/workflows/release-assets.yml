@@ -259,11 +259,18 @@ jobs:
           run_json=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}")
           run_sha=$(printf '%s' "$run_json" | jq -r .head_sha)
           run_conclusion=$(printf '%s' "$run_json" | jq -r .conclusion)
+          # Dispatch may load the workflow from main while checking out an older
+          # tag. Bind this run to its actual source checkout, not its workflow ref.
+          if [ "$RUN_ID" = "$GITHUB_RUN_ID" ]; then
+            run_sha=$(git rev-parse HEAD)
+          fi
           if [ "$run_sha" != "$tag_sha" ]; then
             echo "artifact run ${RUN_ID} was built from ${run_sha}, not ${tag_sha}" >&2
             exit 1
           fi
-          if [ "$run_conclusion" != "success" ]; then
+          # The current run has no conclusion yet; the publish gate already
+          # requires all of its build jobs to succeed. Prior runs must be complete.
+          if [ "$RUN_ID" != "$GITHUB_RUN_ID" ] && [ "$run_conclusion" != "success" ]; then
             echo "artifact run ${RUN_ID} did not succeed (${run_conclusion})" >&2
             exit 1
           fi

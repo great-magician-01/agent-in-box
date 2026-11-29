@@ -1,0 +1,9 @@
+# Changelog
+
+## [0.1.1](https://github.com/great-magician-01/agent-in-box/compare/v0.1.0...v0.1.1) (2026-11-28)
+
+
+### Bug Fixes
+
+* fence execution generations and harden release trust chain ([e9afe4d](https://github.com/great-magician-01/agent-in-box/commit/e9afe4dce853b40e1d05feb2bbc79e84ecc21982))
+* 执行代际围栏与发布可信链全面加固 ([b1d1573](https://github.com/great-magician-01/agent-in-box/commit/b1d15736a4748af9809f60ebe4a8404efc5dff1a))

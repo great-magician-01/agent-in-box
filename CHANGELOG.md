@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.3](https://github.com/great-magician-01/agent-in-box/compare/v0.1.2...v0.1.3) (2026-11-29)
+
+
+### Bug Fixes
+
+* **desktop:** verify update database backups ([a50ce71](https://github.com/great-magician-01/agent-in-box/commit/a50ce71154ca16b3ee51aa676d40474b9dccb774))
+* **desktop:** verify update database backups ([499cc2b](https://github.com/great-magician-01/agent-in-box/commit/499cc2b0a0d184043b5f0912630184c7fda4a5f6))
+
 ## [0.1.2](https://github.com/great-magician-01/agent-in-box/compare/v0.1.1...v0.1.2) (2026-11-29)
 
 

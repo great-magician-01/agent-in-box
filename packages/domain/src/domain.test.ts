@@ -37,6 +37,7 @@ describe("task state machine", () => {
     expect(canTransitionTask("failed", "waiting_vm")).toBe(true);
     expect(canTransitionTask("failed", "created")).toBe(true);
     expect(canTransitionTask("queued", "waiting_vm")).toBe(true);
+    expect(canTransitionTask("created", "blocked")).toBe(true);
   });
 
   it("rejects terminal and skipping transitions", () => {

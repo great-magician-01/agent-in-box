@@ -1,3 +1,5 @@
+import { randomBytes } from "node:crypto";
+import { createHmac } from "node:crypto";
 import { lstat, readFile } from "node:fs/promises";
 import path from "node:path";
 import { Inject, Injectable, Optional } from "@nestjs/common";
@@ -15,7 +17,10 @@ const SUPERVISOR_SNAPSHOT_TIMEOUT_MS = 330_000;
 export interface SupervisorOptions {
   baseUrl?: string;
   tokenFile?: string;
+  /** Deprecated static nonce; no longer emitted by the supervisor. */
   instanceNonce?: string;
+  instanceId?: string;
+  instanceKeyFile?: string;
   fetchImpl?: typeof fetch;
   requestTimeoutMs?: number;
 }
@@ -54,6 +59,8 @@ export class SupervisorClient {
   private readonly baseUrl: string;
   private readonly tokenFile: string;
   private readonly instanceNonce: string | null;
+  private readonly instanceId: string | null;
+  private readonly instanceKeyFile: string | null;
   private readonly fetchImpl: typeof fetch;
   private readonly requestTimeoutMs: number;
 
@@ -71,6 +78,10 @@ export class SupervisorClient {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.instanceNonce =
       options.instanceNonce ?? process.env.AGENT_IN_BOX_SUPERVISOR_NONCE?.trim() ?? null;
+    this.instanceId =
+      options.instanceId ?? process.env.AGENT_IN_BOX_SUPERVISOR_INSTANCE_ID?.trim() ?? null;
+    this.instanceKeyFile =
+      options.instanceKeyFile ?? process.env.AGENT_IN_BOX_SUPERVISOR_KEY_FILE?.trim() ?? null;
     this.requestTimeoutMs = options.requestTimeoutMs ?? SUPERVISOR_REQUEST_TIMEOUT_MS;
   }
 
@@ -134,11 +145,15 @@ export class SupervisorClient {
   }
 
   private async verifyIdentity(): Promise<void> {
-    if (!this.instanceNonce) return;
+    if (!this.instanceNonce && !this.instanceId) return;
+    const challenge = randomBytes(24).toString("base64url");
     let response: Response;
     try {
       response = await this.fetchImpl(`${this.baseUrl}/healthz`, {
-        headers: { accept: "application/json" },
+        headers: {
+          accept: "application/json",
+          "x-agent-in-box-challenge": challenge,
+        },
         signal: AbortSignal.timeout(2000),
         redirect: "error",
       });
@@ -148,13 +163,35 @@ export class SupervisorClient {
         `VM Supervisor 身份校验失败：${error instanceof Error ? error.message : String(error)}`,
       );
     }
-    const body = (await response.json().catch(() => null)) as { instanceNonce?: unknown } | null;
-    if (
-      !response.ok ||
-      !body ||
-      typeof body.instanceNonce !== "string" ||
-      body.instanceNonce !== this.instanceNonce
-    ) {
+    const body = (await response.json().catch(() => null)) as {
+      instanceNonce?: unknown;
+      instanceId?: unknown;
+      instanceProof?: unknown;
+    } | null;
+    const legacyMatch = Boolean(this.instanceNonce) && body?.instanceNonce === this.instanceNonce;
+    let proofMatch = false;
+    if (this.instanceId && this.instanceKeyFile) {
+      try {
+        const info = await lstat(this.instanceKeyFile);
+        if (!info.isFile() || info.isSymbolicLink() || info.size === 0 || info.size > 4096) {
+          throw new Error("instance key file is not a protected regular file");
+        }
+        const key = (await readFile(this.instanceKeyFile, "utf8")).trim();
+        proofMatch =
+          body?.instanceId === this.instanceId &&
+          typeof body.instanceProof === "string" &&
+          body.instanceProof ===
+            createHmac("sha256", key)
+              .update(`vm-supervisor\n${this.instanceId}\n${challenge}`)
+              .digest("base64url");
+      } catch (error) {
+        throw new PersistenceError(
+          "unavailable",
+          `VM Supervisor 身份密钥不可用：${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    if (!response.ok || !body || (!legacyMatch && !proofMatch)) {
       throw new PersistenceError(
         "unavailable",
         "VM Supervisor 实例身份不匹配，已拒绝发送 ACL 令牌",

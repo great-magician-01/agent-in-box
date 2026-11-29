@@ -127,13 +127,23 @@ export class ApiRequestError extends Error {
 export const UNAUTHORIZED_EVENT = "agent-in-box:unauthorized";
 const CSRF_HEADER = "x-agent-in-box-csrf";
 const UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const DEFAULT_API_TIMEOUT_MS = 30_000;
 let csrfToken: string | null = null;
+
+interface ApiFetchOptions {
+  /** Null disables the default client timeout for operations whose duration is data-dependent. */
+  timeoutMs?: number | null;
+}
 
 export function setCsrfToken(value: string | null): void {
   csrfToken = value;
 }
 
-async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function apiFetch<T>(
+  path: string,
+  init: RequestInit = {},
+  options: ApiFetchOptions = {},
+): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set("accept", "application/json");
   if (init.body !== undefined && !headers.has("content-type") && !(init.body instanceof Blob)) {
@@ -144,11 +154,14 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers.set(CSRF_HEADER, csrfToken);
   }
 
+  const timeoutMs = options.timeoutMs === undefined ? DEFAULT_API_TIMEOUT_MS : options.timeoutMs;
+  const signal = init.signal ?? (timeoutMs === null ? undefined : AbortSignal.timeout(timeoutMs));
   const response = await fetch(path, {
     ...init,
     headers,
     credentials: "same-origin",
-    signal: init.signal ?? AbortSignal.timeout(30_000),
+    // An explicit caller signal always wins, including when a timeout is configured.
+    ...(signal ? { signal } : {}),
   });
   if (response.status === 401 && !path.endsWith("/auth/login")) {
     // App owns CSRF updates. A late 401 must not clear a token installed by a
@@ -387,12 +400,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify({}),
     }),
-  notifications: (input: { limit?: number; unreadOnly?: boolean } = {}) => {
+  notifications: (input: { limit?: number; unreadOnly?: boolean; signal?: AbortSignal } = {}) => {
     const query = new URLSearchParams();
     if (input.limit !== undefined) query.set("limit", String(input.limit));
     if (input.unreadOnly) query.set("unreadOnly", "true");
     const encoded = query.toString();
-    return apiFetch<NotificationCenterView>(`/api/v1/notifications${encoded ? `?${encoded}` : ""}`);
+    return apiFetch<NotificationCenterView>(
+      `/api/v1/notifications${encoded ? `?${encoded}` : ""}`,
+      {
+        ...(input.signal ? { signal: input.signal } : {}),
+      },
+    );
   },
   markNotificationRead: (id: string) =>
     apiFetch<NotificationRecord>(`/api/v1/notifications/${encodeURIComponent(id)}/read`, {
@@ -425,6 +443,7 @@ export const api = {
         },
         body: file,
       },
+      { timeoutMs: null },
     ),
   deleteInboxFile: (id: string) =>
     apiFetch<InboxFileRecord>(`/api/v1/inbox/${encodeURIComponent(id)}`, {
@@ -466,10 +485,14 @@ export const api = {
       body: JSON.stringify({ path }),
     }),
   migrateStorage: (targetRoot: string) =>
-    apiFetch<StorageMigrationResult>("/api/v1/storage/migrate", {
-      method: "POST",
-      body: JSON.stringify({ targetRoot }),
-    }),
+    apiFetch<StorageMigrationResult>(
+      "/api/v1/storage/migrate",
+      {
+        method: "POST",
+        body: JSON.stringify({ targetRoot }),
+      },
+      { timeoutMs: null },
+    ),
   cleanupDownloads: () =>
     apiFetch<StorageCleanupResult>("/api/v1/storage/cleanup-downloads", {
       method: "POST",
@@ -529,10 +552,14 @@ export const api = {
       body: JSON.stringify(body),
     }),
   validateModel: (body: ModelValidationRequest = {}) =>
-    apiFetch<ModelValidationResult>("/api/v1/models/validate", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
+    apiFetch<ModelValidationResult>(
+      "/api/v1/models/validate",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+      { timeoutMs: null },
+    ),
   plugins: () => apiFetch<PluginVersionView[]>("/api/v1/plugins"),
   pluginEnablements: (scopeType?: string, scopeId?: string) => {
     const query = new URLSearchParams();
@@ -709,11 +736,19 @@ export const api = {
     }),
   images: () => apiFetch<ImageCatalog>("/api/v1/images"),
   refreshImageManifest: () =>
-    apiFetch<ImageCatalog>("/api/v1/images/manifest/refresh", { method: "POST" }),
+    apiFetch<ImageCatalog>(
+      "/api/v1/images/manifest/refresh",
+      { method: "POST" },
+      { timeoutMs: null },
+    ),
   downloadImage: (id: string) =>
-    apiFetch<ImageRecord>(`/api/v1/images/${encodeURIComponent(id)}/download`, {
-      method: "POST",
-    }),
+    apiFetch<ImageRecord>(
+      `/api/v1/images/${encodeURIComponent(id)}/download`,
+      {
+        method: "POST",
+      },
+      { timeoutMs: null },
+    ),
   cancelImageDownload: (id: string) =>
     apiFetch<ImageRecord>(`/api/v1/images/${encodeURIComponent(id)}/cancel`, {
       method: "POST",
@@ -804,10 +839,14 @@ export const api = {
   vmSnapshots: (id: string) =>
     apiFetch<VmSnapshotRecord[]>(`/api/v1/vms/${encodeURIComponent(id)}/snapshots`),
   createVmSnapshot: (id: string, body: CreateVmSnapshotRequest = {}) =>
-    apiFetch<VmSnapshotRecord>(`/api/v1/vms/${encodeURIComponent(id)}/snapshots`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
+    apiFetch<VmSnapshotRecord>(
+      `/api/v1/vms/${encodeURIComponent(id)}/snapshots`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+      { timeoutMs: null },
+    ),
   vmSnapshotImpact: (id: string, snapshotId: string) =>
     apiFetch<VmSnapshotImpact>(
       `/api/v1/vms/${encodeURIComponent(id)}/snapshots/${encodeURIComponent(snapshotId)}/impact`,
@@ -816,14 +855,19 @@ export const api = {
     apiFetch<VmSnapshotImpact>(
       `/api/v1/vms/${encodeURIComponent(id)}/snapshots/${encodeURIComponent(snapshotId)}/restore`,
       { method: "POST", body: JSON.stringify(body) },
+      { timeoutMs: null },
     ),
   projectBackups: (projectId: string) =>
     apiFetch<ProjectBackupRecord[]>(`/api/v1/projects/${encodeURIComponent(projectId)}/backups`),
   createProjectBackup: (projectId: string, body: CreateProjectBackupRequest = {}) =>
-    apiFetch<ProjectBackupRecord>(`/api/v1/projects/${encodeURIComponent(projectId)}/backups`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
+    apiFetch<ProjectBackupRecord>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/backups`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+      { timeoutMs: null },
+    ),
   projectBackupImpact: (projectId: string, backupId: string) =>
     apiFetch<ProjectBackupImpact>(
       `/api/v1/projects/${encodeURIComponent(projectId)}/backups/${encodeURIComponent(backupId)}/impact`,

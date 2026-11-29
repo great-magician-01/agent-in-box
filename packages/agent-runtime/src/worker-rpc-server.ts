@@ -303,7 +303,9 @@ export class WorkerRpcServer {
         if (!removed) break;
         record.eventBytes -= Buffer.byteLength(JSON.stringify(removed));
       }
-      for (const stream of record.streams) writeSse(stream, envelope);
+      for (const stream of [...record.streams]) {
+        if (!writeSse(stream, envelope)) this.dropStream(record, stream);
+      }
     });
     return this.view(record);
   }
@@ -326,25 +328,52 @@ export class WorkerRpcServer {
     if (after > 0 && oldest && after < oldest.id - 1) {
       // The client asked for an event that has already been evicted. Tell it
       // explicitly instead of silently replaying a discontinuous stream.
-      writeSse(response, {
-        id: oldest.id - 1,
-        sessionId: record.handle.sessionId,
-        event: {
-          type: "stream_gap",
-          oldestEventId: oldest.id,
-          latestEventId: record.nextEventId - 1,
-        },
-      });
+      if (
+        !writeSse(response, {
+          id: oldest.id - 1,
+          sessionId: record.handle.sessionId,
+          event: {
+            type: "stream_gap",
+            oldestEventId: oldest.id,
+            latestEventId: record.nextEventId - 1,
+          },
+        })
+      ) {
+        this.dropStream(record, response);
+        return;
+      }
     }
     for (const event of record.events) {
-      if (event.id > after) writeSse(response, event);
+      if (event.id > after && !writeSse(response, event)) {
+        this.dropStream(record, response);
+        return;
+      }
     }
-    const heartbeat = setInterval(() => response.write(": heartbeat\n\n"), 15_000);
+    const heartbeat = setInterval(() => {
+      if (response.writableEnded || response.destroyed || !response.write(": heartbeat\n\n")) {
+        clearInterval(heartbeat);
+        this.dropStream(record, response);
+      }
+    }, 15_000);
     heartbeat.unref();
     request.on("close", () => {
       clearInterval(heartbeat);
       record.streams.delete(response);
     });
+  }
+
+  /**
+   * A slow SSE consumer must not grow the server's socket buffer without
+   * bound. Drop it and let the client reconnect with `after`; the bounded
+   * replay ring either resumes or reports stream_gap.
+   */
+  private dropStream(record: SessionRecord, response: ServerResponse): void {
+    record.streams.delete(response);
+    if (!response.writableEnded) response.end();
+    const timer = setTimeout(() => {
+      if (!response.destroyed) response.destroy();
+    }, 5000);
+    timer.unref();
   }
 
   private requireSession(sessionId: string): SessionRecord {
@@ -642,8 +671,7 @@ function validateInput(input: {
   };
 }
 
-function writeSse(response: ServerResponse, envelope: EventEnvelope): void {
-  if (!response.destroyed) {
-    response.write(`id: ${envelope.id}\ndata: ${JSON.stringify(envelope)}\n\n`);
-  }
+function writeSse(response: ServerResponse, envelope: EventEnvelope): boolean {
+  if (response.destroyed || response.writableEnded) return false;
+  return response.write(`id: ${envelope.id}\ndata: ${JSON.stringify(envelope)}\n\n`);
 }

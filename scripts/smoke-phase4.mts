@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { writeSmokeToken } from "./smoke-token.mjs";
@@ -24,6 +24,36 @@ const vmId = "phase4-smoke-vm";
 function passed(message: string): void {
   checks.push(message);
   console.log(`PASS: ${message}`);
+}
+
+/** Must match internal/guestagent/update_signature.go canonicalUpdatePayload. */
+function canonicalGuestUpdate(manifest: {
+  version: string;
+  url: string;
+  sizeBytes: number;
+  sha256: string;
+  protocolVersion?: string;
+  os?: string;
+  architecture?: string;
+}): string {
+  const payload: Record<string, string | number> = {
+    architecture: manifest.architecture ?? "",
+    os: manifest.os ?? "",
+    sha256: manifest.sha256.toLowerCase(),
+    sizeBytes: manifest.sizeBytes,
+    url: manifest.url,
+    version: manifest.version,
+  };
+  if (manifest.protocolVersion) payload.protocolVersion = manifest.protocolVersion;
+  for (const key of Object.keys(payload)) {
+    if (key !== "sizeBytes" && payload[key] === "") delete payload[key];
+  }
+  const sorted = Object.fromEntries(
+    Object.keys(payload)
+      .sort()
+      .map((key) => [key, payload[key]]),
+  );
+  return `agent-in-box/guest-agent-update/v1\n${JSON.stringify(sorted)}`;
 }
 
 function run(command: string, args: string[]): Promise<void> {
@@ -293,6 +323,12 @@ try {
     process.platform === "win32" ? "guest-agent.exe" : "guest-agent",
   );
   await run("go", ["build", "-o", guestBinary, "./services/guest-agent/cmd/guest-agent"]);
+  const updateKeys = generateKeyPairSync("ed25519");
+  const updatePublicKeyFile = path.join(temporary, "guest-update-public.pem");
+  await writeFile(
+    updatePublicKeyFile,
+    updateKeys.publicKey.export({ type: "spki", format: "pem" }),
+  );
   const guest = spawn(
     guestBinary,
     [
@@ -304,6 +340,8 @@ try {
       "127.0.0.1/32",
       "-update-dir",
       path.join(temporary, "updates"),
+      "-update-public-key-file",
+      updatePublicKeyFile,
     ],
     { cwd: repository, stdio: ["ignore", "inherit", "inherit"] },
   );
@@ -360,22 +398,28 @@ try {
     throw new Error("Incompatible guest protocol handshake");
   passed("控制平面认证管理通道、心跳、能力和版本信息可用");
 
+  const updateManifest = {
+    actionId: "smoke-update-1",
+    version: "0.1.1",
+    url: `http://127.0.0.1:${updatePort}/guest-agent.bin`,
+    sizeBytes: updateBytes.length,
+    sha256: createHash("sha256").update(updateBytes).digest("hex"),
+    protocolVersion: "0.1.0",
+    os: process.platform === "win32" ? "windows" : "linux",
+    architecture: process.arch === "x64" ? "amd64" : "arm64",
+  };
+  const updateSignature = sign(
+    null,
+    Buffer.from(canonicalGuestUpdate(updateManifest)),
+    updateKeys.privateKey,
+  ).toString("base64");
   const update = await api<{ ok: boolean; restartRequired: boolean; stagedPath: string }>(
     guestPort,
     "/v1/update",
     {
       method: "POST",
       headers: { authorization: `Bearer ${guestToken}` },
-      body: JSON.stringify({
-        actionId: "smoke-update-1",
-        version: "0.1.1",
-        url: `http://127.0.0.1:${updatePort}/guest-agent.bin`,
-        sizeBytes: updateBytes.length,
-        sha256: createHash("sha256").update(updateBytes).digest("hex"),
-        protocolVersion: "0.1.0",
-        os: process.platform === "win32" ? "windows" : "linux",
-        architecture: process.arch === "x64" ? "amd64" : "arm64",
-      }),
+      body: JSON.stringify({ ...updateManifest, signature: updateSignature }),
     },
   );
   if (

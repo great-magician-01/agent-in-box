@@ -187,6 +187,7 @@ export function toTaskRecord(row: Selectable<TasksTable>): TaskRecord {
     projectId: row.project_id,
     vmId: row.vm_id,
     originConversationId: row.origin_conversation_id,
+    originTurnId: row.origin_turn_id ?? null,
     assignedWorkerId: row.assigned_worker_id,
     targetWorkerId: row.target_worker_id,
     parentTaskId: row.parent_task_id,

@@ -90,6 +90,7 @@ func main() {
 	display := flag.String("display", os.Getenv("DISPLAY"), "X11 display, for example :0")
 	actionTimeout := flag.Duration("action-timeout", 30*time.Second, "maximum time allowed for one input action (capped at 30s)")
 	updateDir := flag.String("update-dir", defaultUpdateDir(), "directory for verified staged updates; empty disables update staging")
+	updatePublicKeyFile := flag.String("update-public-key-file", os.Getenv("AGENT_IN_BOX_UPDATE_PUBLIC_KEY_FILE"), "Ed25519 public key (PEM or base64 DER) required to stage signed updates")
 	maxUpdateBytes := flag.Int64("update-max-bytes", 128<<20, "largest guest-agent update that may be staged")
 	verifyRoots := flag.String("verify-roots", defaultVerifyRoots(), "path-list-separated absolute guest roots allowed for read-only completion file evidence (';' on Windows, ':' on Linux)")
 	workspaceRoots := flag.String("workspace-roots", defaultWorkspaceRoots(), "path-list-separated absolute guest roots allowed for project workspace archive and restore")
@@ -118,6 +119,7 @@ func main() {
 		Logger:                   logger,
 		ActionTimeout:            *actionTimeout,
 		UpdateDir:                *updateDir,
+		UpdatePublicKeyFile:      *updatePublicKeyFile,
 		MaxUpdateBytes:           *maxUpdateBytes,
 		VerifyRoots:              splitVerifyRoots(*verifyRoots),
 		WorkspaceRoots:           splitVerifyRoots(*workspaceRoots),

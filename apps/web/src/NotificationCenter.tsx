@@ -10,10 +10,12 @@ import { formatDate } from "./format";
 export interface NotificationCenterState {
   view: NotificationCenterView | null;
   error: string | null;
-  reload(): Promise<void>;
-  markRead(id: string): Promise<void>;
-  dismiss(id: string): Promise<void>;
-  markAllRead(): Promise<void>;
+  reload: () => Promise<void>;
+  markRead: (id: string) => Promise<void>;
+  dismiss: (id: string) => Promise<void>;
+  markAllRead: () => Promise<void>;
+  unreadOnly: boolean;
+  setUnreadOnly: (value: boolean) => void;
 }
 
 const NOTIFIED_STORAGE_KEY = "agent-in-box:notified-notifications";
@@ -42,6 +44,8 @@ export function useNotificationCenter(
 ): NotificationCenterState {
   const [view, setView] = useState<NotificationCenterView | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [unreadOnly, setUnreadOnly] = useState(false);
+  const unreadOnlyRef = useRef(false);
   const notifiedRef = useRef<Set<string>>(readNotified());
   const onOpenRef = useRef(onOpen);
   const inFlight = useRef(false);
@@ -63,8 +67,15 @@ export function useNotificationCenter(
     try {
       do {
         queuedRefresh.current = false;
+        const filter = unreadOnlyRef.current;
         try {
-          const next = await api.notifications({ limit: 80 });
+          // Filtering happens on the server so an old unread item outside the
+          // latest window is still reachable.
+          const next = await api.notifications({ limit: 80, unreadOnly: filter });
+          if (unreadOnlyRef.current !== filter) {
+            queuedRefresh.current = true;
+            continue;
+          }
           setView(next);
           setError(null);
           if (initialLoad.current) {
@@ -84,10 +95,6 @@ export function useNotificationCenter(
       inFlight.current = false;
     }
   }, [bridge]);
-
-  useEffect(() => {
-    void reload();
-  }, [reload]);
 
   useEffect(() => subscribeTaskEvents(() => void reload()), [reload]);
 
@@ -122,7 +129,25 @@ export function useNotificationCenter(
     await reload();
   }, [reload]);
 
-  return { view, error, reload, markRead, dismiss, markAllRead };
+  useEffect(() => {
+    unreadOnlyRef.current = unreadOnly;
+    void reload();
+  }, [unreadOnly, reload]);
+
+  const changeUnreadOnly = useCallback((value: boolean): void => {
+    setUnreadOnly(value);
+  }, []);
+
+  return {
+    view,
+    error,
+    reload,
+    markRead,
+    dismiss,
+    markAllRead,
+    unreadOnly,
+    setUnreadOnly: changeUnreadOnly,
+  };
 }
 
 function maybeNotify(
@@ -176,10 +201,9 @@ export function NotificationCenter({
   state,
   onNavigate,
 }: NotificationCenterProps): React.JSX.Element {
-  const [unreadOnly, setUnreadOnly] = useState(false);
   const [busy, setBusy] = useState(false);
   const items = state.view?.items ?? [];
-  const visible = unreadOnly ? items.filter((item) => item.readAt === null) : items;
+  const visible = items;
 
   async function run(action: () => Promise<void>): Promise<void> {
     setBusy(true);
@@ -202,8 +226,8 @@ export function NotificationCenter({
           <label className="toggle">
             <input
               type="checkbox"
-              checked={unreadOnly}
-              onChange={(event) => setUnreadOnly(event.target.checked)}
+              checked={state.unreadOnly}
+              onChange={(event) => state.setUnreadOnly(event.target.checked)}
             />
             <span>只看未读</span>
           </label>

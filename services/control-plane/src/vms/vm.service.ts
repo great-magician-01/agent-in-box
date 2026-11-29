@@ -84,6 +84,9 @@ export class VmService {
       .selectAll()
       .orderBy("created_at", "desc")
       .execute();
+    // Assign ordering before the supervisor list call; a start/stop issued
+    // while this request is in flight receives a higher revision.
+    const revisions = new Map(rows.map((row) => [row.id, this.nextRevision(row.id)]));
     let states = new Map<string, SupervisorVmState>();
     let availability: SupervisorAvailability = { available: true, message: null };
     try {
@@ -99,11 +102,27 @@ export class VmService {
     for (const row of rows) {
       let runtime = states.get(row.id) ?? null;
       if (availability.available) {
+        const revision = revisions.get(row.id)!;
         if (!runtime) {
-          await this.persistState(row.id, "error", "unknown", null, "Supervisor 中缺少 VM 元数据");
+          await this.persistState(
+            row.id,
+            "error",
+            "unknown",
+            null,
+            "Supervisor 中缺少 VM 元数据",
+            revision,
+          );
         } else {
           runtime = await this.withGuestHealth(runtime);
-          await this.persistState(row.id, runtime.powerState, runtime.guestHealth, runtime, null);
+          await this.persistState(
+            row.id,
+            runtime.powerState,
+            runtime.guestHealth,
+            runtime,
+            null,
+            revision,
+          );
+          if (!this.isCurrent(row.id, revision)) runtime = null;
         }
       }
       await this.tasks?.reconcileVm(row.id);
@@ -239,10 +258,12 @@ export class VmService {
 
   async get(id: string): Promise<VmInstanceView> {
     await this.requireVm(id);
+    const revision = this.nextRevision(id);
     let runtime: SupervisorVmState | null = null;
     try {
       runtime = await this.withGuestHealth(await this.supervisor.get(id));
-      await this.persistState(id, runtime.powerState, runtime.guestHealth, runtime, null);
+      await this.persistState(id, runtime.powerState, runtime.guestHealth, runtime, null, revision);
+      if (!this.isCurrent(id, revision)) runtime = null;
       await this.tasks?.reconcileVm(id);
     } catch {
       // Keep the persisted VM view available when the Supervisor is down.
@@ -362,8 +383,12 @@ export class VmService {
 
   async console(id: string): Promise<VmConsole> {
     const vm = await this.requireVm(id);
+    const revision = this.nextRevision(id);
     const runtime = await this.withGuestHealth(await this.supervisor.get(id));
-    await this.persistState(id, runtime.powerState, runtime.guestHealth, runtime, null);
+    await this.persistState(id, runtime.powerState, runtime.guestHealth, runtime, null, revision);
+    if (!this.isCurrent(id, revision)) {
+      throw new PersistenceError("conflict", "VM 状态在读取控制台信息期间已变化，请重试");
+    }
     if (runtime.powerState !== "running" && runtime.powerState !== "suspended") {
       throw new PersistenceError("conflict", "只有运行或休眠中的 VM 可以连接控制台");
     }
@@ -380,11 +405,18 @@ export class VmService {
     operation: () => Promise<SupervisorVmState>,
   ): Promise<VmInstanceView> {
     await this.requireVm(id);
+    // Requests are ordered per VM: a slower, older read may never overwrite
+    // the state produced by a newer start/stop/suspend call.
+    const revision = this.nextRevision(id);
     try {
       const state = await this.withGuestHealth(await operation());
-      await this.persistState(id, state.powerState, state.guestHealth, state, null);
+      await this.persistState(id, state.powerState, state.guestHealth, state, null, revision);
       await this.tasks?.reconcileVm(id);
-      return this.view(id, state, await this.resourceReport());
+      return this.view(
+        id,
+        this.isCurrent(id, revision) ? state : null,
+        await this.resourceReport(),
+      );
     } catch (error) {
       // A failed supervisor call does not prove the VM changed power state.
       // Keep the last known state instead of marking a running VM as "error",
@@ -410,6 +442,19 @@ export class VmService {
       throw new NotFoundError(`VM 不存在：${id}`);
     }
     return toVmInstanceRecord(row);
+  }
+
+  /** Monotonic per-VM request ordering for late supervisor responses. */
+  private readonly revisions = new Map<string, number>();
+
+  private nextRevision(id: string): number {
+    const next = (this.revisions.get(id) ?? 0) + 1;
+    this.revisions.set(id, next);
+    return next;
+  }
+
+  private isCurrent(id: string, revision: number): boolean {
+    return this.revisions.get(id) === revision;
   }
 
   private async withGuestHealth(state: SupervisorVmState): Promise<SupervisorVmState> {
@@ -440,13 +485,15 @@ export class VmService {
     guestHealth: GuestHealthState,
     runtime: SupervisorVmState | null,
     lastError: string | null,
+    revision: number,
   ): Promise<void> {
+    if (!this.isCurrent(id, revision)) return;
     const current = await this.db
       .selectFrom("vm_instances")
       .selectAll()
       .where("id", "=", id)
       .executeTakeFirst();
-    if (!current) {
+    if (!current || !this.isCurrent(id, revision)) {
       return;
     }
     const now = nowIso();

@@ -67,6 +67,8 @@ interface TurnRow {
   platform: string;
   platform_conversation_id: string;
   local_conversation_id: string;
+  identity_id: string | null;
+  chat_id: string | null;
   status: string;
   assistant_text: string | null;
 }
@@ -220,7 +222,13 @@ export class BotNotificationService implements OnModuleInit, OnModuleDestroy {
   private async handleTaskCreated(payload: Record<string, unknown>): Promise<void> {
     const task = asTask(payload.task);
     if (!task) return;
-    const turn = await this.activeTurn(task.originConversationId);
+    const row = await this.db
+      .selectFrom("tasks")
+      .select("origin_turn_id")
+      .where("id", "=", task.id)
+      .executeTakeFirst();
+    if (!row?.origin_turn_id) return;
+    const turn = await this.turnById(row.origin_turn_id, task.originConversationId);
     if (!turn) return;
     const inserted = await this.db
       .insertInto("bot_task_links")
@@ -330,23 +338,18 @@ export class BotNotificationService implements OnModuleInit, OnModuleDestroy {
     if (!link) return;
     const account = await this.account(link.account_id);
     if (!account) return;
-    await this.sendToTurn(
-      {
-        id: "",
-        account_id: link.account_id,
-        platform: link.platform,
-        platform_conversation_id: link.platform_conversation_id,
-        local_conversation_id: "",
-        status: "completed",
-        assistant_text: null,
-      },
-      {
-        text: `审批 ${approvalId} 已${status === "approved" ? "批准" : status === "rejected" ? "拒绝" : "结束"}（${resolvedBy || "本地用户"}）。`,
-        kind: "approval-resolved",
-        refId: approvalId,
-        dedupeKey: `approval-resolved:${approvalId}:${status}`,
-      },
-    );
+    const taskLink = await this.db
+      .selectFrom("bot_task_links")
+      .selectAll()
+      .where("task_id", "=", link.task_id)
+      .executeTakeFirst();
+    if (!taskLink) return;
+    await this.sendToLink(taskLink, {
+      text: `审批 ${approvalId} 已${status === "approved" ? "批准" : status === "rejected" ? "拒绝" : "结束"}（${resolvedBy || "本地用户"}）。`,
+      kind: "approval-resolved",
+      refId: approvalId,
+      dedupeKey: `approval-resolved:${approvalId}:${status}`,
+    });
   }
 
   private async handleHumanVerificationRequested(payload: Record<string, unknown>): Promise<void> {
@@ -390,8 +393,9 @@ export class BotNotificationService implements OnModuleInit, OnModuleDestroy {
     if (payload.role !== "assistant") return;
     const messageId = stringValue(payload.messageId);
     const conversationId = stringValue(payload.conversationId);
-    if (!messageId || !conversationId) return;
-    const turn = await this.activeTurn(conversationId);
+    const turnId = stringValue(payload.turnId);
+    if (!messageId || !conversationId || !turnId) return;
+    const turn = await this.turnById(turnId, conversationId);
     if (!turn) return;
     const message = await this.db
       .selectFrom("router_messages")
@@ -418,8 +422,9 @@ export class BotNotificationService implements OnModuleInit, OnModuleDestroy {
   private async handleRouterStatus(payload: Record<string, unknown>): Promise<void> {
     const conversationId = stringValue(payload.conversationId);
     const status = stringValue(payload.status);
-    if (!conversationId || (status !== "idle" && status !== "failed")) return;
-    const turn = await this.activeTurn(conversationId);
+    const turnId = stringValue(payload.turnId);
+    if (!conversationId || !turnId || (status !== "idle" && status !== "failed")) return;
+    const turn = await this.turnById(turnId, conversationId);
     if (!turn) return;
     const now = nowIso();
     if (status === "idle") {
@@ -457,7 +462,12 @@ export class BotNotificationService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  private async activeTurn(conversationId: string): Promise<TurnRow | null> {
+  /**
+   * Resolves the Bot turn that produced a Router event. A missing or
+   * mismatched turn id is dropped rather than guessed: sending a delayed reply
+   * to "the latest running turn" leaks one conversation into another.
+   */
+  private async turnById(turnId: string, conversationId: string): Promise<TurnRow | null> {
     const row = await this.db
       .selectFrom("bot_turns")
       .select([
@@ -466,13 +476,13 @@ export class BotNotificationService implements OnModuleInit, OnModuleDestroy {
         "platform",
         "platform_conversation_id",
         "local_conversation_id",
+        "identity_id",
+        "chat_id",
         "status",
         "assistant_text",
       ])
+      .where("id", "=", turnId)
       .where("local_conversation_id", "=", conversationId)
-      .where("status", "=", "running")
-      .orderBy("created_at", "desc")
-      .limit(1)
       .executeTakeFirst();
     return row ?? null;
   }
@@ -521,6 +531,9 @@ export class BotNotificationService implements OnModuleInit, OnModuleDestroy {
       refId: message.refId,
       dedupeKey: message.dedupeKey,
       replyToMessageId: chat?.last_message_id ?? null,
+      identityId: turn.identity_id,
+      chatId: turn.chat_id,
+      authorizationMode: "session",
     });
   }
 
@@ -533,23 +546,28 @@ export class BotNotificationService implements OnModuleInit, OnModuleDestroy {
       dedupeKey: string;
     },
   ): Promise<void> {
-    await this.sendToTurn(
-      {
-        id: "",
-        account_id: link.account_id,
-        platform: link.platform,
-        platform_conversation_id: link.platform_conversation_id,
-        local_conversation_id: "",
-        status: "completed",
-        assistant_text: null,
-      },
-      {
-        text: message.text,
-        kind: message.kind,
-        refId: message.refId,
-        dedupeKey: message.dedupeKey,
-      },
-    );
+    const turn = await this.db
+      .selectFrom("bot_turns")
+      .select([
+        "id",
+        "account_id",
+        "platform",
+        "platform_conversation_id",
+        "local_conversation_id",
+        "identity_id",
+        "chat_id",
+        "status",
+        "assistant_text",
+      ])
+      .where("id", "=", link.turn_id)
+      .executeTakeFirst();
+    if (!turn) return;
+    await this.sendToTurn(turn, {
+      text: message.text,
+      kind: message.kind,
+      refId: message.refId,
+      dedupeKey: message.dedupeKey,
+    });
   }
 }
 

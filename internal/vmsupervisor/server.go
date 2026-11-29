@@ -50,9 +50,11 @@ type Config struct {
 
 	ServiceName string
 	Version     string
-	// InstanceNonce is echoed from the public health endpoints so the desktop
-	// shell can verify that this process is its own child.
-	InstanceNonce string
+	// InstanceNonce is the deprecated public echo; new desktop builds pass
+	// InstanceID and InstanceKeyFile instead.
+	InstanceNonce   string
+	InstanceID      string
+	InstanceKeyFile string
 
 	// HostInspector defaults to vmprovider.InspectHost using QemuConfig.
 	HostInspector func(context.Context) vmprovider.HostInspection
@@ -120,9 +122,17 @@ func New(config Config) (*Server, error) {
 	}
 
 	server := &Server{
-		config:          config,
-		logger:          config.Logger,
-		health:          health.NewHandler(config.ServiceName, config.Version, config.InstanceNonce),
+		config: config,
+		logger: config.Logger,
+		health: health.NewHandlerWithIdentity(
+			config.ServiceName,
+			config.Version,
+			health.Identity{
+				Nonce:   config.InstanceNonce,
+				ID:      config.InstanceID,
+				KeyFile: config.InstanceKeyFile,
+			},
+		),
 		inspectHost:     config.HostInspector,
 		maxBodyBytes:    config.MaxBodyBytes,
 		createTimeout:   config.CreateTimeout,

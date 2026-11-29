@@ -146,6 +146,8 @@ export function Dashboard({
   const [showMigration, setShowMigration] = useState(false);
   const [targetRoot, setTargetRoot] = useState("");
   const [migrationValidation, setMigrationValidation] = useState<StorageValidation | null>(null);
+  const [migrationValidatedInput, setMigrationValidatedInput] = useState<string | null>(null);
+  const migrationValidationGeneration = useRef(0);
   const [migrationAcknowledged, setMigrationAcknowledged] = useState(false);
   const [migrationBusy, setMigrationBusy] = useState(false);
   const [migrationError, setMigrationError] = useState<string | null>(null);
@@ -316,7 +318,9 @@ export function Dashboard({
     });
     if (selected) {
       setTargetRoot(selected);
+      migrationValidationGeneration.current += 1;
       setMigrationValidation(null);
+      setMigrationValidatedInput(null);
     }
   }
 
@@ -325,19 +329,32 @@ export function Dashboard({
       setMigrationError("请先选择目标目录");
       return;
     }
+    const input = targetRoot.trim();
+    const generation = ++migrationValidationGeneration.current;
     setMigrationBusy(true);
     setMigrationError(null);
     try {
-      setMigrationValidation(await api.validateStorage(targetRoot.trim()));
+      const validation = await api.validateStorage(input);
+      // A response for a directory the user has already replaced must never
+      // become the path that migrate() submits.
+      if (generation !== migrationValidationGeneration.current) return;
+      setMigrationValidation(validation);
+      setMigrationValidatedInput(input);
     } catch (error) {
+      if (generation !== migrationValidationGeneration.current) return;
       setMigrationError(errorMessage(error));
     } finally {
-      setMigrationBusy(false);
+      if (generation === migrationValidationGeneration.current) setMigrationBusy(false);
     }
   }
 
   async function migrate(): Promise<void> {
-    if (!migrationValidation?.ok || !migrationAcknowledged) {
+    if (
+      !migrationValidation?.ok ||
+      !migrationAcknowledged ||
+      migrationValidatedInput === null ||
+      migrationValidatedInput !== targetRoot.trim()
+    ) {
       return;
     }
     setMigrationBusy(true);
@@ -739,7 +756,9 @@ export function Dashboard({
                       value={targetRoot}
                       onChange={(event) => {
                         setTargetRoot(event.target.value);
+                        migrationValidationGeneration.current += 1;
                         setMigrationValidation(null);
+                        setMigrationValidatedInput(null);
                       }}
                       placeholder="例如 D:\\AgentInBox"
                       spellCheck={false}

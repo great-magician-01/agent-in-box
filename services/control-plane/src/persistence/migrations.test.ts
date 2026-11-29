@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { CatalogRepository } from "./repositories/catalog-repository";
 import { createTestContext, type TestContext } from "./testing/fixtures";
 
 let ctx: TestContext;
@@ -86,6 +87,66 @@ describe("database migrations", () => {
     ]) {
       expect(columns(table)).toContain("execution_attempt");
     }
+  });
+
+  it("allows multiple unnamed images and compares non-empty file names case-insensitively", async () => {
+    const catalog = new CatalogRepository(ctx.app.db);
+    const second = await catalog.createImage({
+      name: "Second image",
+      osFamily: "linux",
+      osVersion: "24.04",
+      architecture: "amd64",
+      version: "test-2",
+      sizeBytes: 1,
+      checksum: "second-checksum",
+    });
+    const first = await ctx.app.db
+      .selectFrom("images")
+      .select("id")
+      .where("id", "!=", second.id)
+      .executeTakeFirstOrThrow();
+    await ctx.app.db
+      .updateTable("images")
+      .set({ file_name: "Linux.qcow2" })
+      .where("id", "=", first.id)
+      .execute();
+    await expect(
+      ctx.app.db
+        .updateTable("images")
+        .set({ file_name: "linux.QCOW2" })
+        .where("id", "=", second.id)
+        .execute(),
+    ).rejects.toThrow("UNIQUE constraint failed");
+  });
+
+  it("repairs a database that applied the legacy 016 file-name index", async () => {
+    ctx.app.sqlite.prepare("drop index if exists images_file_name_unique").run();
+    ctx.app.sqlite
+      .prepare("create unique index images_file_name_unique on images(file_name)")
+      .run();
+    ctx.app.sqlite
+      .prepare("delete from schema_migrations where id = '017_image_filename_collation_repair'")
+      .run();
+
+    expect(await ctx.app.migrate()).toContain("017_image_filename_collation_repair");
+    const index = ctx.app.sqlite
+      .prepare("select sql from sqlite_master where type = 'index' and name = ?")
+      .get("images_file_name_unique") as { sql: string };
+    expect(index.sql).toContain("COLLATE NOCASE");
+    expect(index.sql.toUpperCase()).toContain("WHERE FILE_NAME <> ''");
+
+    const catalog = new CatalogRepository(ctx.app.db);
+    await expect(
+      catalog.createImage({
+        name: "Second image after repair",
+        osFamily: "linux",
+        osVersion: "24.04",
+        architecture: "amd64",
+        version: "test-2",
+        sizeBytes: 1,
+        checksum: "second-checksum",
+      }),
+    ).resolves.toMatchObject({ fileName: "" });
   });
 
   it("is idempotent", async () => {

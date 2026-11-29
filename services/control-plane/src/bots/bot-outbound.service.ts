@@ -40,6 +40,9 @@ export interface EnqueueOutboundInput {
   refId?: string | null;
   dedupeKey: string;
   replyToMessageId?: string | null;
+  identityId?: string | null;
+  chatId?: string | null;
+  authorizationMode?: "local" | "reply" | "session";
 }
 
 @Injectable()
@@ -68,8 +71,16 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
     this.now = options.now ?? (() => new Date());
   }
 
-  onModuleInit(): void {
+  async onModuleInit(): Promise<void> {
     if (!this.autoTick) return;
+    // A previous process may have died after claiming a row. Delivery is
+    // at-least-once at the platform level, so a stale sending row returns to
+    // pending instead of being lost.
+    await this.db
+      .updateTable("bot_outbound")
+      .set({ state: "pending", next_attempt_at: this.now().toISOString() })
+      .where("state", "=", "sending")
+      .execute();
     this.timer = setInterval(() => void this.tick(), this.tickIntervalMs);
     this.timer.unref();
   }
@@ -101,6 +112,10 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
           ref_id: input.refId ?? null,
           dedupe_key: dedupeKey,
           reply_to_message_id: input.replyToMessageId ?? null,
+          identity_id: input.identityId ?? null,
+          chat_id: input.chatId ?? null,
+          authorization_mode:
+            input.authorizationMode ?? (input.kind === "test" ? "local" : "session"),
           state: "pending",
           attempts: 0,
           next_attempt_at: now,
@@ -137,6 +152,7 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
       text: trimmedText,
       kind: "test",
       dedupeKey: `test:${accountId}:${randomUUID()}`,
+      authorizationMode: "local",
     });
   }
 
@@ -153,7 +169,7 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
         .limit(25)
         .execute();
       for (const row of rows) {
-        await this.deliver(row);
+        if (await this.claim(row.id)) await this.deliver(row);
       }
     } catch (error) {
       this.logger.error(
@@ -176,9 +192,22 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
         .limit(1)
         .executeTakeFirst();
       if (!row) break;
+      if (!(await this.claim(row.id))) continue;
       if (await this.deliver(row)) sent += 1;
     }
     return sent;
+  }
+
+  /** Atomically transitions a pending row to sending; only one caller wins. */
+  private async claim(id: string): Promise<boolean> {
+    const result = await this.db
+      .updateTable("bot_outbound")
+      .set({ state: "sending" })
+      .where("id", "=", id)
+      .where("state", "=", "pending")
+      .where("next_attempt_at", "<=", this.now().toISOString())
+      .executeTakeFirst();
+    return Number(result.numUpdatedRows ?? 0) === 1;
   }
 
   private async deliver(row: {
@@ -190,6 +219,9 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
     kind: string;
     attempts: number;
     reply_to_message_id: string | null;
+    identity_id: string | null;
+    chat_id: string | null;
+    authorization_mode: string;
   }): Promise<boolean> {
     // Re-authorize at delivery time: a queued message must not be sent after
     // the account is disabled, unbound from this device, or this device is no
@@ -203,16 +235,18 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
       activeDeviceId !== deviceId ||
       (account.deviceId && account.deviceId !== deviceId)
     ) {
-      await this.db
-        .updateTable("bot_outbound")
-        .set({
-          state: "failed",
-          last_error: "机器人账号已停用或本机不再是活跃执行设备",
-          next_attempt_at: nowIso(),
-        })
-        .where("id", "=", row.id)
-        .execute();
+      await this.failClaimed(row.id, "机器人账号已停用或本机不再是活跃执行设备");
       return false;
+    }
+    if (row.authorization_mode !== "local") {
+      const authorized = await this.authorizationStillValid(row);
+      if (!authorized) {
+        this.logger.warn(
+          `Bot outbound ${row.id} dropped: identity or chat authorization was revoked`,
+        );
+        await this.failClaimed(row.id, "机器人身份或群聊授权已被撤销");
+        return false;
+      }
     }
     const connector = this.connectors.getConnected(row.account_id);
     if (!connector) {
@@ -236,6 +270,7 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
         .updateTable("bot_outbound")
         .set({ state: "sent", sent_at: now })
         .where("id", "=", row.id)
+        .where("state", "=", "sending")
         .execute();
       await this.outbox.append(
         "bot.message_sent",
@@ -251,6 +286,60 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
       await this.reschedule(row, safeErrorMessage(error), true);
       return false;
     }
+  }
+
+  /**
+   * Re-checks the stable identity/chat UUIDs recorded when the message was
+   * queued. Recreating an identity or chat with the same display name creates
+   * a new UUID, so it cannot resurrect an old pending message.
+   */
+  private async authorizationStillValid(row: {
+    platform: string;
+    conversation_id: string;
+    identity_id: string | null;
+    chat_id: string | null;
+    authorization_mode: string;
+  }): Promise<boolean> {
+    if (!row.chat_id) return false;
+    const [identity, chat] = await Promise.all([
+      row.identity_id
+        ? this.db
+            .selectFrom("bot_identities")
+            .select(["id", "bound"])
+            .where("id", "=", row.identity_id)
+            .where("platform", "=", row.platform)
+            .executeTakeFirst()
+        : Promise.resolve({ id: "", bound: 1 }),
+      this.db
+        .selectFrom("bot_chats")
+        .select(["id", "allowed", "kind"])
+        .where("id", "=", row.chat_id)
+        .where("platform", "=", row.platform)
+        .where("conversation_id", "=", row.conversation_id)
+        .executeTakeFirst(),
+    ]);
+    if (!identity || !chat) return false;
+    // A reply answers an inbound event the user just sent (for example the
+    // /bind prompt before the identity is bound, which has no persisted
+    // identity id yet). Deleting the chat still revokes it; proactive session
+    // notifications additionally require a bound identity and allowed chat.
+    if (row.authorization_mode === "reply") {
+      return chat.kind === "p2p" || chat.allowed === 1;
+    }
+    return Boolean(row.identity_id && identity.bound && chat.allowed);
+  }
+
+  private async failClaimed(id: string, error: string): Promise<void> {
+    await this.db
+      .updateTable("bot_outbound")
+      .set({
+        state: "failed",
+        last_error: error,
+        next_attempt_at: nowIso(),
+      })
+      .where("id", "=", id)
+      .where("state", "=", "sending")
+      .execute();
   }
 
   private async reschedule(
@@ -272,6 +361,7 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
         next_attempt_at: nextAttempt,
       })
       .where("id", "=", row.id)
+      .where("state", "=", "sending")
       .execute();
     if (failed) {
       this.logger.warn(

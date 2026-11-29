@@ -1,5 +1,5 @@
 /* eslint-disable react-hooks/set-state-in-effect -- worker snapshots refresh from server events */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   ConversationMessageRecord,
   ModelConfigurationView,
@@ -123,6 +123,19 @@ export function WorkerPanel({
       active = false;
     };
   }, [selectedWorkerId, revision]);
+
+  // Switching Workers starts a separate conversation: stale history and a
+  // draft meant for the previous Worker must not follow the selection.
+  const previousWorkerId = useRef(selectedWorkerId);
+  useEffect(() => {
+    if (previousWorkerId.current === selectedWorkerId) return;
+    previousWorkerId.current = selectedWorkerId;
+    setMessages([]);
+    setText("");
+    setResumeNotice(null);
+    setSwitchNotice(null);
+    setError(null);
+  }, [selectedWorkerId]);
 
   const selected = workers.find((item) => item.worker.id === selectedWorkerId) ?? null;
   const running = selected?.worker.status === "running";

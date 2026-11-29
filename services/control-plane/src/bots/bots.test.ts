@@ -398,6 +398,7 @@ describe("bot commands and notifications", () => {
       projectId: ctx.projectId,
       vmId: ctx.vmId,
       originConversationId: ctx.conversationId,
+      originTurnId: turn!.id,
       objective: "Bot-created task",
       idempotencyKey: "bot-task-1",
     });

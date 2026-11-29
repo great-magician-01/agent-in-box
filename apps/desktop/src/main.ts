@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,7 +44,7 @@ import { registerDesktopIpc, type DesktopIpcHandle, type DesktopUpdateActions } 
 import { IPC_CHANNELS } from "./ipc-channels";
 import { JsonLineLogger } from "./logger";
 import { applyLoginItem } from "./login-item";
-import { loadOrCreateInstanceNonce } from "./instance-nonce";
+import { loadOrCreateInstanceKey } from "./instance-identity";
 import {
   cleanUninstallData,
   isUninstallCleanupInvocation,
@@ -74,14 +75,12 @@ const paths = resolveDesktopPaths();
 app.setName("Agent-in-Box");
 app.setPath("userData", paths.electronDataDirectory);
 
-// The nonce is persisted so the shell can recognise its own control plane
-// after a crash; a process that cannot echo it never receives the access key.
-const controlPlaneNonce = loadOrCreateInstanceNonce(
-  path.join(paths.configDirectory, "control-plane-instance.nonce"),
-);
-const vmSupervisorNonce = loadOrCreateInstanceNonce(
-  path.join(paths.configDirectory, "vm-supervisor-instance.nonce"),
-);
+// Each service proves its identity with an HMAC over a fresh challenge. The
+// secret lives in a protected file and is never echoed by health or argv.
+const instanceKeyFile = path.join(paths.configDirectory, "instance-key");
+const instanceKey = loadOrCreateInstanceKey(instanceKeyFile);
+const controlPlaneInstanceId = randomBytes(16).toString("hex");
+const vmSupervisorInstanceId = randomBytes(16).toString("hex");
 
 const logger = new JsonLineLogger({
   directory: paths.logDirectory,
@@ -371,7 +370,9 @@ const vmSupervisor = new VmSupervisor({
   host: "127.0.0.2",
   storageRoot: path.join(desktopDataRoot, "vms"),
   qemuBinDirectory: "",
-  instanceNonce: vmSupervisorNonce,
+  instanceId: vmSupervisorInstanceId,
+  instanceKey,
+  instanceKeyFile,
   shutdown: createVmSupervisorShutdownHandler({
     tokenFile: () =>
       path.join(resolveDesktopDataRoot({ configPath: paths.configPath }), "supervisor-acl.token"),
@@ -412,7 +413,9 @@ const supervisor = new ControlPlaneSupervisor({
   entryPath: controlPlaneLocation.entryPath,
   workingDirectory: controlPlaneLocation.workingDirectory,
   port: PORT,
-  instanceNonce: controlPlaneNonce,
+  instanceId: controlPlaneInstanceId,
+  instanceKey,
+  instanceKeyFile,
   shutdown: createControlPlaneShutdownHandler({
     accessKeyPath: path.join(paths.configDirectory, "web-access-key"),
   }),
@@ -421,7 +424,8 @@ const supervisor = new ControlPlaneSupervisor({
   env: {
     AGENT_IN_BOX_CONFIG_DIR: paths.configDirectory,
     AGENT_IN_BOX_SUPERVISOR_URL: "http://127.0.0.2:7610",
-    AGENT_IN_BOX_SUPERVISOR_NONCE: vmSupervisorNonce,
+    AGENT_IN_BOX_SUPERVISOR_INSTANCE_ID: vmSupervisorInstanceId,
+    AGENT_IN_BOX_SUPERVISOR_KEY_FILE: instanceKeyFile,
     AGENT_IN_BOX_GUEST_RUNTIME_DIR: app.isPackaged
       ? path.join(process.resourcesPath, "guest-runtime", "linux-amd64")
       : path.join(__dirname, "..", "..", "..", "release", "guest-runtime", "linux-amd64"),
@@ -835,12 +839,15 @@ async function rollbackUpdate(): Promise<void> {
     app.relaunch();
     app.exit(0);
   } catch (error) {
-    updateManager.setState("error", `回滚失败：${String(error)}`);
+    // The database restore is staged/atomic, but a failure here can still leave
+    // the installation in a mixed or unknown state. Do not relaunch or start
+    // the services automatically; keep the app alive so the user can inspect
+    // the error and backups.
+    updateManager.setState(
+      "error",
+      `回滚失败：${String(error)}。应用未自动重启，请检查数据目录与更新备份后手动重试。`,
+    );
     broadcastStatus();
-    await Promise.all([
-      supervisor.start().catch(() => undefined),
-      vmSupervisor.start().catch(() => undefined),
-    ]);
     throw error;
   }
 }

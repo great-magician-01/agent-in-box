@@ -142,6 +142,10 @@ type UpdateManifest struct {
 	ProtocolVersion string `json:"protocolVersion,omitempty"`
 	OS              string `json:"os,omitempty"`
 	Architecture    string `json:"architecture,omitempty"`
+	// Signature is base64 Ed25519 over
+	// "agent-in-box/guest-agent-update/v1\n" + canonical JSON of this manifest
+	// without actionId/signature. Unsigned manifests are never staged.
+	Signature string `json:"signature,omitempty"`
 }
 
 // UpdateCompatibility explains whether a staged build can be activated by the

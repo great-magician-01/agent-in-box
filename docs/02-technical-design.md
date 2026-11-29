@@ -898,7 +898,19 @@ Windows Guest 的延迟验证只改变开发顺序，不改变其属于本期最
 
 其余领域模型、本地优先、VM 多对多绑定、Per-VM Lease、Worker Registry、任务看板和本地机器人长连接是当前架构基准。
 
-## 19. 参考资料
+## 19. 2026-11-29 一致性与安全修复
+
+本轮针对评审确认的问题增加了以下约束，未改变产品边界：
+
+- **执行代际围栏**：Worker、Router、Computer Use 的所有异步续段在 `await` 后重新校验 `taskId + turnId/executionAttempt`；execution state 的每次写入都带代际条件。旧的 `turn_finished`、会话事件、观察结果和动作结果只能保留旧代际审计，不能修改新代际计数、Lease、令牌或任务状态。
+- **Router/Bot 回合关联**：`router_sessions.active_turn_id` 与 `tasks.origin_turn_id` 记录真实回合；Bot 通知只按 `turnId` 投递，旧事件缺少关联时丢弃而不猜“最新 running turn”。`bot_turns` 与出站消息固定 identity/chat UUID，删除身份或聊天时同事务取消待发消息。
+- **出站与入站边界**：Bot outbound 使用条件更新原子 claim（重复投递语义仍为 at-least-once）；入站容量满对新事件返回可重试错误、不 ACK，真重复事件仍安全忽略；飞书未配置 `botUserId` 时群聊 @ 判定 fail closed。
+- **镜像与迁移**：`images.file_name` 唯一索引改为仅约束非空文件名并使用 `NOCASE`；迁移 017 修复已应用旧索引的数据库。存储迁移在切换配置前用 `qemu-img rebase -u` 重写指向旧根的绝对 backing path，并复核整条链；缺 qemu-img 或链不完整时拒绝提交。
+- **配额**：Guest 插件注册增加跨插件 ID 的累计版本/字节上限；收件箱上传串行化并在事务内按实际字节复核总配额。
+- **实例身份与 Guest 更新**：控制平面和 VM Supervisor 使用公开 `instanceId` + 每次随机 challenge 的 HMAC 证明，密钥只存在 0600 文件和受保护环境，健康响应不再回显秘密。Guest `/v1/update` 要求 Ed25519 manifest 签名（域 `agent-in-box/guest-agent-update/v1`，覆盖 version/url/size/sha/protocol/os/arch）；未配置公钥时更新功能不可用，签名缺失或篡改在下载前拒绝。
+- **前端竞态**：长操作不再继承普通查询的 30 秒超时；存储校验、Worker 切换、快照/备份恢复影响、VM 刷新和未读筛选均绑定请求代际或尾随刷新。
+
+## 20. 参考资料
 
 - Pi 官方仓库：https://github.com/badlogic/pi-mono
 - Pi SDK：https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/sdk.md

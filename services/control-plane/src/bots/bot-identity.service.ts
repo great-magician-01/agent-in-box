@@ -133,11 +133,27 @@ export class BotIdentityService {
   }
 
   async deleteIdentity(platform: BotPlatform, platformUserId: string): Promise<void> {
-    await this.db
-      .deleteFrom("bot_identities")
-      .where("platform", "=", platform)
-      .where("platform_user_id", "=", platformUserId)
-      .execute();
+    const identity = await this.findIdentity(platform, platformUserId);
+    await this.db.transaction().execute(async (trx) => {
+      if (identity) {
+        // Revocation must also revoke messages already queued for delivery.
+        await trx
+          .updateTable("bot_outbound")
+          .set({
+            state: "failed",
+            last_error: "机器人身份已被删除",
+            next_attempt_at: nowIso(),
+          })
+          .where("identity_id", "=", identity.id)
+          .where("state", "in", ["pending", "sending"])
+          .execute();
+      }
+      await trx
+        .deleteFrom("bot_identities")
+        .where("platform", "=", platform)
+        .where("platform_user_id", "=", platformUserId)
+        .execute();
+    });
   }
 
   async upsertChat(input: BotChatUpsertRequest): Promise<BotChatRecord> {
@@ -189,11 +205,31 @@ export class BotIdentityService {
   }
 
   async deleteChat(platform: BotPlatform, conversationId: string): Promise<void> {
-    await this.db
-      .deleteFrom("bot_chats")
+    const chat = await this.db
+      .selectFrom("bot_chats")
+      .select("id")
       .where("platform", "=", platform)
       .where("conversation_id", "=", conversationId)
-      .execute();
+      .executeTakeFirst();
+    await this.db.transaction().execute(async (trx) => {
+      if (chat) {
+        await trx
+          .updateTable("bot_outbound")
+          .set({
+            state: "failed",
+            last_error: "机器人聊天授权已被删除",
+            next_attempt_at: nowIso(),
+          })
+          .where("chat_id", "=", chat.id)
+          .where("state", "in", ["pending", "sending"])
+          .execute();
+      }
+      await trx
+        .deleteFrom("bot_chats")
+        .where("platform", "=", platform)
+        .where("conversation_id", "=", conversationId)
+        .execute();
+    });
   }
 
   /**

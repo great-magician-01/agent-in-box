@@ -42,6 +42,15 @@ try {
   );
   await addArtifact("guest-agent", "guest-agent-linux-amd64", guestAgentSource);
 
+  // Release builds must ship the Ed25519 public key used by /v1/update.
+  // Local builds without it keep update staging disabled (fail closed).
+  const updatePublicKey = process.env.AGENT_IN_BOX_UPDATE_PUBLIC_KEY_PEM?.trim();
+  if (updatePublicKey) {
+    const keyPath = path.join(outputDirectory, "guest-agent-update.pem");
+    await writeFile(keyPath, `${updatePublicKey}\n`, { mode: 0o644 });
+    await addArtifact("guest-agent-update.pem", "guest-agent-update.pem", keyPath);
+  }
+
   await run(process.execPath, [path.join(repository, "scripts", "package-worker-runtime.mjs")], {
     cwd: repository,
     env: process.env,

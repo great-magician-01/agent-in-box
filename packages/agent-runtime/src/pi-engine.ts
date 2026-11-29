@@ -350,12 +350,16 @@ export class PiWorkerEngine implements WorkerEngine {
     const session = this.getSession(sessionId);
     const turn = input.turn;
     if (session.currentTurn) throw new Error("The previous Worker turn has not finished");
+    // Preprocess attachments before binding the turn: an invalid attachment
+    // fails here with no RPC sent, so the session stays usable for a retry.
+    const images = await this.readImages(input.attachments, input.images);
+    if (session.currentTurn) throw new Error("The previous Worker turn has not finished");
     // Bind before writing the RPC request. A lost response can never turn into
     // an untracked Pi turn whose later events are attributed to another task.
     if (turn) session.currentTurn = turn;
     await session.process.command("prompt", {
       message: input.text,
-      ...(await this.readImages(input.attachments, input.images)),
+      ...images,
     });
   }
 

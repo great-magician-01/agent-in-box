@@ -11,7 +11,7 @@ export interface TaskTransitionContext {
 }
 
 const TASK_TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
-  created: ["waiting_resources", "waiting_vm", "queued", "cancelled"],
+  created: ["waiting_resources", "waiting_vm", "queued", "cancelled", "blocked"],
   waiting_resources: ["waiting_vm", "queued", "cancelled", "blocked"],
   waiting_vm: ["waiting_resources", "queued", "cancelled", "blocked", "failed"],
   queued: ["running", "waiting_vm", "cancelled", "blocked"],

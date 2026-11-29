@@ -1,5 +1,5 @@
 /* eslint-disable react-hooks/set-state-in-effect -- initial storage and credential snapshots load on entry */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   DesktopBridge,
   ModelInputModality,
@@ -54,6 +54,7 @@ export function OnboardingWizard({
   const [validation, setValidation] = useState<ModelValidationResult | null>(null);
   const [validating, setValidating] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const storageValidationGeneration = useRef(0);
 
   function resetValidation(): void {
     setValidation(null);
@@ -61,18 +62,22 @@ export function OnboardingWizard({
   }
 
   const validateStorage = useCallback(async (value: string) => {
+    const input = value.trim();
+    const generation = ++storageValidationGeneration.current;
     setStorageBusy(true);
     setError(null);
     try {
-      const result = await api.validateStorage(value.trim());
+      const result = await api.validateStorage(input);
+      if (generation !== storageValidationGeneration.current) return;
       setStorage(result);
       if (result.ok) setDataRoot(result.resolvedPath);
       if (!result.ok) setError(result.errors.join("；") || "目录不可用");
     } catch (reason) {
+      if (generation !== storageValidationGeneration.current) return;
       setStorage(null);
       setError(errorMessage(reason));
     } finally {
-      setStorageBusy(false);
+      if (generation === storageValidationGeneration.current) setStorageBusy(false);
     }
   }, []);
 
@@ -275,7 +280,9 @@ export function OnboardingWizard({
                   value={dataRoot}
                   onChange={(event) => {
                     setDataRoot(event.target.value);
+                    storageValidationGeneration.current += 1;
                     setStorage(null);
+                    setError(null);
                   }}
                   disabled={initialState.dataRootSource === "environment"}
                   spellCheck={false}

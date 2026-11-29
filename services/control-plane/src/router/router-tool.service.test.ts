@@ -49,13 +49,17 @@ async function createHarness(): Promise<Harness> {
   const steerCalls: Harness["steerCalls"] = [];
   const followUpCalls: Harness["followUpCalls"] = [];
   const workerRuntime = {
-    steer: async (workerId: string, input: WorkerPromptRequest) => {
+    steer: async (workerId: string, input: WorkerPromptRequest, expected?: { taskId: string }) => {
       steerCalls.push({ workerId, input });
-      return { disposition: "queued" as const, taskId: null };
+      return { disposition: "queued" as const, taskId: expected?.taskId ?? null };
     },
-    followUp: async (workerId: string, input: WorkerPromptRequest) => {
+    followUp: async (
+      workerId: string,
+      input: WorkerPromptRequest,
+      expected?: { taskId: string },
+    ) => {
       followUpCalls.push({ workerId, input });
-      return { disposition: "queued" as const, taskId: null };
+      return { disposition: "queued" as const, taskId: expected?.taskId ?? null };
     },
   } as unknown as WorkerRuntimeService;
   const tools = new RouterToolService(ctx.app.db, tasks, registry, workerRuntime);

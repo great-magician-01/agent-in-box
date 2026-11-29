@@ -690,16 +690,72 @@ export async function restoreDatabase(input: {
   backupPath: string;
   databasePath: string;
 }): Promise<void> {
+  const suffixes = ["", "-wal", "-shm"] as const;
   const backupFile = path.join(input.backupPath, "agent-in-box.sqlite");
-  if (!fs.existsSync(backupFile)) {
-    throw new Error(`数据库备份不存在：${backupFile}`);
+  const backupInfo = await fs.promises.lstat(backupFile).catch(() => null);
+  if (!backupInfo?.isFile() || backupInfo.isSymbolicLink() || backupInfo.size === 0) {
+    throw new Error(`数据库备份不存在或不是普通文件：${backupFile}`);
   }
-  for (const suffix of ["", "-wal", "-shm"]) {
-    await fs.promises.rm(`${input.databasePath}${suffix}`, { force: true });
-  }
-  for (const suffix of ["", "-wal", "-shm"]) {
+  for (const suffix of suffixes) {
     const source = path.join(input.backupPath, `agent-in-box.sqlite${suffix}`);
     if (!fs.existsSync(source)) continue;
-    await fs.promises.copyFile(source, `${input.databasePath}${suffix}`);
+    const info = await fs.promises.lstat(source);
+    if (!info.isFile() || info.isSymbolicLink()) {
+      throw new Error(`数据库备份条目不是普通文件：${source}`);
+    }
+  }
+
+  const directory = path.dirname(input.databasePath);
+  const staging = path.join(directory, `.restore-${randomUUID()}`);
+  const recovery = path.join(directory, `.recovery-${randomUUID()}`);
+  await fs.promises.mkdir(staging, { recursive: false, mode: 0o700 });
+  try {
+    // Stage a complete restore set first. The live database is not touched
+    // until every backup file has been copied successfully.
+    for (const suffix of suffixes) {
+      const source = path.join(input.backupPath, `agent-in-box.sqlite${suffix}`);
+      if (!fs.existsSync(source)) continue;
+      await fs.promises.copyFile(source, path.join(staging, `agent-in-box.sqlite${suffix}`));
+    }
+
+    const movedAside: string[] = [];
+    try {
+      for (const suffix of suffixes) {
+        const current = `${input.databasePath}${suffix}`;
+        if (!fs.existsSync(current)) continue;
+        await fs.promises.rename(current, `${recovery}${suffix}`);
+        movedAside.push(suffix);
+      }
+      const installed: string[] = [];
+      try {
+        for (const suffix of suffixes) {
+          const staged = path.join(staging, `agent-in-box.sqlite${suffix}`);
+          if (!fs.existsSync(staged)) continue;
+          await fs.promises.rename(staged, `${input.databasePath}${suffix}`);
+          installed.push(suffix);
+        }
+      } catch (error) {
+        // Revert a partially installed restore before reporting failure.
+        for (const suffix of installed) {
+          await fs.promises.rm(`${input.databasePath}${suffix}`, { force: true });
+        }
+        for (const suffix of movedAside) {
+          await fs.promises
+            .rename(`${recovery}${suffix}`, `${input.databasePath}${suffix}`)
+            .catch(() => undefined);
+        }
+        throw error;
+      }
+      // Success: the previous database is no longer needed.
+      for (const suffix of movedAside) {
+        await fs.promises.rm(`${recovery}${suffix}`, { force: true });
+      }
+    } catch (error) {
+      // If we failed before touching the live files, recovery does not exist.
+      await fs.promises.rm(recovery, { force: true, recursive: true }).catch(() => undefined);
+      throw error;
+    }
+  } finally {
+    await fs.promises.rm(staging, { force: true, recursive: true }).catch(() => undefined);
   }
 }

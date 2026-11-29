@@ -18,7 +18,7 @@ import {
   type InspectedPluginPackage,
 } from "@agent-in-box/plugin-runtime";
 import type { WorkerPluginPackageSpec } from "@agent-in-box/agent-runtime";
-import type { Kysely } from "kysely";
+import { sql, type Kysely } from "kysely";
 import { DatabaseService } from "../persistence/database.service";
 import { NotFoundError, PersistenceError } from "../persistence/errors";
 import type { DatabaseSchema } from "../persistence/schema";
@@ -26,6 +26,11 @@ import { nowIso } from "../persistence/time";
 import { KYSELY } from "../persistence/tokens";
 
 const MAX_VERSIONS_PER_PLUGIN = 50;
+/** Cross-plugin limits stop one Worker from filling the host via unique IDs. */
+const MAX_AI_VERSIONS_TOTAL = 200;
+const MAX_AI_BYTES_TOTAL = 256 * 1024 * 1024;
+/** Legacy AI rows have no recorded size; charge the per-version import cap. */
+const LEGACY_VERSION_BYTES = 4 * 1024 * 1024;
 
 @Injectable()
 export class PluginService {
@@ -165,6 +170,44 @@ export class PluginService {
       const now = nowIso();
       try {
         await this.db.transaction().execute(async (trx) => {
+          // Quota accounting must happen in the same write transaction as the
+          // insert so concurrent registrations cannot all pass a stale check.
+          if (source === "ai") {
+            const totals = await trx
+              .selectFrom("plugin_versions")
+              .select((expression) => [
+                expression.fn.count<number>("version").as("versions"),
+                expression.fn
+                  .sum<number>(sql`coalesce(package_bytes, ${LEGACY_VERSION_BYTES})`)
+                  .as("bytes"),
+              ])
+              .where("source", "=", "ai")
+              .executeTakeFirst();
+            const aiVersions = Number(totals?.versions ?? 0);
+            const aiBytes = Number(totals?.bytes ?? 0);
+            if (
+              aiVersions >= MAX_AI_VERSIONS_TOTAL ||
+              aiBytes + inspected.totalBytes > MAX_AI_BYTES_TOTAL
+            ) {
+              throw new PersistenceError(
+                "conflict",
+                `Guest 插件注册已达到本机配额（${MAX_AI_VERSIONS_TOTAL} 个版本 / ${
+                  MAX_AI_BYTES_TOTAL / (1024 * 1024)
+                } MiB）；请清理旧插件后重试`,
+              );
+            }
+            const perPlugin = await trx
+              .selectFrom("plugin_versions")
+              .select((expression) => expression.fn.count<number>("version").as("count"))
+              .where("plugin_id", "=", pluginId)
+              .executeTakeFirst();
+            if (Number(perPlugin?.count ?? 0) >= MAX_VERSIONS_PER_PLUGIN) {
+              throw new PersistenceError(
+                "conflict",
+                `插件 ${pluginId} 已达到 ${MAX_VERSIONS_PER_PLUGIN} 个版本上限；请先清理旧版本`,
+              );
+            }
+          }
           await trx
             .insertInto("plugins")
             .values({
@@ -193,6 +236,7 @@ export class PluginService {
               source,
               test_report_json: input.testReport ? JSON.stringify(input.testReport) : null,
               error_message: null,
+              package_bytes: inspected.totalBytes,
               created_at: now,
               registered_at: now,
             })

@@ -105,6 +105,8 @@ export function VmManager({
 
   const mountedRef = useRef(true);
   const inFlightRef = useRef(false);
+  const queuedRefreshRef = useRef(false);
+  const restoreImpactGenerationRef = useRef(0);
   const vmBusyRef = useRef<Set<string>>(new Set());
   const downloadBusyRef = useRef<Set<string>>(new Set());
   const cancelBusyRef = useRef<Set<string>>(new Set());
@@ -118,7 +120,13 @@ export function VmManager({
   }, []);
 
   const load = useCallback(async (silent: boolean): Promise<void> => {
-    if (!mountedRef.current || inFlightRef.current) {
+    if (!mountedRef.current) {
+      return;
+    }
+    if (inFlightRef.current) {
+      // An invalidation that arrives while a fetch is in flight must trigger a
+      // trailing refresh; otherwise a snapshot created mid-fetch stays invisible.
+      queuedRefreshRef.current = true;
       return;
     }
     inFlightRef.current = true;
@@ -126,28 +134,31 @@ export function VmManager({
       setLoading(true);
     }
     try {
-      const [nextCatalog, nextVms, nextResources] = await Promise.all([
-        api.images(),
-        api.vms(),
-        api.resources().catch(() => null),
-      ]);
-      if (!mountedRef.current) {
-        return;
-      }
-      const snapshotEntries = await Promise.all(
-        nextVms.items.map(async (view) => {
-          const list = await api.vmSnapshots(view.vm.id).catch(() => []);
-          return [view.vm.id, list] as const;
-        }),
-      );
-      if (!mountedRef.current) {
-        return;
-      }
-      setCatalog(nextCatalog);
-      setVms(nextVms);
-      setResources(nextResources);
-      setSnapshots(Object.fromEntries(snapshotEntries));
-      setLoadError(null);
+      do {
+        queuedRefreshRef.current = false;
+        const [nextCatalog, nextVms, nextResources] = await Promise.all([
+          api.images(),
+          api.vms(),
+          api.resources().catch(() => null),
+        ]);
+        if (!mountedRef.current) {
+          return;
+        }
+        const snapshotEntries = await Promise.all(
+          nextVms.items.map(async (view) => {
+            const list = await api.vmSnapshots(view.vm.id).catch(() => []);
+            return [view.vm.id, list] as const;
+          }),
+        );
+        if (!mountedRef.current) {
+          return;
+        }
+        setCatalog(nextCatalog);
+        setVms(nextVms);
+        setResources(nextResources);
+        setSnapshots(Object.fromEntries(snapshotEntries));
+        setLoadError(null);
+      } while (queuedRefreshRef.current && mountedRef.current);
     } catch (error) {
       if (mountedRef.current) {
         setLoadError(errorMessage(error));
@@ -525,14 +536,25 @@ export function VmManager({
     snapshot: VmSnapshotRecord,
   ): Promise<void> {
     setFeedback(null);
+    const generation = ++restoreImpactGenerationRef.current;
     try {
       const impact = await api.vmSnapshotImpact(view.vm.id, snapshot.id);
+      // A slower response for an older snapshot must not retarget the confirm
+      // dialog after the user selected another one.
+      if (
+        generation !== restoreImpactGenerationRef.current ||
+        impact.vmId !== view.vm.id ||
+        impact.snapshot.id !== snapshot.id
+      ) {
+        return;
+      }
       setRestoreImpact(impact);
       setRestoreAcknowledged(false);
       document
         .getElementById("snapshot-restore-impact")
         ?.scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (error) {
+      if (generation !== restoreImpactGenerationRef.current) return;
       setFeedback({ kind: "error", text: `读取快照影响失败：${errorMessage(error)}` });
     }
   }
@@ -543,19 +565,21 @@ export function VmManager({
       setFeedback({ kind: "error", text: "请先确认共享 VM 的受影响项目" });
       return;
     }
-    const id = restoreImpact.vmId;
+    const impact = restoreImpact;
+    const id = impact.vmId;
     setSnapshotBusy((current) => ({ ...current, [id]: true }));
     try {
-      await api.restoreVmSnapshot(id, restoreImpact.snapshot.id, {
+      await api.restoreVmSnapshot(id, impact.snapshot.id, {
         confirmSharedImpact: true,
       });
       setFeedback({
         kind: "ok",
-        text: `已恢复整机快照「${restoreImpact.snapshot.label}」，受影响项目：${restoreImpact.affectedProjects
+        text: `已恢复整机快照「${impact.snapshot.label}」，受影响项目：${impact.affectedProjects
           .map((project) => project.name)
           .join("、")}`,
       });
-      setRestoreImpact(null);
+      // Only clear the dialog this request owned.
+      setRestoreImpact((current) => (current === impact ? null : current));
       setRestoreAcknowledged(false);
       await load(true);
     } catch (error) {

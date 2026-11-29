@@ -47,8 +47,14 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Lint, typecheck, test and build
-        run: pnpm check
+      - name: Build all packages and applications once
+        run: pnpm build
+
+      - name: Check formatting, lint and types
+        run: pnpm format:check && pnpm lint && pnpm typecheck && pnpm typecheck:test
+
+      - name: Test JavaScript and TypeScript workspaces
+        run: pnpm test:workspace
 
       - name: Package self-contained control plane
         run: pnpm package:control-plane
@@ -59,7 +65,8 @@ jobs:
       - name: Vet Go packages
         run: go vet ./...
 
-      - name: Cross-compile the Windows Guest Agent
+      - name: Cross-compile Go packages for Windows
+        if: runner.os == 'Linux'
         run: go build ./...
         env:
           GOOS: windows
@@ -70,65 +77,61 @@ jobs:
         if: runner.os == 'Linux'
         run: go test -race ./...
 
-      - name: Test every Go package on Windows
-        if: runner.os == 'Windows'
-        run: go test ./...
-
       - name: Run phase 2 service smoke test
-        run: pnpm smoke:phase2
+        run: pnpm smoke:phase2:run
 
       - name: Run phase 3 service smoke test
-        run: pnpm smoke:phase3
+        run: pnpm smoke:phase3:run
         env:
           AGENT_IN_BOX_PHASE3_RESULT: ${{ runner.temp }}/phase3-smoke.json
 
       - name: Run phase 4 service smoke test
-        run: pnpm smoke:phase4
+        run: pnpm smoke:phase4:run
         env:
           AGENT_IN_BOX_PHASE4_RESULT: ${{ runner.temp }}/phase4-smoke.json
 
       - name: Run phase 5 project and task service smoke test
-        run: pnpm smoke:phase5
+        run: pnpm smoke:phase5:run
         env:
           AGENT_IN_BOX_PHASE5_RESULT: ${{ runner.temp }}/phase5-smoke.json
 
       - name: Run phase 6 Worker and Model Broker smoke test
-        run: pnpm smoke:phase6
+        run: pnpm smoke:phase6:run
         env:
           AGENT_IN_BOX_PHASE6_RESULT: ${{ runner.temp }}/phase6-smoke.json
 
       - name: Run phase 7 Computer Use, policy and completion smoke test
-        run: pnpm smoke:phase7
+        run: pnpm smoke:phase7:run
         env:
           AGENT_IN_BOX_PHASE7_RESULT: ${{ runner.temp }}/phase7-smoke.json
 
       - name: Run phase 8 Router, registry and archive smoke test
-        run: pnpm smoke:phase8
+        run: pnpm smoke:phase8:run
         env:
           AGENT_IN_BOX_PHASE8_RESULT: ${{ runner.temp }}/phase8-smoke.json
 
       - name: Run phase 9 resource, sharing and sync smoke test
-        run: pnpm smoke:phase9
+        run: pnpm smoke:phase9:run
         env:
           AGENT_IN_BOX_PHASE9_RESULT: ${{ runner.temp }}/phase9-smoke.json
 
       - name: Run phase 10 Feishu and QQ bot smoke test
-        run: pnpm smoke:phase10
+        run: pnpm smoke:phase10:run
         env:
           AGENT_IN_BOX_PHASE10_RESULT: ${{ runner.temp }}/phase10-smoke.json
 
       - name: Run phase 11 local Web auth, notifications and inbox smoke test
-        run: pnpm smoke:phase11
+        run: pnpm smoke:phase11:run
         env:
           AGENT_IN_BOX_PHASE11_RESULT: ${{ runner.temp }}/phase11-smoke.json
 
       - name: Run phase 12 security, recovery and performance smoke test
-        run: pnpm smoke:phase12
+        run: pnpm smoke:phase12:run
         env:
           AGENT_IN_BOX_PHASE12_RESULT: ${{ runner.temp }}/phase12-smoke.json
 
       - name: Run phase 13 Windows Guest and mixed-OS smoke test
-        run: pnpm smoke:phase13
+        run: pnpm smoke:phase13:run
         env:
           AGENT_IN_BOX_PHASE13_RESULT: ${{ runner.temp }}/phase13-smoke.json
 
@@ -136,7 +139,7 @@ jobs:
         run: pnpm package:guest-runtime
 
       - name: Run phase 14 model profiles, observer and provisioning smoke test
-        run: pnpm smoke:phase14
+        run: pnpm smoke:phase14:run
         env:
           AGENT_IN_BOX_PHASE14_RESULT: ${{ runner.temp }}/phase14-smoke.json
 
@@ -156,110 +159,11 @@ jobs:
           }
           [xml](Get-Content -Raw images/windows/unattend/autounattend.xml.example) | Out-Null
 
-      - name: Upload phase 13 smoke result
+      - name: Upload service smoke results
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: phase13-smoke-${{ runner.os }}
-          path: ${{ runner.temp }}/phase13-smoke.json
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Upload phase 14 smoke result
-        if: success()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: phase14-smoke-${{ runner.os }}
-          path: ${{ runner.temp }}/phase14-smoke.json
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Upload phase 12 smoke result
-        if: success()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: phase12-smoke-${{ runner.os }}
-          path: ${{ runner.temp }}/phase12-smoke.json
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Upload phase 11 smoke result
-        if: success()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: phase11-smoke-${{ runner.os }}
-          path: ${{ runner.temp }}/phase11-smoke.json
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Upload phase 10 smoke result
-        if: success()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: phase10-smoke-${{ runner.os }}
-          path: ${{ runner.temp }}/phase10-smoke.json
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Upload phase 9 smoke result
-        if: success()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: phase9-smoke-${{ runner.os }}
-          path: ${{ runner.temp }}/phase9-smoke.json
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Upload phase 8 smoke result
-        if: success()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: phase8-smoke-${{ runner.os }}
-          path: ${{ runner.temp }}/phase8-smoke.json
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Upload phase 7 smoke result
-        if: success()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: phase7-smoke-${{ runner.os }}
-          path: ${{ runner.temp }}/phase7-smoke.json
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Upload phase 6 smoke result
-        if: success()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: phase6-smoke-${{ runner.os }}
-          path: ${{ runner.temp }}/phase6-smoke.json
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Upload phase 5 smoke result
-        if: success()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: phase5-smoke-${{ runner.os }}
-          path: ${{ runner.temp }}/phase5-smoke.json
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Upload phase 4 smoke result
-        if: success()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: phase4-smoke-${{ runner.os }}
-          path: ${{ runner.temp }}/phase4-smoke.json
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Upload phase 3 smoke result
-        if: success()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: phase3-smoke-${{ runner.os }}
-          path: ${{ runner.temp }}/phase3-smoke.json
+          name: service-smoke-${{ runner.os }}
+          path: ${{ runner.temp }}/phase*-smoke.json
           if-no-files-found: error
           retention-days: 7

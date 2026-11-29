@@ -4,6 +4,7 @@ import http from "node:http";
 import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   UpdateManager,
@@ -34,6 +35,63 @@ function temporaryDirectory(): string {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agent-in-box-updates-"));
   temporaryDirectories.push(directory);
   return directory;
+}
+
+function writeDatabaseValues(file: string, values: string[]): void {
+  const database = new DatabaseSync(file);
+  try {
+    database.exec(
+      "CREATE TABLE IF NOT EXISTS backup_test (value TEXT NOT NULL); DELETE FROM backup_test;",
+    );
+    const insert = database.prepare("INSERT INTO backup_test (value) VALUES (?)");
+    for (const value of values) insert.run(value);
+  } finally {
+    database.close();
+  }
+}
+
+function readDatabaseValues(file: string): string[] {
+  const database = new DatabaseSync(file, { readOnly: true });
+  try {
+    const rows = database.prepare("SELECT value FROM backup_test ORDER BY rowid").all() as Array<{
+      value: string;
+    }>;
+    return rows.map((row) => row.value);
+  } finally {
+    database.close();
+  }
+}
+
+async function createTestBackup(root: string): Promise<{
+  databasePath: string;
+  backupPath: string;
+}> {
+  const databasePath = path.join(root, "data", "agent-in-box.sqlite");
+  const backupPath = path.join(root, "backup", "database");
+  fs.mkdirSync(path.dirname(databasePath), { recursive: true });
+  writeDatabaseValues(databasePath, ["before"]);
+  await backupDatabase({ databasePath, destination: backupPath, appVersion: "1.0.0" });
+  return { databasePath, backupPath };
+}
+
+async function createWalTestBackup(root: string): Promise<{
+  databasePath: string;
+  backupPath: string;
+}> {
+  const databasePath = path.join(root, "data", "agent-in-box.sqlite");
+  const backupPath = path.join(root, "backup", "database");
+  fs.mkdirSync(path.dirname(databasePath), { recursive: true });
+  const database = new DatabaseSync(databasePath);
+  try {
+    database.exec("PRAGMA journal_mode = WAL");
+    database.exec("CREATE TABLE backup_test (value TEXT NOT NULL)");
+    database.prepare("INSERT INTO backup_test (value) VALUES (?)").run("wal-backup");
+    expect(fs.existsSync(`${databasePath}-wal`)).toBe(true);
+    await backupDatabase({ databasePath, destination: backupPath, appVersion: "1.0.0" });
+  } finally {
+    database.close();
+  }
+  return { databasePath, backupPath };
 }
 
 afterEach(() => {
@@ -279,7 +337,7 @@ describe("UpdateManager", () => {
 });
 
 describe("update rollback files", () => {
-  it("snapshots installed resources and restores them with the database", async () => {
+  it("snapshots installed resources and restores them", async () => {
     const root = temporaryDirectory();
     const resources = path.join(root, "resources");
     fs.mkdirSync(path.join(resources, "control-plane"), { recursive: true });
@@ -293,15 +351,161 @@ describe("update rollback files", () => {
     await restoreRollbackSnapshot({ source: snapshot, resourcesPath: resources });
     expect(fs.readFileSync(path.join(resources, "app.asar"), "utf8")).toBe("v1");
     expect(fs.readFileSync(path.join(resources, "control-plane", "main.js"), "utf8")).toBe("old");
+  });
 
+  it("keeps streamed rollback hashes compatible with the previous file digests", async () => {
+    const root = temporaryDirectory();
+    const resources = path.join(root, "resources");
+    fs.mkdirSync(path.join(resources, "control-plane"), { recursive: true });
+    fs.writeFileSync(path.join(resources, "control-plane", "main.js"), "old");
+    fs.writeFileSync(path.join(resources, "update-public-key.pem"), "key");
+    const snapshot = path.join(root, "backup", "resources");
+    await createRollbackSnapshot({ resourcesPath: resources, destination: snapshot });
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(snapshot, "rollback-manifest.json"), "utf8"),
+    ) as {
+      entries: Record<string, { files: number; bytes: number; sha256: string }>;
+    };
+
+    const singleFile = path.join(resources, "update-public-key.pem");
+    const singleData = fs.readFileSync(singleFile);
+    const singleHash = createHash("sha256")
+      .update(`${path.basename(singleFile)}:${singleData.length}:`)
+      .update(singleData)
+      .digest("hex");
+    expect(manifest.entries["update-public-key.pem"]).toEqual({
+      files: 1,
+      bytes: singleData.length,
+      sha256: singleHash,
+    });
+
+    const nestedData = fs.readFileSync(path.join(resources, "control-plane", "main.js"));
+    const nestedHash = createHash("sha256")
+      .update(`${Buffer.byteLength("main.js")}:`)
+      .update("main.js")
+      .update(`:${nestedData.length}:`)
+      .update(nestedData)
+      .digest("hex");
+    expect(manifest.entries["control-plane"]).toEqual({
+      files: 1,
+      bytes: nestedData.length,
+      sha256: nestedHash,
+    });
+  });
+
+  it("writes a versioned database Manifest and restores the verified backup", async () => {
+    const root = temporaryDirectory();
+    const { databasePath, backupPath } = await createTestBackup(root);
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(backupPath, "manifest.json"), "utf8"),
+    ) as {
+      version: number;
+      appVersion: string;
+      files: Record<string, { sizeBytes: number; sha256: string }>;
+    };
+    const backupFile = path.join(backupPath, "agent-in-box.sqlite");
+    expect(manifest.version).toBe(1);
+    expect(manifest.appVersion).toBe("1.0.0");
+    expect(manifest.files["agent-in-box.sqlite"]?.sizeBytes).toBe(fs.statSync(backupFile).size);
+    expect(manifest.files["agent-in-box.sqlite"]?.sha256).toBe(
+      createHash("sha256").update(fs.readFileSync(backupFile)).digest("hex"),
+    );
+
+    writeDatabaseValues(databasePath, ["after"]);
+    await restoreDatabase({ backupPath, databasePath });
+    expect(readDatabaseValues(databasePath)).toEqual(["before"]);
+  });
+
+  it("refuses a truncated database backup without replacing the current database", async () => {
+    const root = temporaryDirectory();
+    const { databasePath, backupPath } = await createTestBackup(root);
+    const backupFile = path.join(backupPath, "agent-in-box.sqlite");
+    fs.truncateSync(backupFile, fs.statSync(backupFile).size - 16);
+    writeDatabaseValues(databasePath, ["current"]);
+
+    await expect(restoreDatabase({ backupPath, databasePath })).rejects.toThrow("大小校验失败");
+    expect(readDatabaseValues(databasePath)).toEqual(["current"]);
+  });
+
+  it("refuses a tampered database backup without replacing the current database", async () => {
+    const root = temporaryDirectory();
+    const { databasePath, backupPath } = await createTestBackup(root);
+    const backupFile = path.join(backupPath, "agent-in-box.sqlite");
+    const contents = fs.readFileSync(backupFile);
+    const offset = Math.floor(contents.length / 2);
+    contents[offset] = contents[offset]! ^ 0xff;
+    fs.writeFileSync(backupFile, contents);
+    writeDatabaseValues(databasePath, ["current"]);
+
+    await expect(restoreDatabase({ backupPath, databasePath })).rejects.toThrow("SHA-256 校验失败");
+    expect(readDatabaseValues(databasePath)).toEqual(["current"]);
+  });
+
+  it("runs SQLite integrity validation after database checksum validation", async () => {
+    const root = temporaryDirectory();
+    const { databasePath, backupPath } = await createTestBackup(root);
+    const backupFile = path.join(backupPath, "agent-in-box.sqlite");
+    const corrupted = Buffer.from("checksums match, but this is not SQLite");
+    fs.writeFileSync(backupFile, corrupted);
+    const manifestPath = path.join(backupPath, "manifest.json");
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as {
+      files: Record<string, { sizeBytes: number; sha256: string }>;
+    };
+    manifest.files["agent-in-box.sqlite"] = {
+      sizeBytes: corrupted.length,
+      sha256: createHash("sha256").update(corrupted).digest("hex"),
+    };
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+    writeDatabaseValues(databasePath, ["current"]);
+    const currentContents = fs.readFileSync(databasePath);
+
+    await expect(restoreDatabase({ backupPath, databasePath })).rejects.toThrow();
+    expect(fs.readFileSync(databasePath)).toEqual(currentContents);
+    expect(readDatabaseValues(databasePath)).toEqual(["current"]);
+  });
+
+  it("refuses a backup with a missing WAL without replacing the current database", async () => {
+    const root = temporaryDirectory();
+    const { databasePath, backupPath } = await createWalTestBackup(root);
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(backupPath, "manifest.json"), "utf8"),
+    ) as { files: Record<string, unknown> };
+    expect(manifest.files["agent-in-box.sqlite-wal"]).toBeDefined();
+    fs.rmSync(path.join(backupPath, "agent-in-box.sqlite-wal"));
+    writeDatabaseValues(databasePath, ["current"]);
+
+    await expect(restoreDatabase({ backupPath, databasePath })).rejects.toThrow(
+      "数据库备份不存在或不是普通文件",
+    );
+    expect(readDatabaseValues(databasePath)).toEqual(["current"]);
+  });
+
+  it("restores an intact WAL backup including its committed rows", async () => {
+    const root = temporaryDirectory();
+    const { databasePath, backupPath } = await createWalTestBackup(root);
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(backupPath, "manifest.json"), "utf8"),
+    ) as { files: Record<string, unknown> };
+    expect(manifest.files["agent-in-box.sqlite-wal"]).toBeDefined();
+    writeDatabaseValues(databasePath, ["current"]);
+
+    await restoreDatabase({ backupPath, databasePath });
+    expect(readDatabaseValues(databasePath)).toEqual(["wal-backup"]);
+  });
+
+  it("rejects an invalid SQLite database without publishing a backup", async () => {
+    const root = temporaryDirectory();
     const databasePath = path.join(root, "data", "agent-in-box.sqlite");
+    const backupPath = path.join(root, "backup", "database");
     fs.mkdirSync(path.dirname(databasePath), { recursive: true });
-    fs.writeFileSync(databasePath, "before");
-    const backup = path.join(root, "backup", "database");
-    await backupDatabase({ databasePath, destination: backup });
-    fs.writeFileSync(databasePath, "after");
-    await restoreDatabase({ backupPath: backup, databasePath });
-    expect(fs.readFileSync(databasePath, "utf8")).toBe("before");
+    fs.writeFileSync(databasePath, "not a sqlite database");
+
+    await expect(
+      backupDatabase({ databasePath, destination: backupPath, appVersion: "1.0.0" }),
+    ).rejects.toThrow();
+    expect(fs.existsSync(backupPath)).toBe(false);
+    expect(fs.readdirSync(path.dirname(backupPath))).toEqual([]);
+    expect(fs.readFileSync(databasePath, "utf8")).toBe("not a sqlite database");
   });
 
   it("orders prereleases before the matching stable version", () => {

@@ -25,6 +25,18 @@ export interface InboundEventDraft {
 export type AcceptInboundResult = "enqueued" | "duplicate";
 
 /**
+ * Raised when a brand-new event cannot be admitted because the durable ingress
+ * queue is full. Transports must not ACK the platform in this case; the event
+ * is retryable and acknowledging it would silently drop a real message.
+ */
+export class IngressCapacityError extends Error {
+  constructor(message = "bot ingress capacity exceeded") {
+    super(message);
+    this.name = "IngressCapacityError";
+  }
+}
+
+/**
  * Implemented by the caller with durable storage (for example SQLite
  * `INSERT OR IGNORE`). `addIfAbsent` must be atomic and must persist before
  * resolving `true`, otherwise events can be replayed after an app restart.

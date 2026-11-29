@@ -813,6 +813,12 @@ func (p *QemuProvider) failStart(metadata *vmMetadata, err error) (VmState, erro
 // killAndWait force-terminates a launch and waits until the exact process is
 // gone. It never reports success for a process that might still own the disk.
 func (p *QemuProvider) killAndWait(pid int, startTicks uint64) error {
+	// Refuse to signal a PID that no longer matches the recorded creation
+	// time. On Linux the platform layer additionally pins the process via
+	// pidfd before sending the signal.
+	if startTicks > 0 && !processIdentityAlive(pid, startTicks) {
+		return nil
+	}
 	if err := killProcess(pid); err != nil {
 		return err
 	}
@@ -979,6 +985,21 @@ func (p *QemuProvider) StartVm(ctx context.Context, vmID string) (VmState, error
 	defer stderr.Close()
 	command.Stdout = stderr
 	command.Stderr = stderr
+	launchID, err := newLaunchID()
+	if err != nil {
+		return VmState{}, err
+	}
+	// Persist the launch intent before the process exists. A crash between
+	// fork and the PID write then leaves a `starting` record with a LaunchID,
+	// which makes stopped-only operations fail closed instead of deleting a
+	// disk that a live QEMU may still own.
+	metadata.State.LaunchID = launchID
+	metadata.State.PowerState = PowerStarting
+	metadata.State.LastError = ""
+	metadata.State.PID = 0
+	if err := p.save(metadata); err != nil {
+		return p.failStart(metadata, fmt.Errorf("save launch intent: %w", err))
+	}
 	if err := command.Start(); err != nil {
 		metadata.State.PowerState = PowerError
 		metadata.State.LastError = err.Error()
@@ -988,13 +1009,6 @@ func (p *QemuProvider) StartVm(ctx context.Context, vmID string) (VmState, error
 	metadata.State.PID = command.Process.Pid
 	metadata.State.PowerState = PowerStarting
 	metadata.State.LastError = ""
-	launchID, err := newLaunchID()
-	if err != nil {
-		_ = command.Process.Kill()
-		_ = command.Wait()
-		return VmState{}, err
-	}
-	metadata.State.LaunchID = launchID
 	if ticks, ticksErr := processStartTicks(command.Process.Pid); ticksErr == nil {
 		metadata.State.ProcessStartTicks = ticks
 	}
@@ -1376,10 +1390,44 @@ func (p *QemuProvider) failSuspendResume(metadata *vmMetadata, err error) (VmSta
 }
 
 func (p *QemuProvider) requireStopped(metadata *vmMetadata) error {
-	if metadata.State.PID > 0 && processIdentityAlive(metadata.State.PID, metadata.State.ProcessStartTicks) {
+	if metadata.State.PowerState == PowerStarting {
+		// A launch intent was persisted but its process identity was not.
+		// Delete/snapshot must not guess that the VM is stopped.
+		return ErrNotStopped
+	}
+	alive := metadata.State.PID > 0 && processIdentityAlive(metadata.State.PID, metadata.State.ProcessStartTicks)
+	if !alive {
+		// Recover a start that crashed before the PID was persisted. Delete and
+		// snapshot must never treat a live QEMU discovered only in qemu.pid as
+		// stopped.
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		adopted := p.adoptPidfile(ctx, metadata)
+		cancel()
+		if adopted {
+			_ = p.save(metadata)
+			alive = true
+		}
+	}
+	if alive {
+		return ErrNotStopped
+	}
+	// Identity of a live pidfile process could not be confirmed: fail closed.
+	if pid := p.readPidfile(metadata); pid > 0 && processAlive(pid) {
 		return ErrNotStopped
 	}
 	return nil
+}
+
+func (p *QemuProvider) readPidfile(metadata *vmMetadata) int {
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(metadata.State.DiskPath), "qemu.pid"))
+	if err != nil {
+		return 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		return 0
+	}
+	return pid
 }
 
 func (p *QemuProvider) CreateSnapshot(ctx context.Context, vmID string, tag string) (VmState, error) {

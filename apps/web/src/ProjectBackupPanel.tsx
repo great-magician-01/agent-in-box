@@ -1,5 +1,5 @@
 /* eslint-disable react-hooks/set-state-in-effect -- backup snapshots reload from the server */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   ProjectBackupImpact,
   ProjectBackupRecord,
@@ -25,6 +25,7 @@ export function ProjectBackupPanel({
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [impact, setImpact] = useState<ProjectBackupImpact | null>(null);
+  const impactGeneration = useRef(0);
 
   const projectId = project.project.id;
 
@@ -75,20 +76,27 @@ export function ProjectBackupPanel({
   async function inspect(backup: ProjectBackupRecord): Promise<void> {
     setError(null);
     setMessage(null);
+    const generation = ++impactGeneration.current;
     try {
-      setImpact(await api.projectBackupImpact(projectId, backup.id));
+      const next = await api.projectBackupImpact(projectId, backup.id);
+      if (generation !== impactGeneration.current || next.backup.id !== backup.id) {
+        return;
+      }
+      setImpact(next);
     } catch (cause) {
+      if (generation !== impactGeneration.current) return;
       setError(errorMessage(cause));
     }
   }
 
   async function restore(backup: ProjectBackupRecord): Promise<void> {
     if (!impact || impact.backup.id !== backup.id) return;
+    const target = impact;
     const restored = await run(() =>
       api.restoreProjectBackup(projectId, backup.id, { confirm: true }),
     );
     if (restored) {
-      setImpact(null);
+      setImpact((current) => (current === target ? null : current));
       setMessage("项目工作目录已恢复；共享 VM 的其他项目目录和系统状态未回滚。");
     }
   }

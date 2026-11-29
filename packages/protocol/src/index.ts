@@ -156,6 +156,8 @@ export interface TaskRecord {
   projectId: Id;
   vmId: Id;
   originConversationId: Id;
+  /** Bot/Router turn that requested this task, when known. */
+  originTurnId?: Id | null;
   assignedWorkerId: Id | null;
   targetWorkerId: Id | null;
   parentTaskId: Id | null;
@@ -317,12 +319,18 @@ export interface HealthResponse {
   startedAt: IsoTimestamp;
   now: IsoTimestamp;
   /**
-   * Installation nonce injected by the desktop shell. It lets the shell prove
-   * that a process on the fixed control-plane port is the child it spawned
-   * (or the same installation's previous child), instead of an arbitrary
-   * local process that merely answers the health check.
+   * Installation nonce injected by the desktop shell. Deprecated: it is a
+   * public echo and cannot authenticate an instance. New peers use
+   * instanceId + instanceProof.
    */
   instanceNonce?: string;
+  /** Public identifier of the service instance. */
+  instanceId?: string;
+  /**
+   * HMAC-SHA256(instanceKey, `${service}\n${instanceId}\n${challenge}`) where
+   * challenge comes from the caller's `x-agent-in-box-challenge` header.
+   */
+  instanceProof?: string;
 }
 
 export type ApiErrorCode =

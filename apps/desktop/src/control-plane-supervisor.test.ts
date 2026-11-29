@@ -146,9 +146,10 @@ describe("control plane supervisor", () => {
       AGENT_IN_BOX_CONFIG_DIR: "/config",
       CONTROL_PLANE_HOST: "127.0.0.1",
       CONTROL_PLANE_PORT: "3123",
-      AGENT_IN_BOX_INSTANCE_NONCE: instanceNonce,
       ELECTRON_RUN_AS_NODE: "1",
     });
+    expect(captured?.env?.AGENT_IN_BOX_INSTANCE_ID).toMatch(/^[0-9a-f]{32}$/);
+    expect(captured?.env?.AGENT_IN_BOX_INSTANCE_NONCE).toBeUndefined();
     expect(captured?.cwd).toBe("/service");
 
     await supervisor.stop();

@@ -76,6 +76,10 @@ interface ActiveRouter {
   aborting: boolean;
   lastTool: string | null;
   turnTimer: NodeJS.Timeout | null;
+  /** Current Router/Bot turn, echoed in message and status events. */
+  turnId: string | null;
+  /** Detaches this session engine's listener when the session is replaced. */
+  unsubscribe: () => void;
 }
 
 const DEFAULT_SYSTEM_PROMPT = [
@@ -176,6 +180,7 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     const active = this.active;
     this.active = null;
     if (!active) return;
+    active.unsubscribe();
     if (active.turnTimer) clearTimeout(active.turnTimer);
     await active.engine.dispose?.().catch(() => undefined);
     await this.tokens.revokeRouter(active.modelTokenId, "router_stopped").catch(() => undefined);
@@ -335,23 +340,30 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     }));
   }
 
-  async send(textInput: unknown): Promise<RouterSendResult> {
+  async send(textInput: unknown, turnIdInput?: string | null): Promise<RouterSendResult> {
     const text = typeof textInput === "string" ? textInput.trim() : "";
     if (!text || text.length > 20_000) {
       throw new PersistenceError("validation_failed", "Router 消息必须为 1～20000 个字符");
     }
+    const requestedTurn = typeof turnIdInput === "string" ? turnIdInput.trim() : "";
+    if (requestedTurn && !/^[A-Za-z0-9._:-]{1,200}$/.test(requestedTurn)) {
+      throw new PersistenceError("validation_failed", "Router turnId 格式无效");
+    }
+    const turnId = requestedTurn || randomUUID();
     const conversationId = await this.ensureConversation();
     const current = await this.requireSessionRow(conversationId);
     if (this.turnInFlight || current.status === "running") {
       throw new PersistenceError("conflict", "Router 仍在处理上一条消息，请稍候或中止");
     }
     this.turnInFlight = true;
+    let active: ActiveRouter | null = null;
     try {
-      const userMessage = await this.appendMessage(conversationId, "user", text);
+      const userMessage = await this.appendMessage(conversationId, "user", text, turnId);
       await this.db
         .updateTable("router_sessions")
         .set({
           status: "running",
+          active_turn_id: turnId,
           last_error: null,
           last_active_at: nowIso(),
           updated_at: nowIso(),
@@ -360,24 +372,26 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
         .execute();
       await this.outbox.append(
         "router.status_changed",
-        { conversationId, status: "running", error: null },
+        { conversationId, status: "running", error: null, turnId },
         nowIso(),
       );
-      const active = await this.ensureSession(conversationId);
-      active.textBuffer = "";
-      active.aborting = false;
+      const session = await this.ensureSession(conversationId);
+      active = session;
+      session.turnId = turnId;
+      session.textBuffer = "";
+      session.aborting = false;
       await this.db
         .updateTable("router_sessions")
         .set({ status: "running", last_error: null, updated_at: nowIso() })
         .where("conversation_id", "=", conversationId)
         .execute();
-      if (active.turnTimer) clearTimeout(active.turnTimer);
-      active.turnTimer = setTimeout(
-        () => void this.timeoutTurn(conversationId, active),
+      if (session.turnTimer) clearTimeout(session.turnTimer);
+      session.turnTimer = setTimeout(
+        () => void this.timeoutTurn(conversationId, session),
         this.turnTimeoutMs,
       );
-      active.turnTimer.unref();
-      await active.engine.prompt(active.sessionId, { text });
+      session.turnTimer.unref();
+      await session.engine.prompt(session.sessionId, { text });
       return {
         conversationId,
         status: "running",
@@ -385,7 +399,7 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
       };
     } catch (error) {
       const message = errorMessage(error);
-      await this.markFailed(conversationId, message);
+      await this.markFailed(conversationId, active, message);
       throw error instanceof PersistenceError
         ? error
         : new PersistenceError("unavailable", `Router 回合启动失败：${message}`);
@@ -444,6 +458,7 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     const active = this.active;
     this.active = null;
     if (active) {
+      active.unsubscribe();
       if (active.turnTimer) clearTimeout(active.turnTimer);
       await active.engine.dispose?.().catch(() => undefined);
       await this.tokens
@@ -577,10 +592,9 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
         `Router 原生会话恢复失败；下一次消息将使用最近对话摘要启动新会话：${errorMessage(error)}`,
       );
     }
-    const subscribed = this.subscribe(conversationId, engine, handle);
     const active: ActiveRouter = {
       engine,
-      sessionId: subscribed.sessionId,
+      sessionId: handle.sessionId,
       modelTokenId: token.context.id,
       toolToken,
       toolTokenExpiresAt,
@@ -588,13 +602,16 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
       aborting: false,
       lastTool: null,
       turnTimer: null,
+      turnId: null,
+      unsubscribe: () => undefined,
     };
+    active.unsubscribe = this.subscribe(active, conversationId, engine, handle);
     this.active = active;
     await this.db
       .updateTable("router_sessions")
       .set({
         status: "idle",
-        session_ref: subscribed.archiveRef ?? existing.session_ref,
+        session_ref: handle.archiveRef ?? existing.session_ref,
         engine_type: "pi-rpc",
         engine_version: handle.engineVersion ?? PI_ENGINE_VERSION,
         session_version: handle.sessionVersion ?? PI_SESSION_FORMAT_VERSION,
@@ -610,21 +627,25 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
   }
 
   private subscribe(
+    active: ActiveRouter,
     conversationId: string,
     engine: WorkerEngine,
     handle: WorkerSessionHandle,
-  ): WorkerSessionHandle {
-    engine.subscribe(handle.sessionId, (event) => {
-      void this.handleEvent(conversationId, event).catch((error: unknown) => {
+  ): () => void {
+    return engine.subscribe(handle.sessionId, (event) => {
+      void this.handleEvent(conversationId, active, event).catch((error: unknown) => {
         this.logger.error(`Router event handling failed: ${errorMessage(error)}`);
       });
     });
-    return handle;
   }
 
-  private async handleEvent(conversationId: string, event: WorkerEngineEvent): Promise<void> {
+  private async handleEvent(
+    conversationId: string,
+    expectedActive: ActiveRouter,
+    event: WorkerEngineEvent,
+  ): Promise<void> {
     const active = this.active;
-    if (!active) return;
+    if (!active || active !== expectedActive) return;
     switch (event.type) {
       case "text_delta":
         active.textBuffer = `${active.textBuffer}${event.delta}`.slice(-200_000);
@@ -642,12 +663,13 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
         return;
       case "session_failed":
         await this.persistPartialText(conversationId, active);
-        await this.markFailed(conversationId, event.message);
+        await this.markFailed(conversationId, active, event.message);
         return;
       case "session_ended":
         await this.persistPartialText(conversationId, active);
         await this.markFailed(
           conversationId,
+          active,
           event.reason === "cancelled"
             ? "Router 进程已停止"
             : `Router 进程异常退出（${event.reason}）`,
@@ -670,13 +692,15 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     }
     if (this.active !== active) return;
     await this.persistPartialText(conversationId, active);
-    await this.markFailed(conversationId, "Router 回合超过最大时长，已中止");
+    await this.markFailed(conversationId, active, "Router 回合超过最大时长，已中止");
   }
 
   private async persistPartialText(conversationId: string, active: ActiveRouter): Promise<void> {
+    if (this.active !== active) return;
     const text = active.textBuffer.trim();
     active.textBuffer = "";
-    if (text) await this.appendMessage(conversationId, "assistant", text.slice(0, 100_000));
+    if (text)
+      await this.appendMessage(conversationId, "assistant", text.slice(0, 100_000), active.turnId);
   }
 
   private async finishTurn(
@@ -695,29 +719,46 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     const text = active.textBuffer.trim();
     active.textBuffer = "";
     if (text) {
-      await this.appendMessage(conversationId, "assistant", text.slice(0, 100_000));
+      await this.appendMessage(conversationId, "assistant", text.slice(0, 100_000), active.turnId);
     }
+    // A replacement session may have started while the message was appended.
+    if (this.active !== active) return;
+    const turnId = active.turnId;
+    active.turnId = null;
     const status: RouterStatus = errorCode ? "failed" : "idle";
     const error = errorCode ? (active.aborting ? "Router 回合已被用户中止" : errorCode) : null;
-    await this.db
+    let update = this.db
       .updateTable("router_sessions")
       .set({
         status,
+        active_turn_id: null,
         last_error: error,
         last_active_at: nowIso(),
         updated_at: nowIso(),
       })
-      .where("conversation_id", "=", conversationId)
-      .execute();
-    await this.outbox.append("router.status_changed", { conversationId, status, error }, nowIso());
+      .where("conversation_id", "=", conversationId);
+    if (turnId) update = update.where("active_turn_id", "=", turnId);
+    await update.execute();
+    await this.outbox.append(
+      "router.status_changed",
+      { conversationId, status, error, ...(turnId ? { turnId } : {}) },
+      nowIso(),
+    );
   }
 
-  private async markFailed(conversationId: string, message: string): Promise<void> {
+  private async markFailed(
+    conversationId: string,
+    expectedActive: ActiveRouter | null,
+    message: string,
+  ): Promise<void> {
+    if (expectedActive ? this.active !== expectedActive : this.active !== null) return;
     this.turnInFlight = false;
     this.toolBroker.cancel(conversationId);
     const active = this.active;
+    const failedTurnId = active?.turnId ?? null;
     this.active = null;
     if (active) {
+      active.unsubscribe();
       if (active.turnTimer) clearTimeout(active.turnTimer);
       try {
         await active.engine.dispose?.();
@@ -726,21 +767,28 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
       }
       await this.tokens.revokeRouter(active.modelTokenId, "router_failed");
     }
-    await this.db
+    let update = this.db
       .updateTable("router_sessions")
       .set({
         status: "failed",
+        active_turn_id: null,
         last_error: message.slice(0, 2000),
         tool_token_hash: null,
         tool_token_expires_at: null,
         last_active_at: nowIso(),
         updated_at: nowIso(),
       })
-      .where("conversation_id", "=", conversationId)
-      .execute();
+      .where("conversation_id", "=", conversationId);
+    if (failedTurnId) update = update.where("active_turn_id", "=", failedTurnId);
+    await update.execute();
     await this.outbox.append(
       "router.status_changed",
-      { conversationId, status: "failed", error: message.slice(0, 2000) },
+      {
+        conversationId,
+        status: "failed",
+        error: message.slice(0, 2000),
+        ...(failedTurnId ? { turnId: failedTurnId } : {}),
+      },
       nowIso(),
     );
   }
@@ -750,6 +798,7 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     if (!active || !this.conversationId) return;
     try {
       await this.tokens.renewRouter(active.modelTokenId);
+      if (this.active !== active) return;
       const expiresAt = this.now().getTime() + this.toolTokenTtlMs;
       active.toolTokenExpiresAt = expiresAt;
       await this.db
@@ -930,6 +979,7 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     conversationId: string,
     role: "user" | "assistant",
     content: string,
+    turnId?: string | null,
   ): Promise<RouterMessageRecord> {
     const now = nowIso();
     const id = randomUUID();
@@ -950,7 +1000,11 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
         .where("id", "=", conversationId)
         .execute();
     });
-    await this.outbox.append("router.message", { conversationId, messageId: id, role }, now);
+    await this.outbox.append(
+      "router.message",
+      { conversationId, messageId: id, role, ...(turnId ? { turnId } : {}) },
+      now,
+    );
     return { id, conversationId, role, content: content.slice(0, 100_000), createdAt: now };
   }
 }

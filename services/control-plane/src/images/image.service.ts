@@ -15,7 +15,7 @@ import type {
   ImageRecord,
   ImageStatus,
 } from "@agent-in-box/protocol";
-import type { Kysely } from "kysely";
+import { sql, type Kysely } from "kysely";
 import { Subject } from "rxjs";
 import { DatabaseService } from "../persistence/database.service";
 import { NotFoundError, PersistenceError } from "../persistence/errors";
@@ -134,8 +134,11 @@ function normalizeManifest(value: unknown): ImageManifest {
     image.fileName,
     ...(image.seed ? [image.seed.fileName] : []),
   ]);
-  if (new Set(ids).size !== ids.length || new Set(names).size !== names.length) {
-    throw new PersistenceError("validation_failed", "镜像 ID 和工件文件名必须唯一");
+  // Windows/NTFS treats names that differ only by case as the same file, so a
+  // case-sensitive JS Set would admit two records that overwrite each other.
+  const nameKeys = names.map((name) => name.toLowerCase());
+  if (new Set(ids).size !== ids.length || new Set(nameKeys).size !== nameKeys.length) {
+    throw new PersistenceError("validation_failed", "镜像 ID 和工件文件名必须唯一（不区分大小写）");
   }
   return { schemaVersion: 1, allowedHosts, images };
 }
@@ -221,7 +224,7 @@ export class ImageService implements OnModuleInit, OnModuleDestroy {
         const fileNameOwner = await this.db
           .selectFrom("images")
           .select("id")
-          .where("file_name", "=", entry.fileName)
+          .where(sql<boolean>`lower(file_name) = ${entry.fileName.toLowerCase()}`)
           .where("id", "!=", entry.id)
           .executeTakeFirst();
         if (fileNameOwner) {

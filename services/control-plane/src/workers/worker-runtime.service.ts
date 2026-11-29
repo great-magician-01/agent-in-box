@@ -132,6 +132,10 @@ interface ActiveWorker {
   eventQueue: Promise<void>;
   textBuffer: string;
   aborting: boolean;
+  /** True while a turn is being torn down; blocks a new claim on this session. */
+  finishing: boolean;
+  /** Shared cleanup promise so concurrent finishers await the same teardown. */
+  finishingPromise: Promise<void> | null;
   contextInjection: boolean;
   restoreMode: WorkerRestoreMode | null;
   restoredAt: string | null;
@@ -195,6 +199,25 @@ function assertImageCapableWorkerModel(model: ResolvedModel): void {
     throw new PersistenceError(
       "validation_failed",
       `Worker 模型 ${model.provider.id}/${model.model.id} 未声明 image 输入；Computer Use Worker 需要多模态模型`,
+    );
+  }
+}
+
+export interface WorkerExecutionExpectation {
+  taskId: string;
+  executionAttempt: number;
+}
+
+/** Accepts a task generation only while the Worker still owns exactly it. */
+function assertExpectedExecution(
+  active: { taskId: string | null; executionAttempt: number | null },
+  expected?: WorkerExecutionExpectation,
+): void {
+  if (!expected) return;
+  if (active.taskId !== expected.taskId || active.executionAttempt !== expected.executionAttempt) {
+    throw new PersistenceError(
+      "conflict",
+      "Worker 已切换到其他任务或执行代际，拒绝把指令发送给当前回合",
     );
   }
 }
@@ -520,31 +543,45 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     return { taskId: task.task.id, worker: await this.get(workerId) };
   }
 
-  async steer(workerId: string, input: WorkerPromptRequest): Promise<WorkerSteerResult> {
+  async steer(
+    workerId: string,
+    input: WorkerPromptRequest,
+    expected?: WorkerExecutionExpectation,
+  ): Promise<WorkerSteerResult> {
     const worker = await this.requireWorker(workerId);
     const active = this.active.get(workerId);
     if (!active || !active.taskId)
       throw new PersistenceError("conflict", "Worker 当前没有运行中的任务");
+    assertExpectedExecution(active, expected);
     const task = await this.tasks.get(active.taskId);
     if (!task || task.status !== "running") {
       throw new PersistenceError("conflict", "Worker 当前任务不处于运行状态");
     }
+    const taskId = active.taskId;
     const text = validatePromptText(input?.text);
     const turn = currentTurn(active);
     const disposition = await active.connection.steer(active.sessionId, {
       text,
       ...(turn ? { turn } : {}),
     });
+    // Attribute the input to the generation captured before the RPC, never to
+    // whatever the Worker happens to own when the call returns.
     await this.recordInput(workerId, "steer", text, disposition);
-    await this.appendMessage(worker, active.taskId, "user", "steer", text);
-    await this.tasks.recordWorkerEvent(active.taskId, "worker.steer", { disposition });
-    return { disposition, taskId: active.taskId };
+    await this.appendMessage(worker, taskId, "user", "steer", text);
+    await this.tasks.recordWorkerEvent(taskId, "worker.steer", { disposition });
+    return { disposition, taskId };
   }
 
-  async followUp(workerId: string, input: WorkerPromptRequest): Promise<WorkerSteerResult> {
+  async followUp(
+    workerId: string,
+    input: WorkerPromptRequest,
+    expected?: WorkerExecutionExpectation,
+  ): Promise<WorkerSteerResult> {
     const worker = await this.requireWorker(workerId);
     const active = this.active.get(workerId);
     if (!active) throw new PersistenceError("conflict", "Worker 会话未连接");
+    assertExpectedExecution(active, expected);
+    const taskId = active.taskId;
     const text = validatePromptText(input?.text);
     const turn = currentTurn(active);
     const disposition = await active.connection.followUp(active.sessionId, {
@@ -552,11 +589,11 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
       ...(turn ? { turn } : {}),
     });
     await this.recordInput(workerId, "follow_up", text, disposition);
-    await this.appendMessage(worker, active.taskId, "user", "follow_up", text);
-    if (active.taskId) {
-      await this.tasks.recordWorkerEvent(active.taskId, "worker.follow_up", { disposition });
+    await this.appendMessage(worker, taskId, "user", "follow_up", text);
+    if (taskId) {
+      await this.tasks.recordWorkerEvent(taskId, "worker.follow_up", { disposition });
     }
-    return { disposition, taskId: active.taskId };
+    return { disposition, taskId };
   }
 
   async abort(workerId: string, reason = "用户中止 Worker 回合"): Promise<WorkerView> {
@@ -1604,6 +1641,8 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
       eventQueue: Promise.resolve(),
       textBuffer: "",
       aborting: false,
+      finishing: false,
+      finishingPromise: null,
       contextInjection: false,
       restoreMode: null,
       restoredAt: null,
@@ -1656,7 +1695,20 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     ) {
       return;
     }
+    const expectedTaskId = active.taskId;
+    const expectedAttempt = active.executionAttempt;
+    const expectedTurnId = active.turnId;
     await this.workers.touch(workerId);
+    // Re-check ownership after the await: the session may have been reused for
+    // a retry, and an event from the old turn must not tear down the new one.
+    if (this.active.get(workerId) !== active) return;
+    if (
+      active.taskId !== expectedTaskId ||
+      active.executionAttempt !== expectedAttempt ||
+      active.turnId !== expectedTurnId
+    ) {
+      return;
+    }
     active.lastHeartbeatAt = Date.now();
     switch (event.type) {
       case "text_delta":
@@ -1685,6 +1737,9 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
         }
         return;
       case "turn_finished":
+        // An explicit abort owns the resulting state; the engine's cancelled
+        // turn event must not race it.
+        if (active.aborting) return;
         await this.finishTurn(workerId, active);
         return;
       case "session_failed":
@@ -1715,52 +1770,95 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     active: ActiveWorker,
     interruptedCode?: string,
   ): Promise<void> {
-    const worker = await this.workers.getWorker(workerId);
-    if (!worker) return;
+    // Snapshot the owning generation synchronously. Everything below works
+    // from this snapshot, never from mutable `active` fields that a later
+    // claim could have replaced.
     const taskId = active.taskId;
     const executionAttempt = active.executionAttempt;
+    const leaseId = active.leaseId;
+    const tokenId = active.tokenId;
+    const cuaTokenId = active.cuaTokenId;
     const summary = active.textBuffer.trim().slice(0, 4000);
+    if (active.finishing) return active.finishingPromise ?? Promise.resolve();
+    active.finishing = true;
     active.textBuffer = "";
     active.contextInjection = false;
+    active.leaseId = null;
+    active.taskId = null;
+    active.executionAttempt = null;
+    active.turnId = null;
+    active.completedTaskAt = null;
+    active.finishingPromise = (async () => {
+      try {
+        await this.finishTurnCleanup(
+          workerId,
+          { taskId, executionAttempt, leaseId, tokenId, cuaTokenId, summary },
+          interruptedCode,
+        );
+      } finally {
+        active.finishing = false;
+        active.finishingPromise = null;
+      }
+    })();
+    return active.finishingPromise;
+  }
+
+  private async finishTurnCleanup(
+    workerId: string,
+    snapshot: {
+      taskId: string | null;
+      executionAttempt: number | null;
+      leaseId: string | null;
+      tokenId: string;
+      cuaTokenId: string;
+      summary: string;
+    },
+    interruptedCode?: string,
+  ): Promise<void> {
+    const { taskId, executionAttempt, summary } = snapshot;
+    const worker = await this.workers.getWorker(workerId);
+    if (!worker) return;
     if (summary) {
       await this.bestEffort("append turn summary", () =>
         this.appendMessage(worker, taskId, "assistant", "event", summary),
       );
     }
-    if (active.leaseId) {
-      const leaseId = active.leaseId;
+    if (snapshot.leaseId) {
+      const leaseId = snapshot.leaseId;
       await this.bestEffort("release execution lease", () =>
         this.leases.release(worker.vmId, leaseId),
       );
-      active.leaseId = null;
     }
-    if (active.tokenId) {
+    if (snapshot.tokenId) {
       await this.bestEffort("unbind model token", () =>
         taskId && executionAttempt !== null
-          ? this.tokens.clearTask(active.tokenId!, taskId, executionAttempt)
+          ? this.tokens.clearTask(snapshot.tokenId, taskId, executionAttempt)
           : Promise.resolve(),
       );
     }
-    if (active.cuaTokenId) {
+    if (snapshot.cuaTokenId) {
       await this.bestEffort("unbind cua token", () =>
         taskId && executionAttempt !== null
-          ? this.cuaTokens.clearTask(active.cuaTokenId!, taskId, executionAttempt)
+          ? this.cuaTokens.clearTask(snapshot.cuaTokenId, taskId, executionAttempt)
           : Promise.resolve(),
       );
     }
-    active.taskId = null;
-    active.executionAttempt = null;
-    active.turnId = null;
-    active.completedTaskAt = null;
     await this.bestEffort("mark inputs delivered", () => this.markInputs(workerId, "delivered"));
-    await this.bestEffort("update worker runtime", () =>
-      this.workers.updateRuntime(workerId, {
+    await this.bestEffort("update worker runtime", async () => {
+      if (taskId !== null && executionAttempt !== null) {
+        const cleared = await this.workers.finishTurnIfCurrent(workerId, taskId, executionAttempt);
+        if (!cleared) {
+          this.logger.warn(`Worker ${workerId} 已由新任务代际接管，跳过旧回合的 idle 写入`);
+        }
+        return;
+      }
+      await this.workers.updateRuntime(workerId, {
         status: "idle",
         currentTaskId: null,
         currentExecutionAttempt: null,
         lastHeartbeatAt: nowIso(),
-      }),
-    );
+      });
+    });
     if (taskId) {
       const task = await this.tasks.get(taskId).catch(() => null);
       if (task?.status === "completed") {
@@ -2156,18 +2254,40 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
       await this.workers.releaseClaim(worker.id);
       return;
     }
+    if (active.finishing) {
+      // A previous turn is still tearing down; starting a new prompt now would
+      // interleave two turns on the same session.
+      await this.tasks.fail(
+        claimed.id,
+        "worker_finishing",
+        "Worker 正在结束上一回合，任务未启动；请重试",
+      );
+      await this.workers.releaseClaim(worker.id);
+      return;
+    }
     try {
       const lease = await this.leases.acquire({
         vmId: worker.vmId,
         owner: "worker",
         taskId: claimed.id,
       });
+      if (active.finishing) {
+        await this.leases.release(worker.vmId, lease.id).catch(() => undefined);
+        await this.tasks.fail(
+          claimed.id,
+          "worker_finishing",
+          "Worker 正在结束上一回合，任务未启动；请重试",
+        );
+        await this.workers.releaseClaim(worker.id);
+        return;
+      }
       const executionAttempt = claimed.attemptCount;
       const turnId = randomUUID();
       active.leaseId = lease.id;
       active.taskId = claimed.id;
       active.executionAttempt = executionAttempt;
       active.turnId = turnId;
+      active.aborting = false;
       active.textBuffer = "";
       active.completedTaskAt = null;
       active.lastLeaseRenewAt = Date.now();

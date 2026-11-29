@@ -101,6 +101,20 @@ interface TaskBinding {
   executionAttempt: number;
 }
 
+/** Mutable counters scoped to one execution generation. */
+interface ExecutionPatch {
+  requires_observation?: number;
+  step_count?: number;
+  action_count?: number;
+  no_progress_streak?: number;
+  duplicate_streak?: number;
+  completion_attempts?: number;
+  last_action_signature?: string | null;
+  last_action_at?: string | null;
+  ended_at?: string | null;
+  outcome?: string | null;
+}
+
 const WAIT_ACTION = new Set<ComputerActionType>(["wait"]);
 
 @Injectable()
@@ -127,35 +141,49 @@ export class CuaExecutionService {
     vmId: string;
     executionAttempt: number;
   }): Promise<TaskExecutionStateView> {
-    const task = await this.tasks.get(input.taskId);
-    if (!task || task.attemptCount !== input.executionAttempt) {
-      throw new PersistenceError("conflict", "任务执行代际已变化，拒绝启动旧执行");
-    }
     const policy = await this.policies.effectiveForTask(input.taskId);
     const startedAt = this.now();
     const deadlineAt = new Date(startedAt.getTime() + policy.maxDurationMs);
-    await this.db
-      .insertInto("task_execution_state")
-      .values({
-        task_id: input.taskId,
-        worker_id: input.workerId,
-        vm_id: input.vmId,
-        execution_attempt: input.executionAttempt,
-        started_at: startedAt.toISOString(),
-        deadline_at: deadlineAt.toISOString(),
-        step_count: 0,
-        action_count: 0,
-        no_progress_streak: 0,
-        duplicate_streak: 0,
-        completion_attempts: 0,
-        requires_observation: 1,
-        last_action_signature: null,
-        last_action_at: null,
-        ended_at: null,
-        outcome: null,
-      })
-      .onConflict((conflict) =>
-        conflict.column("task_id").doUpdateSet({
+    await this.db.transaction().execute(async (trx) => {
+      // Re-read the task generation inside the write transaction. The earlier
+      // policy lookup may have awaited long enough for a retry to advance the
+      // task; a stale starter must never reset the new generation's state.
+      const task = await trx
+        .selectFrom("tasks")
+        .select(["attempt_count", "assigned_worker_id", "vm_id"])
+        .where("id", "=", input.taskId)
+        .executeTakeFirst();
+      if (!task || task.attempt_count !== input.executionAttempt) {
+        throw new PersistenceError("conflict", "任务执行代际已变化，拒绝启动旧执行");
+      }
+      if (task.assigned_worker_id !== input.workerId || task.vm_id !== input.vmId) {
+        throw new PersistenceError("conflict", "任务 Worker 或 VM 与启动请求不一致");
+      }
+      const existing = await trx
+        .selectFrom("task_execution_state")
+        .select(["execution_attempt", "worker_id", "vm_id"])
+        .where("task_id", "=", input.taskId)
+        .executeTakeFirst();
+      if (existing && existing.execution_attempt > input.executionAttempt) {
+        throw new PersistenceError("conflict", "任务执行代际已前进，拒绝覆盖新执行状态");
+      }
+      if (
+        existing &&
+        existing.execution_attempt === input.executionAttempt &&
+        existing.worker_id === input.workerId &&
+        existing.vm_id === input.vmId
+      ) {
+        // Repeated start for the same generation is idempotent; counters and
+        // the deadline belong to the first start.
+        return;
+      }
+      if (existing && existing.execution_attempt === input.executionAttempt) {
+        throw new PersistenceError("conflict", "同一执行代际不能由不同 Worker/VM 启动");
+      }
+      await trx
+        .insertInto("task_execution_state")
+        .values({
+          task_id: input.taskId,
           worker_id: input.workerId,
           vm_id: input.vmId,
           execution_attempt: input.executionAttempt,
@@ -171,10 +199,33 @@ export class CuaExecutionService {
           last_action_at: null,
           ended_at: null,
           outcome: null,
-        }),
-      )
-      .execute();
-    return (await this.execution(input.taskId)) as TaskExecutionStateView;
+        })
+        .onConflict((conflict) =>
+          conflict.column("task_id").doUpdateSet({
+            worker_id: input.workerId,
+            vm_id: input.vmId,
+            execution_attempt: input.executionAttempt,
+            started_at: startedAt.toISOString(),
+            deadline_at: deadlineAt.toISOString(),
+            step_count: 0,
+            action_count: 0,
+            no_progress_streak: 0,
+            duplicate_streak: 0,
+            completion_attempts: 0,
+            requires_observation: 1,
+            last_action_signature: null,
+            last_action_at: null,
+            ended_at: null,
+            outcome: null,
+          }),
+        )
+        .execute();
+    });
+    const result = await this.execution(input.taskId);
+    if (!result || result.executionAttempt !== input.executionAttempt) {
+      throw new PersistenceError("conflict", "任务执行代际在启动期间已变化");
+    }
+    return result;
   }
 
   async finishExecution(
@@ -220,17 +271,20 @@ export class CuaExecutionService {
     token: CuaTokenContext,
     input: { actionId?: string } = {},
   ): Promise<CuaObservation> {
-    const binding = await this.requireBinding(token, ["running"]);
-    return this.withTaskLock(binding.task.id, async () => {
-      const policy = await this.policies.effective(binding.projectId);
-      await this.consumeStep(binding.task, policy);
+    const initialBinding = await this.requireBinding(token, ["running"]);
+    return this.withTaskLock(initialBinding.task.id, async () => {
+      const policy = await this.policies.effective(initialBinding.projectId);
+      await this.consumeStep(initialBinding, policy);
       let observed: Awaited<ReturnType<GuestService["observe"]>>;
       try {
-        observed = await this.guest.observe(binding.vmId);
+        observed = await this.guest.observe(initialBinding.vmId);
       } catch (error) {
-        await this.blockForHumanRequired(binding.task, error);
+        await this.blockForHumanRequired(initialBinding.task, error);
         throw error;
       }
+      // The guest call is an async boundary: a retry or cancellation may have
+      // advanced the task generation while the screenshot was in flight.
+      const binding = await this.requireBinding(token, ["running"]);
       const screenshot = await this.storeScreenshot(
         binding,
         "observation",
@@ -240,11 +294,7 @@ export class CuaExecutionService {
         observed.desktop.dpi ?? null,
         observed.desktop.scaleFactor ?? null,
       );
-      await this.db
-        .updateTable("task_execution_state")
-        .set({ requires_observation: 0 })
-        .where("task_id", "=", binding.task.id)
-        .execute();
+      await this.updateExecution(binding, { requires_observation: 0 });
       await this.tasks.recordWorkerEvent(binding.task.id, "worker.observation", {
         actionId: input.actionId ?? screenshot.id,
         screenshotId: screenshot.id,
@@ -328,11 +378,7 @@ export class CuaExecutionService {
         );
         const desktop = await this.guest.desktop(binding.vmId);
         if (desktop.width !== source.width || desktop.height !== source.height) {
-          await this.db
-            .updateTable("task_execution_state")
-            .set({ requires_observation: 1 })
-            .where("task_id", "=", binding.task.id)
-            .execute();
+          await this.updateExecution(binding, { requires_observation: 1 });
           await this.recordRejectedAction(
             binding,
             input,
@@ -378,15 +424,24 @@ export class CuaExecutionService {
           );
         }
       }
-      const step = await this.consumeStep(binding.task, policy);
+      const step = await this.consumeStep(binding, policy);
       const actionRow = await this.insertAction(binding, actionId, converted, source);
       const needsApproval = policy.approvalActionTypes.includes(action.type);
       if (needsApproval) {
-        return this.runWithApproval(token, binding, policy, actionRow, converted, signal);
+        return this.runWithApproval(
+          token,
+          binding,
+          policy,
+          actionRow,
+          converted,
+          signal,
+          input.timeoutMs,
+        );
       }
       signal?.throwIfAborted();
       const current = await this.requireBinding(token, ["running"]);
       return this.executeAction(
+        token,
         current,
         policy,
         actionRow,
@@ -394,6 +449,7 @@ export class CuaExecutionService {
         step,
         false,
         input.timeoutMs,
+        signal,
       );
     });
   }
@@ -432,11 +488,7 @@ export class CuaExecutionService {
       }
       const desktop = await this.guest.desktop(binding.vmId);
       if (desktop.width !== source.width || desktop.height !== source.height) {
-        await this.db
-          .updateTable("task_execution_state")
-          .set({ requires_observation: 1 })
-          .where("task_id", "=", binding.task.id)
-          .execute();
+        await this.updateExecution(binding, { requires_observation: 1 });
         throw new PersistenceError(
           "conflict",
           "显示分辨率已变化，截图已失效；请重新观察后再请求人工处理",
@@ -518,11 +570,7 @@ export class CuaExecutionService {
         throw new PersistenceError("conflict", "任务超过最大执行时间，完成校验被拒绝");
       }
       const attempts = execution.completionAttempts + 1;
-      await this.db
-        .updateTable("task_execution_state")
-        .set({ completion_attempts: attempts })
-        .where("task_id", "=", binding.task.id)
-        .execute();
+      await this.updateExecution(binding, { completion_attempts: attempts });
       if (attempts > 3) {
         await this.blockTask(
           binding.task,
@@ -786,6 +834,7 @@ export class CuaExecutionService {
     actionRow: ActionRow,
     action: ComputerAction,
     signal?: AbortSignal,
+    timeoutMs?: number,
   ): Promise<CuaActionResult> {
     await this.tasks.transition(binding.task.id, "waiting_approval", {
       summary: `等待人工批准 ${action.type} 动作`,
@@ -869,6 +918,35 @@ export class CuaExecutionService {
       await this.updateActionFailure(actionRow.id, "approval_timeout", "审批已过期，动作未执行");
       throw new PersistenceError("conflict", "审批已过期，动作未执行");
     }
+    // Approval can resolve after the caller disconnected or the execution
+    // deadline elapsed; both must stop the sensitive action before dispatch.
+    signal?.throwIfAborted();
+    const approvedExecution = await this.execution(binding.task.id);
+    if (
+      !approvedExecution ||
+      approvedExecution.endedAt ||
+      approvedExecution.executionAttempt !== binding.executionAttempt
+    ) {
+      await this.updateActionFailure(
+        actionRow.id,
+        "execution_superseded",
+        "审批通过时任务执行代际已变化，动作未执行",
+      );
+      throw new PersistenceError("conflict", "任务执行代际已变化，动作未执行");
+    }
+    if (new Date(approvedExecution.deadlineAt).getTime() <= this.now().getTime()) {
+      await this.blockTask(
+        binding.task,
+        "cua_execution_timeout",
+        "任务超过最大执行时间，审批动作未执行",
+      );
+      await this.updateActionFailure(
+        actionRow.id,
+        "cua_execution_timeout",
+        "审批通过时任务已超过最大执行时间，动作未执行",
+      );
+      throw new PersistenceError("conflict", "任务超过最大执行时间，动作未执行");
+    }
     if (!task || task.status !== "waiting_approval") {
       await this.updateActionFailure(
         actionRow.id,
@@ -880,15 +958,12 @@ export class CuaExecutionService {
     const approvedSource = await this.sourceShot(actionRow);
     if (approvedSource) {
       const desktop = await this.guest.desktop(binding.vmId);
+      signal?.throwIfAborted();
       if (desktop.width !== approvedSource.width || desktop.height !== approvedSource.height) {
         await this.tasks.transition(binding.task.id, "running", {
           summary: "审批期间分辨率变化，动作未执行",
         });
-        await this.db
-          .updateTable("task_execution_state")
-          .set({ requires_observation: 1 })
-          .where("task_id", "=", binding.task.id)
-          .execute();
+        await this.updateExecution(binding, { requires_observation: 1 });
         await this.updateActionFailure(
           actionRow.id,
           "screen_changed_before_execution",
@@ -902,16 +977,20 @@ export class CuaExecutionService {
     });
     const current = await this.requireBinding(token, ["running"]);
     return this.executeAction(
+      token,
       current,
       policy,
       { ...actionRow, status: "pending_approval" },
       action,
       0,
       true,
+      timeoutMs,
+      signal,
     );
   }
 
   private async executeAction(
+    token: CuaTokenContext,
     binding: TaskBinding,
     policy: CuaPolicy,
     actionRow: ActionRow,
@@ -919,6 +998,7 @@ export class CuaExecutionService {
     step: number,
     approved = false,
     timeoutMs?: number,
+    signal?: AbortSignal,
   ): Promise<CuaActionResult> {
     if (
       timeoutMs !== undefined &&
@@ -926,11 +1006,31 @@ export class CuaExecutionService {
     ) {
       throw new PersistenceError("validation_failed", "动作超时必须为 1～30000 毫秒");
     }
+    // Final fence before dispatching input: cancellation, expiry, a retry, or
+    // human takeover may all have happened while approval/observation awaited.
+    signal?.throwIfAborted();
+    const current = await this.requireBinding(token, ["running"]);
+    const currentExecution = await this.execution(current.task.id);
+    if (
+      !currentExecution ||
+      currentExecution.endedAt ||
+      currentExecution.executionAttempt !== current.executionAttempt
+    ) {
+      throw new PersistenceError("conflict", "任务执行代际已变化，动作未执行");
+    }
+    if (new Date(currentExecution.deadlineAt).getTime() <= this.now().getTime()) {
+      await this.blockTask(
+        current.task,
+        "cua_execution_timeout",
+        "任务超过最大执行时间，动作未执行",
+      );
+      throw new PersistenceError("conflict", "任务超过最大执行时间，动作未执行");
+    }
     const started = performance.now();
     let guestResult: { actionId: string; ok: boolean; error?: string };
     try {
-      guestResult = await this.guest.input(binding.vmId, {
-        leaseId: binding.leaseId,
+      guestResult = await this.guest.input(current.vmId, {
+        leaseId: current.leaseId,
         actionId: actionRow.id,
         action: toGuestAction(action),
         ...(action.type === "wait" || action.type === "screenshot"
@@ -942,16 +1042,29 @@ export class CuaExecutionService {
       await this.updateActionFailure(actionRow.id, "guest_input_failed", message);
       if (error instanceof PersistenceError && error.code === "lease_conflict") {
         await this.blockTask(
-          binding.task,
+          current.task,
           "human_control_active",
           "人工已接管该 VM，Computer Use 动作被拒绝",
         );
       }
-      await this.blockForHumanRequired(binding.task, error);
+      await this.blockForHumanRequired(current.task, error);
+      throw error;
+    }
+    // The input has been dispatched and cannot be undone. Re-check the
+    // generation before attributing the resulting screen to this action.
+    let afterBinding: TaskBinding;
+    try {
+      afterBinding = await this.requireBinding(token, ["running"]);
+    } catch (error) {
+      await this.updateActionFailure(
+        actionRow.id,
+        "execution_superseded",
+        "动作已派发，但任务执行代际在返回前已变化；结果未写入新代际",
+      );
       throw error;
     }
     const executedAt = this.now();
-    const after = await this.captureAfter(binding);
+    const after = await this.captureAfter(afterBinding);
     const source = await this.sourceShot(actionRow);
     const afterHash = after?.sha256 ?? null;
     const signature = computerActionSignature(action);
@@ -959,25 +1072,22 @@ export class CuaExecutionService {
     const state = await this.db
       .selectFrom("task_execution_state")
       .select(["action_count", "duplicate_streak", "no_progress_streak", "last_action_signature"])
-      .where("task_id", "=", binding.task.id)
+      .where("task_id", "=", afterBinding.task.id)
+      .where("execution_attempt", "=", afterBinding.executionAttempt)
       .executeTakeFirst();
     const duplicate =
       unchanged && !WAIT_ACTION.has(action.type) && state?.last_action_signature === signature;
     const duplicateStreak = duplicate ? (state?.duplicate_streak ?? 0) + 1 : 0;
     const noProgressStreak =
       unchanged && !WAIT_ACTION.has(action.type) ? (state?.no_progress_streak ?? 0) + 1 : 0;
-    await this.db
-      .updateTable("task_execution_state")
-      .set({
-        action_count: (state?.action_count ?? 0) + 1,
-        duplicate_streak: duplicateStreak,
-        no_progress_streak: noProgressStreak,
-        last_action_signature: signature,
-        last_action_at: executedAt.toISOString(),
-        requires_observation: after ? 0 : 1,
-      })
-      .where("task_id", "=", binding.task.id)
-      .execute();
+    await this.updateExecution(afterBinding, {
+      action_count: (state?.action_count ?? 0) + 1,
+      duplicate_streak: duplicateStreak,
+      no_progress_streak: noProgressStreak,
+      last_action_signature: signature,
+      last_action_at: executedAt.toISOString(),
+      requires_observation: after ? 0 : 1,
+    });
     const displayChanged = Boolean(
       after && source && (after.width !== source.width || after.height !== source.height),
     );
@@ -1011,7 +1121,7 @@ export class CuaExecutionService {
     }
     if (duplicateStreak >= policy.duplicateActionLimit) {
       await this.blockTask(
-        binding.task,
+        afterBinding.task,
         "cua_duplicate_action",
         `连续 ${duplicateStreak} 次重复动作且屏幕无变化，任务已停止`,
       );
@@ -1019,7 +1129,7 @@ export class CuaExecutionService {
     }
     if (noProgressStreak >= policy.noProgressLimit) {
       await this.blockTask(
-        binding.task,
+        afterBinding.task,
         "cua_no_progress",
         `连续 ${noProgressStreak} 次动作后屏幕无变化，任务已停止`,
       );
@@ -1029,7 +1139,7 @@ export class CuaExecutionService {
       throw new PersistenceError("unavailable", "动作已执行，但无法重新捕获屏幕状态");
     }
     return {
-      taskId: binding.task.id,
+      taskId: afterBinding.task.id,
       actionId: actionRow.id,
       status: guestResult.ok ? "executed" : "failed",
       ok: guestResult.ok,
@@ -1040,7 +1150,9 @@ export class CuaExecutionService {
         height: after.height,
         dpi: after.dpi ?? 96,
         scaleFactor: after.scaleFactor ?? 1,
-        dataBase64: (await this.readScreenshot(binding.task.id, after.id)).data.toString("base64"),
+        dataBase64: (await this.readScreenshot(afterBinding.task.id, after.id)).data.toString(
+          "base64",
+        ),
       },
     };
   }
@@ -1235,12 +1347,14 @@ export class CuaExecutionService {
       .execute();
   }
 
-  private async consumeStep(task: TaskRecord, policy: CuaPolicy): Promise<number> {
-    const execution = await this.execution(task.id);
-    if (!execution) throw new PersistenceError("conflict", "任务没有执行状态记录");
+  private async consumeStep(binding: TaskBinding, policy: CuaPolicy): Promise<number> {
+    const execution = await this.execution(binding.task.id);
+    if (!execution || execution.executionAttempt !== binding.executionAttempt) {
+      throw new PersistenceError("conflict", "任务执行状态属于旧代际或已结束");
+    }
     if (new Date(execution.deadlineAt).getTime() <= this.now().getTime()) {
       await this.blockTask(
-        task,
+        binding.task,
         "cua_execution_timeout",
         "任务超过最大执行时间，已停止并等待用户处理",
       );
@@ -1249,18 +1363,31 @@ export class CuaExecutionService {
     const step = execution.stepCount + 1;
     if (step > policy.maxSteps) {
       await this.blockTask(
-        task,
+        binding.task,
         "cua_step_limit",
         `任务超过最大步数 ${policy.maxSteps}，已停止以避免无限点击`,
       );
       throw new PersistenceError("conflict", `任务超过最大步数 ${policy.maxSteps}，已停止`);
     }
-    await this.db
-      .updateTable("task_execution_state")
-      .set({ step_count: step })
-      .where("task_id", "=", task.id)
-      .execute();
+    await this.updateExecution(binding, { step_count: step });
     return step;
+  }
+
+  /**
+   * Writes execution state only while the binding's generation is still
+   * current. Old in-flight work may keep its audit rows, but it must never
+   * mutate a newer execution's counters or observation requirements.
+   */
+  private async updateExecution(binding: TaskBinding, patch: ExecutionPatch): Promise<void> {
+    const result = await this.db
+      .updateTable("task_execution_state")
+      .set(patch)
+      .where("task_id", "=", binding.task.id)
+      .where("execution_attempt", "=", binding.executionAttempt)
+      .executeTakeFirst();
+    if (Number(result.numUpdatedRows ?? 0) === 0) {
+      throw new PersistenceError("conflict", "任务执行代际已变化，拒绝写入旧执行状态");
+    }
   }
 
   private async blockForHumanRequired(task: TaskRecord, error: unknown): Promise<void> {

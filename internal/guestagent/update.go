@@ -87,6 +87,14 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request) {
 			strings.Join(compatibility.Reasons, "; "), compatibility)
 		return
 	}
+	if signatureError := updateSignatureError(manifest, s.updatePublicKey); signatureError != nil {
+		status := http.StatusBadRequest
+		if signatureError.code == "updates_unavailable" {
+			status = http.StatusServiceUnavailable
+		}
+		writeUpdateError(w, status, actionID, signatureError.code, signatureError.Error(), compatibility)
+		return
+	}
 	if s.updateDir == "" {
 		writeUpdateError(w, http.StatusServiceUnavailable, actionID, "updates_unavailable",
 			"guest agent update staging is not configured", compatibility)

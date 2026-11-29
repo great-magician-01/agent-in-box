@@ -6,6 +6,14 @@ interface MigrationDefinition {
   down(db: Kysely<DatabaseSchema>): Promise<void>;
 }
 
+async function createImageFileNameUniqueIndex(db: Kysely<DatabaseSchema>): Promise<void> {
+  await sql`
+    create unique index images_file_name_unique
+    on images(file_name COLLATE NOCASE)
+    where file_name <> ''
+  `.execute(db);
+}
+
 const migrations: Record<string, MigrationDefinition> = {
   "001_initial_schema": {
     async up(db: Kysely<DatabaseSchema>): Promise<void> {
@@ -1847,12 +1855,7 @@ const migrations: Record<string, MigrationDefinition> = {
         .on("tasks")
         .columns(["target_worker_id", "status"])
         .execute();
-      await db.schema
-        .createIndex("images_file_name_unique")
-        .unique()
-        .on("images")
-        .column("file_name")
-        .execute();
+      await createImageFileNameUniqueIndex(db);
 
       await db.schema
         .alterTable("task_execution_state")
@@ -1891,6 +1894,55 @@ const migrations: Record<string, MigrationDefinition> = {
       await db.schema.dropIndex("images_file_name_unique").ifExists().execute();
       await db.schema.alterTable("tasks").dropColumn("target_worker_id").execute();
       await db.schema.alterTable("workers").dropColumn("current_execution_attempt").execute();
+    },
+  },
+  "017_image_filename_collation_repair": {
+    async up(db: Kysely<DatabaseSchema>): Promise<void> {
+      // Databases that already applied the original 016 need its unconditional,
+      // case-sensitive index replaced without rewriting or deleting image rows.
+      await db.schema.dropIndex("images_file_name_unique").ifExists().execute();
+      await createImageFileNameUniqueIndex(db);
+    },
+
+    async down(): Promise<void> {
+      // The corrected 016 has the same index definition, so rolling back this
+      // data-preserving repair must not recreate the legacy restrictive index.
+    },
+  },
+  "018_bot_turn_authorization_and_quota_accounting": {
+    async up(db: Kysely<DatabaseSchema>): Promise<void> {
+      await db.schema.alterTable("router_sessions").addColumn("active_turn_id", "text").execute();
+      await db.schema.alterTable("tasks").addColumn("origin_turn_id", "text").execute();
+      await db.schema.alterTable("bot_turns").addColumn("identity_id", "text").execute();
+      await db.schema.alterTable("bot_turns").addColumn("chat_id", "text").execute();
+      await db.schema.alterTable("bot_outbound").addColumn("identity_id", "text").execute();
+      await db.schema.alterTable("bot_outbound").addColumn("chat_id", "text").execute();
+      await db.schema
+        .alterTable("bot_outbound")
+        .addColumn("authorization_mode", "text", (column) => column.notNull().defaultTo("local"))
+        .execute();
+      await db.schema.alterTable("plugin_versions").addColumn("package_bytes", "integer").execute();
+      // Rows queued before this migration have no recorded authorization
+      // provenance. Test messages were explicitly local; anything else could
+      // belong to a revoked identity/chat, so it must not be delivered.
+      await sql`
+        update bot_outbound
+        set state = 'failed',
+            last_error = 'legacy outbound message lacks authorization provenance',
+            authorization_mode = 'session'
+        where kind <> 'test' and state in ('pending', 'sending')
+      `.execute(db);
+    },
+
+    async down(db: Kysely<DatabaseSchema>): Promise<void> {
+      await db.schema.alterTable("plugin_versions").dropColumn("package_bytes").execute();
+      await db.schema.alterTable("bot_outbound").dropColumn("authorization_mode").execute();
+      await db.schema.alterTable("bot_outbound").dropColumn("chat_id").execute();
+      await db.schema.alterTable("bot_outbound").dropColumn("identity_id").execute();
+      await db.schema.alterTable("bot_turns").dropColumn("chat_id").execute();
+      await db.schema.alterTable("bot_turns").dropColumn("identity_id").execute();
+      await db.schema.alterTable("tasks").dropColumn("origin_turn_id").execute();
+      await db.schema.alterTable("router_sessions").dropColumn("active_turn_id").execute();
     },
   },
 };

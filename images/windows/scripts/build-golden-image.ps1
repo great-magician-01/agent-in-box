@@ -84,27 +84,35 @@ Write-Host "Creating qcow2 disk $DiskGb GiB..."
 & $qemuImgPath create -f qcow2 $OutputQcow2 "$($DiskGb)G"
 if ($LASTEXITCODE -ne 0) { throw "qemu-img create failed" }
 
-$arguments = @(
-    "-name", "agent-in-box-windows-build",
-    "-machine", "q35",
-    "-accel", "whpx,kernel-irqchip=off",
-    "-cpu", "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt",
-    "-smp", "$CpuCount",
-    "-m", "$MemoryMb",
-    "-drive", "file=$($OutputQcow2),if=ide,format=qcow2",
-    "-drive", "file=$((Resolve-Path -LiteralPath $WindowsIso).Path),media=cdrom,readonly=on",
-    # Build-only vvfat CD carrying autounattend.xml and AIB-PROVISION. Windows
-    # Setup searches removable media for autounattend.xml; the first-logon
-    # script scans all drives for AIB-PROVISION.
-    "-drive", "file=fat:rw:$((Resolve-Path -LiteralPath $ProvisionDirectory).Path),format=raw,media=cdrom",
-    "-netdev", "user,id=n0",
-    "-device", "e1000,netdev=n0",
-    "-vga", "std",
-    "-device", "qemu-xhci",
-    "-device", "usb-tablet",
-    "-display", "none",
-    "-vnc", "127.0.0.1:$VncDisplay"
-)
+$vncSecretFile = [IO.Path]::Combine([IO.Path]::GetTempPath(), "aib-vnc-$([Guid]::NewGuid().ToString('N')).secret")
+$vncPasswordBytes = New-Object byte[] 32
+[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($vncPasswordBytes)
+[IO.File]::WriteAllText($vncSecretFile, [Convert]::ToBase64String($vncPasswordBytes))
+try {
+    # 127.0.0.2 is the host alias other SLIRP guests cannot reach through
+    # 10.0.2.2. The build console also requires the per-build password secret.
+    $arguments = @(
+        "-name", "agent-in-box-windows-build",
+        "-machine", "q35",
+        "-accel", "whpx,kernel-irqchip=off",
+        "-cpu", "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt",
+        "-smp", "$CpuCount",
+        "-m", "$MemoryMb",
+        "-object", "secret,id=vncsecret,format=raw,file=$vncSecretFile",
+        "-drive", "file=$($OutputQcow2),if=ide,format=qcow2",
+        "-drive", "file=$((Resolve-Path -LiteralPath $WindowsIso).Path),media=cdrom,readonly=on",
+        # Build-only vvfat CD carrying autounattend.xml and AIB-PROVISION. Windows
+        # Setup searches removable media for autounattend.xml; the first-logon
+        # script scans all drives for AIB-PROVISION.
+        "-drive", "file=fat:rw:$((Resolve-Path -LiteralPath $ProvisionDirectory).Path),format=raw,media=cdrom",
+        "-netdev", "user,id=n0",
+        "-device", "e1000,netdev=n0",
+        "-vga", "std",
+        "-device", "qemu-xhci",
+        "-device", "usb-tablet",
+        "-display", "none",
+        "-vnc", "127.0.0.2:$VncDisplay,password-secret=vncsecret"
+    )
 if ($VirtioIso) {
     if (-not (Test-Path -LiteralPath $VirtioIso -PathType Leaf)) { throw "VirtIO ISO not found: $VirtioIso" }
     $arguments += @(
@@ -116,6 +124,8 @@ if ($VirtioIso) {
 $argumentLine = ($arguments | ForEach-Object { Quote-Argument $_ }) -join " "
 Write-Host "Starting Windows unattended installation. VNC: 127.0.0.1:$VncDisplay"
 Write-Host "This is a build-only vvfat provisioning medium; do not use it for production VMs."
+$process = $null
+try {
 $process = Start-Process -FilePath $qemuSystemPath -ArgumentList $argumentLine -PassThru -NoNewWindow
 $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
 while ($true) {
@@ -129,6 +139,10 @@ while ($true) {
 }
 if ($process.ExitCode -ne 0) {
     throw "QEMU exited with code $($process.ExitCode); inspect the VNC console and qcow2 before retrying"
+}
+} finally {
+    Remove-Item -LiteralPath $vncSecretFile -Force -ErrorAction SilentlyContinue
+    if ($process -and -not $process.HasExited) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
 }
 
 Write-Host "Checking qcow2..."

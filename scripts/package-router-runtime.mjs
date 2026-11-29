@@ -274,16 +274,17 @@ export async function mergeRuntimeTree(source, target) {
       throw new Error(`router runtime dependency tree contains a non-file entry: ${sourcePath}`);
     }
     if (await existsFile(targetPath)) {
-      if (entry.name === "package.json") {
-        const [sourceBytes, targetBytes] = await Promise.all([
-          readFile(sourcePath),
-          readFile(targetPath),
-        ]);
-        if (!sourceBytes.equals(targetBytes)) {
-          throw new Error(
-            `platform-specific installs resolved different package metadata at ${targetPath}`,
-          );
-        }
+      // Platform installs can resolve different bytes at the same path (native
+      // modules, prebuilt binaries, platform JS) while package metadata matches.
+      // Compare every duplicate instead of silently keeping the first platform.
+      const [sourceBytes, targetBytes] = await Promise.all([
+        readFile(sourcePath),
+        readFile(targetPath),
+      ]);
+      if (!sourceBytes.equals(targetBytes)) {
+        throw new Error(
+          `platform-specific installs resolved different file contents at ${targetPath}`,
+        );
       }
       continue;
     }

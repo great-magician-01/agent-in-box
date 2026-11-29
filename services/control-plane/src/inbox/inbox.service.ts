@@ -51,6 +51,8 @@ export class InboxService {
   private readonly maxBytes: number;
   private readonly totalBytes: number;
   private readonly now: () => Date;
+  /** Uploads reserve total capacity, so they must not interleave in-process. */
+  private uploadChain: Promise<void> = Promise.resolve();
 
   constructor(
     @Inject(KYSELY) private readonly db: Kysely<DatabaseSchema>,
@@ -80,6 +82,26 @@ export class InboxService {
   }
 
   async upload(input: {
+    fileName: string;
+    contentType: string;
+    projectId: string | null;
+    stream: Readable;
+    declaredBytes?: number | null;
+  }): Promise<InboxFileRecord> {
+    const previous = this.uploadChain;
+    let release!: () => void;
+    this.uploadChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await this.uploadReserved(input);
+    } finally {
+      release();
+    }
+  }
+
+  private async uploadReserved(input: {
     fileName: string;
     contentType: string;
     projectId: string | null;
@@ -182,20 +204,36 @@ export class InboxService {
       ? input.contentType
       : "application/octet-stream";
     try {
-      await this.db
-        .insertInto("inbox_files")
-        .values({
-          id,
-          original_name: name,
-          content_type: contentType,
-          size_bytes: size,
-          sha256: hash.digest("hex"),
-          stored_path: storedPath,
-          project_id: input.projectId,
-          created_at: createdAt,
-          deleted_at: null,
-        })
-        .execute();
+      await this.db.transaction().execute(async (trx) => {
+        // The final admission check repeats the quota inside the same write
+        // transaction as the row insert, so a concurrent or out-of-process
+        // upload cannot overshoot the hard limit.
+        const total = await trx
+          .selectFrom("inbox_files")
+          .select((expression) => expression.fn.sum<number>("size_bytes").as("total"))
+          .where("deleted_at", "is", null)
+          .executeTakeFirst();
+        if (Number(total?.total ?? 0) + size > this.totalBytes) {
+          throw new PersistenceError(
+            "conflict",
+            `收件箱总容量超过上限 ${Math.floor(this.totalBytes / 1024 / 1024)} MiB`,
+          );
+        }
+        await trx
+          .insertInto("inbox_files")
+          .values({
+            id,
+            original_name: name,
+            content_type: contentType,
+            size_bytes: size,
+            sha256: hash.digest("hex"),
+            stored_path: storedPath,
+            project_id: input.projectId,
+            created_at: createdAt,
+            deleted_at: null,
+          })
+          .execute();
+      });
     } catch (error) {
       await fs.promises.rm(storedPath, { force: true }).catch(() => undefined);
       throw error;

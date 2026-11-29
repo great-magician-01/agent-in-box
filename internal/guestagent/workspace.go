@@ -316,60 +316,73 @@ func (s *Server) restoreWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 
 	parent := filepath.Dir(workspace)
+	workspaceName := filepath.Base(workspace)
 	owner, err := workspaceOwnerAt(workspace)
 	if err != nil {
 		writeActionError(w, http.StatusBadRequest, "", "invalid_workspace", "could not determine workspace owner")
 		return
 	}
-	if _, err := os.Stat(parent); err != nil {
+	parentRoot, err := os.OpenRoot(parent)
+	if err != nil {
 		writeActionError(w, http.StatusBadRequest, "", "invalid_workspace", "workspace parent directory does not exist")
 		return
 	}
-	staging, err := os.MkdirTemp(parent, "."+filepath.Base(workspace)+".restore-")
-	if err != nil {
-		writeActionError(w, http.StatusInternalServerError, "", "unavailable", "could not stage workspace restore")
-		return
-	}
-	cleanupStaging := true
-	defer func() {
-		if cleanupStaging {
-			_ = os.RemoveAll(staging)
-		}
-	}()
-	fileCount, extractedBytes, err := extractWorkspaceArchive(r.Context(), uploadPath, staging, s.maxWorkspaceArchiveBytes)
-	if err != nil {
-		writeActionError(w, http.StatusBadRequest, "", "workspace_restore_failed", err.Error())
-		return
-	}
-	if err := applyWorkspaceOwner(staging, owner); err != nil {
-		writeActionError(w, http.StatusInternalServerError, "", "workspace_restore_failed", "could not restore workspace ownership")
-		return
-	}
-
+	defer parentRoot.Close()
 	suffix, err := randomSuffix()
 	if err != nil {
 		writeActionError(w, http.StatusInternalServerError, "", "unavailable", err.Error())
 		return
 	}
-	backup := workspace + ".pre-restore-" + suffix
+	stagingName := "." + workspaceName + ".restore-" + suffix
+	if err := parentRoot.Mkdir(stagingName, 0o700); err != nil {
+		writeActionError(w, http.StatusInternalServerError, "", "unavailable", "could not stage workspace restore")
+		return
+	}
+	// The Root pins the directory handle. Even if the worker renames the
+	// staging path and replaces it with a symlink, extraction and ownership
+	// changes stay inside the directory this process created.
+	stagingRoot, err := parentRoot.OpenRoot(stagingName)
+	if err != nil {
+		_ = parentRoot.RemoveAll(stagingName)
+		writeActionError(w, http.StatusInternalServerError, "", "unavailable", "could not stage workspace restore")
+		return
+	}
+	cleanupStaging := true
+	defer func() {
+		_ = stagingRoot.Close()
+		if cleanupStaging {
+			_ = parentRoot.RemoveAll(stagingName)
+		}
+	}()
+	fileCount, extractedBytes, err := extractWorkspaceArchive(r.Context(), uploadPath, stagingRoot, s.maxWorkspaceArchiveBytes)
+	if err != nil {
+		writeActionError(w, http.StatusBadRequest, "", "workspace_restore_failed", err.Error())
+		return
+	}
+	if err := applyWorkspaceOwner(stagingRoot, owner); err != nil {
+		writeActionError(w, http.StatusInternalServerError, "", "workspace_restore_failed", "could not restore workspace ownership")
+		return
+	}
+
+	backupName := workspaceName + ".pre-restore-" + suffix
 	hadPrevious := false
-	if _, statErr := os.Lstat(workspace); statErr == nil {
-		if err := os.Rename(workspace, backup); err != nil {
+	if _, statErr := parentRoot.Lstat(workspaceName); statErr == nil {
+		if err := parentRoot.Rename(workspaceName, backupName); err != nil {
 			writeActionError(w, http.StatusInternalServerError, "", "unavailable", "could not move existing workspace")
 			return
 		}
 		hadPrevious = true
 	}
-	if err := os.Rename(staging, workspace); err != nil {
+	if err := parentRoot.Rename(stagingName, workspaceName); err != nil {
 		if hadPrevious {
-			_ = os.Rename(backup, workspace)
+			_ = parentRoot.Rename(backupName, workspaceName)
 		}
 		writeActionError(w, http.StatusInternalServerError, "", "unavailable", "could not activate restored workspace")
 		return
 	}
 	cleanupStaging = false
 	if hadPrevious {
-		_ = os.RemoveAll(backup)
+		_ = parentRoot.RemoveAll(backupName)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
@@ -424,7 +437,7 @@ func (s *Server) resolveWorkspacePath(raw string) (string, error) {
 	return "", errors.New("workspace path is outside the configured workspace roots")
 }
 
-func extractWorkspaceArchive(ctx context.Context, archivePath, staging string, maxBytes int64) (int, int64, error) {
+func extractWorkspaceArchive(ctx context.Context, archivePath string, staging *os.Root, maxBytes int64) (int, int64, error) {
 	file, err := os.Open(archivePath)
 	if err != nil {
 		return 0, 0, err
@@ -459,23 +472,20 @@ func extractWorkspaceArchive(ctx context.Context, archivePath, staging string, m
 			strings.HasPrefix(cleaned, "../") || strings.ContainsRune(cleaned, 0) {
 			return 0, 0, fmt.Errorf("unsafe archive entry: %s", header.Name)
 		}
-		destination := filepath.Join(staging, filepath.FromSlash(cleaned))
-		if !pathWithin(staging, destination) {
-			return 0, 0, fmt.Errorf("archive entry escapes workspace: %s", header.Name)
-		}
+		relative := filepath.FromSlash(cleaned)
 		switch header.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(destination, 0o700); err != nil {
+			if err := staging.MkdirAll(relative, 0o700); err != nil {
 				return 0, 0, err
 			}
 		case tar.TypeReg, tar.TypeRegA:
 			if header.Size < 0 || header.Size > maxBytes-totalBytes {
 				return 0, 0, errors.New("restored workspace exceeds the size limit")
 			}
-			if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
+			if err := staging.MkdirAll(filepath.Dir(relative), 0o700); err != nil {
 				return 0, 0, err
 			}
-			out, err := os.OpenFile(destination, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+			out, err := staging.OpenFile(relative, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 			if err != nil {
 				return 0, 0, err
 			}

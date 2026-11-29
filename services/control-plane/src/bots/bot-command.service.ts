@@ -388,6 +388,8 @@ export class BotCommandService {
         platform: input.platform,
         platform_conversation_id: input.conversationId,
         local_conversation_id: view.conversationId,
+        identity_id: context.authorization.identity.id,
+        chat_id: context.authorization.chat.id,
         user_text: text,
         status: "running",
         assistant_text: null,
@@ -399,7 +401,7 @@ export class BotCommandService {
       .execute();
     const routedText = routerText(context, text);
     try {
-      await this.router.send(routedText);
+      await this.router.send(routedText, turnId);
       await this.reply(
         context,
         input,
@@ -554,6 +556,9 @@ export class BotCommandService {
       refId: input.eventId,
       dedupeKey: `reply:${input.dedupKey}:${tag}`,
       replyToMessageId: context.replyToMessageId,
+      identityId: context.authorization.identity.id,
+      chatId: context.authorization.chat.id,
+      authorizationMode: "reply",
     });
   }
 }
@@ -576,7 +581,9 @@ function inboundDetails(
       const item = asRecord(mention);
       const id = asRecord(item.id);
       const openId = stringValue(id.open_id);
-      return botUserId ? openId === botUserId : Boolean(openId);
+      // Without a configured bot identity any @-mention is ambiguous, so a
+      // group message must fail closed instead of triggering the bot.
+      return Boolean(botUserId) && openId === botUserId;
     });
     return {
       kind,

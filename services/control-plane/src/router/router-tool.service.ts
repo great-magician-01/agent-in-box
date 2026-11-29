@@ -17,6 +17,8 @@ import { WorkerRuntimeService } from "../workers/worker-runtime.service";
 
 export interface RouterToolContext {
   conversationId: string;
+  /** Router turn that owns this tool call, used to attribute created tasks. */
+  turnId?: string;
   /**
    * Stable id supplied by Pi for one model tool call. It lets a retried call
    * reuse the same task while a later, identical objective gets a new task.
@@ -484,6 +486,7 @@ export class RouterToolService {
           projectId,
           vmId,
           originConversationId: context.conversationId,
+          originTurnId: context.turnId ?? null,
           objective,
           priority,
           ...(parentTaskId ? { parentTaskId } : {}),
@@ -527,6 +530,7 @@ export class RouterToolService {
           projectId: worker.projectId,
           vmId: worker.vmId,
           originConversationId: context.conversationId,
+          originTurnId: context.turnId ?? null,
           objective,
           priority,
           targetWorkerId: worker.id,
@@ -568,10 +572,21 @@ export class RouterToolService {
           requiredString(args, "taskId", MAX_COMPACT_TEXT),
           true,
         );
-        const result = await this.workers.steer(task.assignedWorkerId!, {
-          text: requiredString(args, "text", MAX_TEXT),
-        });
-        return { ...result, taskId: task.id, workerId: task.assignedWorkerId };
+        const result = await this.workers.steer(
+          task.assignedWorkerId!,
+          {
+            text: requiredString(args, "text", MAX_TEXT),
+          },
+          { taskId: task.id, executionAttempt: task.attemptCount },
+        );
+        if (result.taskId !== task.id) {
+          throw new PersistenceError("conflict", "Worker 已切换到其他任务，steer 指令未能确认归属");
+        }
+        return {
+          disposition: result.disposition,
+          taskId: task.id,
+          workerId: task.assignedWorkerId,
+        };
       },
     };
   }
@@ -594,10 +609,24 @@ export class RouterToolService {
           requiredString(args, "taskId", MAX_COMPACT_TEXT),
           false,
         );
-        const result = await this.workers.followUp(task.assignedWorkerId!, {
-          text: requiredString(args, "text", MAX_TEXT),
-        });
-        return { ...result, taskId: task.id, workerId: task.assignedWorkerId };
+        const result = await this.workers.followUp(
+          task.assignedWorkerId!,
+          {
+            text: requiredString(args, "text", MAX_TEXT),
+          },
+          { taskId: task.id, executionAttempt: task.attemptCount },
+        );
+        if (result.taskId !== null && result.taskId !== task.id) {
+          throw new PersistenceError(
+            "conflict",
+            "Worker 已切换到其他任务，follow-up 指令未能确认归属",
+          );
+        }
+        return {
+          disposition: result.disposition,
+          taskId: task.id,
+          workerId: task.assignedWorkerId,
+        };
       },
     };
   }

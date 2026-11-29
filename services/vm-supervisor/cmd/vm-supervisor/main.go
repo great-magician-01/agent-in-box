@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -29,8 +30,10 @@ func main() {
 	qemuImg := flag.String("qemu-img", "qemu-img", "fixed qemu-img executable")
 	accelerator := flag.String("accelerator", "", "QEMU accelerator (default: whpx on Windows, kvm elsewhere)")
 	aclTokenFile := flag.String("acl-token-file", "", "ACL bearer token file (default: <data-root>/supervisor-acl.token)")
-	instanceNonce := flag.String("instance-nonce", "", "installation nonce echoed by the health endpoints")
 	flag.Parse()
+
+	instanceID := strings.TrimSpace(os.Getenv("AGENT_IN_BOX_INSTANCE_ID"))
+	instanceKeyFile := strings.TrimSpace(os.Getenv("AGENT_IN_BOX_INSTANCE_KEY_FILE"))
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 
@@ -75,7 +78,8 @@ func main() {
 		Logger:          logger,
 		ServiceName:     "vm-supervisor",
 		Version:         version,
-		InstanceNonce:   *instanceNonce,
+		InstanceID:      instanceID,
+		InstanceKeyFile: instanceKeyFile,
 		RequestShutdown: requestShutdown,
 		QemuConfig: vmprovider.QemuConfig{
 			SystemBinary: *qemuSystem,

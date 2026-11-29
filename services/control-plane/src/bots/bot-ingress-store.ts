@@ -1,7 +1,11 @@
 import { Inject } from "@nestjs/common";
 import { sql, type Kysely } from "kysely";
 import type { BotAccountRecord } from "@agent-in-box/protocol";
-import type { DurableIngressStore, InboundBotMessage } from "@agent-in-box/bot-connector";
+import {
+  IngressCapacityError,
+  type DurableIngressStore,
+  type InboundBotMessage,
+} from "@agent-in-box/bot-connector";
 import { OutboxRepository } from "../persistence/repositories/outbox-repository";
 import type { DatabaseSchema } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
@@ -29,6 +33,25 @@ export class BotIngressStore implements DurableIngressStore {
     const text = message.text.slice(0, MAX_TEXT);
     const rawJson = safeJson(message.raw);
     return this.db.transaction().execute(async (trx) => {
+      // Drop terminal diagnostics older than the retention window first so a
+      // long-lived account does not accumulate indefinitely.
+      await trx
+        .deleteFrom("bot_events")
+        .where("account_id", "=", this.account.id)
+        .where("state", "in", ["processed", "failed"])
+        .where("updated_at", "<", new Date(Date.now() - TERMINAL_RETENTION_MS).toISOString())
+        .execute();
+
+      // Distinguish an already-known event from a new event that cannot fit.
+      // A duplicate may be acknowledged safely; a backpressured new event must
+      // never be reported as duplicate, or the platform ACK would drop it.
+      const existing = await trx
+        .selectFrom("bot_events")
+        .select("dedup_key")
+        .where("dedup_key", "=", key)
+        .executeTakeFirst();
+      if (existing) return false;
+
       // Admission control runs in the same transaction as the insert so a burst
       // of deliveries cannot all pass a stale count.
       const pending = await trx
@@ -46,16 +69,10 @@ export class BotIngressStore implements DurableIngressStore {
         pendingEvents >= MAX_PENDING_EVENTS ||
         pendingBytes + rawJson.length > MAX_PENDING_BYTES
       ) {
-        return false;
+        throw new IngressCapacityError(
+          `bot ingress is full (${pendingEvents} events, ${pendingBytes} bytes pending)`,
+        );
       }
-      // Drop terminal diagnostics older than the retention window. The dedup
-      // key is still preserved for recent events, so replays stay idempotent.
-      await trx
-        .deleteFrom("bot_events")
-        .where("account_id", "=", this.account.id)
-        .where("state", "in", ["processed", "failed"])
-        .where("updated_at", "<", new Date(Date.now() - TERMINAL_RETENTION_MS).toISOString())
-        .execute();
       const inserted = await trx
         .insertInto("bot_events")
         .values({

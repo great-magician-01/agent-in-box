@@ -52,6 +52,8 @@ export interface CreateTaskInput {
   projectId: string;
   vmId: string;
   originConversationId?: string;
+  /** Router/Bot turn that requested this task, used for notification routing. */
+  originTurnId?: string | null;
   objective: string;
   priority?: number;
   targetWorkerId?: string | null;
@@ -122,6 +124,7 @@ export class TaskService {
       projectId: input.projectId,
       vmId: input.vmId,
       originConversationId: input.originConversationId ?? null,
+      originTurnId: input.originTurnId ?? null,
       objective,
       priority: normalizeQueuePriority(input.priority ?? 0),
       targetWorkerId: input.targetWorkerId ?? null,
@@ -261,6 +264,7 @@ export class TaskService {
         projectId: normalized.projectId,
         vmId: normalized.vmId,
         originConversationId,
+        originTurnId: normalized.originTurnId,
         assignedWorkerId: null,
         targetWorkerId: normalized.targetWorkerId,
         parentTaskId: normalized.parentTaskId,

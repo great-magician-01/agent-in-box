@@ -4,6 +4,7 @@ import type { ControlPlaneState, ControlPlaneStatus, HealthResponse } from "@age
 import type { LoggerLike } from "./logger";
 import type { ServiceShutdownHandler } from "./service-shutdown";
 import { terminateChild } from "./process-stop";
+import { instanceProof, writeInstanceKeyFile } from "./instance-identity";
 
 export interface ControlPlaneSupervisorOptions {
   entryPath: string;
@@ -26,11 +27,16 @@ export interface ControlPlaneSupervisorOptions {
   fetchHealth?: (url: string, timeoutMs: number) => Promise<HealthResponse | null>;
   now?: () => number;
   /**
-   * Installation nonce persisted by the desktop shell. The spawned control
-   * plane echoes it from /api/v1/health; a process that cannot echo it is never
-   * treated as ours and never receives the local access key.
+   * Installation nonce persisted by the desktop shell. Deprecated: a public
+   * static value can be replayed. Production passes instanceId/instanceKey.
    */
   instanceNonce?: string;
+  /** Public instance identifier sent to the child via env. */
+  instanceId?: string;
+  /** Secret HMAC key; never sent to the child through argv or health. */
+  instanceKey?: string;
+  /** File the child reads the key from (0600, protected directory). */
+  instanceKeyFile?: string;
   /**
    * Authenticated stop for an instance this shell did not spawn (for example a
    * previous shell run left it behind). Without it, stop() must fail instead of
@@ -51,11 +57,15 @@ type StatusListener = (status: ControlPlaneStatus) => void;
 export async function fetchControlPlaneHealth(
   url: string,
   timeoutMs: number,
+  challenge?: string,
 ): Promise<HealthResponse | null> {
   try {
     const response = await fetch(url, {
       signal: AbortSignal.timeout(timeoutMs),
-      headers: { accept: "application/json" },
+      headers: {
+        accept: "application/json",
+        ...(challenge ? { "x-agent-in-box-challenge": challenge } : {}),
+      },
     });
     if (!response.ok) {
       return null;
@@ -76,6 +86,10 @@ export async function fetchControlPlaneHealth(
 
 function delay(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+function newChallenge(): string {
+  return randomBytes(24).toString("base64url");
 }
 
 export class ControlPlaneSupervisor {
@@ -114,6 +128,8 @@ export class ControlPlaneSupervisor {
   private readonly logger: LoggerLike;
   private readonly now: () => number;
   private readonly instanceNonce: string;
+  private readonly instanceId: string;
+  private readonly instanceKey: string;
 
   constructor(options: ControlPlaneSupervisorOptions) {
     this.options = {
@@ -128,7 +144,9 @@ export class ControlPlaneSupervisor {
     };
     this.logger = options.logger;
     this.now = options.now ?? (() => Date.now());
-    this.instanceNonce = options.instanceNonce ?? randomBytes(32).toString("base64url");
+    this.instanceNonce = options.instanceNonce ?? "";
+    this.instanceId = options.instanceId ?? randomBytes(16).toString("hex");
+    this.instanceKey = options.instanceKey ?? randomBytes(32).toString("base64url");
   }
 
   getStatus(): ControlPlaneStatus {
@@ -151,6 +169,11 @@ export class ControlPlaneSupervisor {
   }
 
   async start(): Promise<void> {
+    if (this.stopPromise) {
+      // Never spawn a new service while the previous generation is still
+      // shutting down; the old cleanup would clear the new child handle.
+      await this.stopPromise.catch(() => undefined);
+    }
     if (this.startPromise) {
       return this.startPromise;
     }
@@ -244,7 +267,7 @@ export class ControlPlaneSupervisor {
     }
     const deadline = this.now() + this.options.stopTimeoutMs + this.options.shutdownConfirmMs;
     while (this.now() < deadline) {
-      if (!(await this.checkHealth())) {
+      if (!(await this.checkHealth(newChallenge()))) {
         this.setState("stopped", { health: null, message: "本地控制平面已停止" });
         return;
       }
@@ -259,12 +282,10 @@ export class ControlPlaneSupervisor {
     this.expectedStop = false;
     this.suppressRestart = false;
 
-    const existing = await this.checkHealth();
+    const adoptChallenge = newChallenge();
+    const existing = await this.checkHealth(adoptChallenge);
     if (existing) {
-      if (!this.isOurs(existing)) {
-        // Never adopt a process that merely claims to be a control plane: it
-        // could collect the access key or serve attacker-controlled HTML into
-        // a window that carries the preload bridge.
+      if (!this.isOurs(existing, adoptChallenge)) {
         this.setState("failed", {
           health: existing,
           message: "端口已被其他进程占用，已拒绝连接；请关闭该进程后重试",
@@ -292,8 +313,13 @@ export class ControlPlaneSupervisor {
       ...this.options.env,
       CONTROL_PLANE_HOST: this.options.host,
       CONTROL_PLANE_PORT: String(this.options.port),
-      AGENT_IN_BOX_INSTANCE_NONCE: this.instanceNonce,
+      AGENT_IN_BOX_INSTANCE_ID: this.instanceId,
     };
+    if (this.options.instanceKeyFile) {
+      writeInstanceKeyFile(this.options.instanceKeyFile, this.instanceKey);
+      env.AGENT_IN_BOX_INSTANCE_KEY_FILE = this.options.instanceKeyFile;
+    }
+    delete env.AGENT_IN_BOX_INSTANCE_NONCE;
     if (this.options.runAsNode) {
       env.ELECTRON_RUN_AS_NODE = "1";
     } else {
@@ -302,8 +328,9 @@ export class ControlPlaneSupervisor {
 
     const spawnProcess = this.options.spawnProcess ?? spawn;
     const detached = !this.options.spawnProcess && process.platform !== "win32";
+    let child: ChildProcess;
     try {
-      this.child = spawnProcess(
+      child = spawnProcess(
         this.options.nodeCommand,
         [...(this.options.nodeArgs ?? []), this.options.entryPath],
         {
@@ -314,6 +341,7 @@ export class ControlPlaneSupervisor {
           ...(detached ? { detached: true } : {}),
         },
       );
+      this.child = child;
     } catch (error) {
       this.fail(`无法启动本地控制平面：${this.errorMessage(error)}`);
       throw error;
@@ -322,9 +350,10 @@ export class ControlPlaneSupervisor {
     this.childExited = false;
     this.childError = null;
     this.recentErrorLines = [];
-    this.attachOutput(this.child);
+    this.attachOutput(child);
 
-    this.child.once("exit", (code, signal) => {
+    child.once("exit", (code, signal) => {
+      if (this.child !== child) return;
       this.childExited = true;
       this.internal.lastExitCode = code;
       if (this.expectedStop) {
@@ -345,6 +374,7 @@ export class ControlPlaneSupervisor {
     });
 
     this.child.once("error", (error) => {
+      if (this.child !== child) return;
       // A spawn failure (for example ENOENT) is asynchronous: the ChildProcess
       // exists but no pid was ever assigned. Clear the handle so stop() and the
       // updater cannot treat a never-started process as running.
@@ -430,8 +460,9 @@ export class ControlPlaneSupervisor {
       if (this.childExited || this.childError) {
         return null;
       }
-      const health = await this.checkHealth();
-      if (health && this.isOurs(health)) {
+      const challenge = newChallenge();
+      const health = await this.checkHealth(challenge);
+      if (health && this.isOurs(health, challenge)) {
         return health;
       }
       await delay(250);
@@ -439,18 +470,34 @@ export class ControlPlaneSupervisor {
     return null;
   }
 
-  private isOurs(health: HealthResponse): boolean {
-    return (
+  private isOurs(health: HealthResponse, challenge: string): boolean {
+    if (
+      this.instanceNonce &&
       typeof health.instanceNonce === "string" &&
-      health.instanceNonce.length > 0 &&
       health.instanceNonce === this.instanceNonce
+    ) {
+      // Deprecated test-only compatibility. Production does not provide a
+      // static nonce and must present a fresh HMAC proof.
+      return true;
+    }
+    if (health.instanceId !== this.instanceId || typeof health.instanceProof !== "string") {
+      return false;
+    }
+    return (
+      health.instanceProof ===
+      instanceProof({
+        service: "control-plane",
+        instanceId: this.instanceId,
+        challenge,
+        key: this.instanceKey,
+      })
     );
   }
 
-  private async checkHealth(): Promise<HealthResponse | null> {
+  private async checkHealth(challenge: string): Promise<HealthResponse | null> {
     const healthUrl = `http://${this.options.host}:${this.options.port}/api/v1/health`;
     const fetchHealth = this.options.fetchHealth ?? fetchControlPlaneHealth;
-    return fetchHealth(healthUrl, this.options.healthTimeoutMs);
+    return fetchHealth(healthUrl, this.options.healthTimeoutMs, challenge);
   }
 
   private scheduleRestart(): void {

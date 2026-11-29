@@ -57,6 +57,7 @@ export class TaskRepository {
         project_id: task.projectId,
         vm_id: task.vmId,
         origin_conversation_id: task.originConversationId,
+        origin_turn_id: task.originTurnId ?? null,
         assigned_worker_id: task.assignedWorkerId,
         target_worker_id: task.targetWorkerId,
         parent_task_id: task.parentTaskId,

@@ -1,8 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import type { DesktopVmRuntimeState, VmRuntimeStatus } from "@agent-in-box/protocol";
 import type { LoggerLike } from "./logger";
 import type { ServiceShutdownHandler } from "./service-shutdown";
 import { terminateChild } from "./process-stop";
+import { instanceProof, writeInstanceKeyFile } from "./instance-identity";
 
 export interface VmSupervisorOptions {
   entryPath: string;
@@ -23,8 +25,11 @@ export interface VmSupervisorOptions {
   spawnProcess?: typeof spawn;
   fetchHealth?: (url: string, timeoutMs: number) => Promise<VmSupervisorHealth | null>;
   now?: () => number;
-  /** Installation nonce the spawned supervisor echoes from /healthz. */
+  /** Installation nonce the spawned supervisor echoes from /healthz. Deprecated. */
   instanceNonce?: string;
+  instanceId?: string;
+  instanceKey?: string;
+  instanceKeyFile?: string;
   /**
    * Authenticated stop for a supervisor this shell did not spawn. Without it,
    * stop() fails instead of reporting an adopted process as stopped.
@@ -35,6 +40,8 @@ export interface VmSupervisorOptions {
 export interface VmSupervisorHealth {
   ok: boolean;
   instanceNonce: string | null;
+  instanceId?: string | null;
+  instanceProof?: string | null;
 }
 
 interface InternalState {
@@ -49,22 +56,30 @@ type StatusListener = (status: VmRuntimeStatus) => void;
 async function fetchVmSupervisorHealth(
   url: string,
   timeoutMs: number,
+  challenge?: string,
 ): Promise<VmSupervisorHealth | null> {
   try {
     const response = await fetch(url, {
       signal: AbortSignal.timeout(timeoutMs),
-      headers: { accept: "application/json" },
+      headers: {
+        accept: "application/json",
+        ...(challenge ? { "x-agent-in-box-challenge": challenge } : {}),
+      },
     });
     if (!response.ok) return null;
     const body = (await response.json()) as {
       status?: unknown;
       service?: unknown;
       instanceNonce?: unknown;
+      instanceId?: unknown;
+      instanceProof?: unknown;
     };
     if (body.status !== "ok" || body.service !== "vm-supervisor") return null;
     return {
       ok: true,
       instanceNonce: typeof body.instanceNonce === "string" ? body.instanceNonce : null,
+      instanceId: typeof body.instanceId === "string" ? body.instanceId : null,
+      instanceProof: typeof body.instanceProof === "string" ? body.instanceProof : null,
     };
   } catch {
     return null;
@@ -73,6 +88,10 @@ async function fetchVmSupervisorHealth(
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function newChallenge(): string {
+  return randomBytes(24).toString("base64url");
 }
 
 export class VmSupervisor {
@@ -108,6 +127,8 @@ export class VmSupervisor {
   private readonly logger: LoggerLike;
   private readonly now: () => number;
   private readonly instanceNonce: string;
+  private readonly instanceId: string;
+  private readonly instanceKey: string;
   private qemuStatus: VmRuntimeStatus["qemu"] = {
     state: "missing",
     path: null,
@@ -133,6 +154,8 @@ export class VmSupervisor {
     this.now = options.now ?? (() => Date.now());
     this.qemuBinDirectory = options.qemuBinDirectory;
     this.instanceNonce = options.instanceNonce ?? "";
+    this.instanceId = options.instanceId ?? randomBytes(16).toString("hex");
+    this.instanceKey = options.instanceKey ?? randomBytes(32).toString("base64url");
   }
 
   setStorageRoot(storageRoot: string): void {
@@ -161,6 +184,9 @@ export class VmSupervisor {
   }
 
   async start(): Promise<void> {
+    if (this.stopPromise) {
+      await this.stopPromise.catch(() => undefined);
+    }
     if (this.startPromise) return this.startPromise;
     if (this.internal.state === "running" || this.internal.state === "starting") return;
     if (this.qemuStatus.state === "missing" || this.qemuStatus.state === "invalid") {
@@ -217,7 +243,9 @@ export class VmSupervisor {
       });
       throw new Error("VM 运行组件未能在停止期限内退出");
     }
-    this.child = null;
+    if (this.child === child) {
+      this.child = null;
+    }
     this.childExited = true;
     this.setState("stopped", { pid: null, message: "VM 运行组件已停止" });
   }
@@ -235,7 +263,8 @@ export class VmSupervisor {
     try {
       await shutdown({
         baseUrl: `http://${this.options.host}:${this.options.port}`,
-        instanceNonce: this.instanceNonce,
+        instanceId: this.instanceId,
+        instanceKey: this.instanceKey,
         timeoutMs: this.options.stopTimeoutMs,
       });
     } catch (error) {
@@ -249,7 +278,7 @@ export class VmSupervisor {
     const healthUrl = `http://${this.options.host}:${this.options.port}/healthz`;
     const deadline = this.now() + this.options.stopTimeoutMs + this.options.shutdownConfirmMs;
     while (this.now() < deadline) {
-      const health = await probe(healthUrl, this.options.healthTimeoutMs);
+      const health = await probe(healthUrl, this.options.healthTimeoutMs, newChallenge());
       if (!health) {
         this.setState("stopped", { pid: null, message: "VM 运行组件已停止" });
         return;
@@ -263,9 +292,21 @@ export class VmSupervisor {
     throw new Error("外部 VM 运行组件仍在运行");
   }
 
-  private isOurs(health: VmSupervisorHealth): boolean {
-    if (!this.instanceNonce) return health.ok;
-    return health.ok && health.instanceNonce === this.instanceNonce;
+  private isOurs(health: VmSupervisorHealth, challenge: string): boolean {
+    if (!health.ok) return false;
+    if (this.instanceNonce && health.instanceNonce === this.instanceNonce) return true;
+    if (health.instanceId !== this.instanceId || typeof health.instanceProof !== "string") {
+      return false;
+    }
+    return (
+      health.instanceProof ===
+      instanceProof({
+        service: "vm-supervisor",
+        instanceId: this.instanceId,
+        challenge,
+        key: this.instanceKey,
+      })
+    );
   }
 
   private async doStart(): Promise<void> {
@@ -273,9 +314,10 @@ export class VmSupervisor {
     this.expectedStop = false;
     const healthUrl = `http://${this.options.host}:${this.options.port}/healthz`;
     const probe = this.options.fetchHealth ?? fetchVmSupervisorHealth;
-    const existing = await probe(healthUrl, this.options.healthTimeoutMs);
+    const existingChallenge = newChallenge();
+    const existing = await probe(healthUrl, this.options.healthTimeoutMs, existingChallenge);
     if (existing) {
-      if (!this.isOurs(existing)) {
+      if (!this.isOurs(existing, existingChallenge)) {
         this.setState("error", {
           pid: null,
           message: "VM Supervisor 端口已被其他进程占用，已拒绝连接",
@@ -293,7 +335,16 @@ export class VmSupervisor {
     const qemuSystem =
       process.platform === "win32" ? "qemu-system-x86_64.exe" : "qemu-system-x86_64";
     const qemuImg = process.platform === "win32" ? "qemu-img.exe" : "qemu-img";
-    const env: NodeJS.ProcessEnv = { ...process.env, ...this.options.env };
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...this.options.env,
+      AGENT_IN_BOX_INSTANCE_ID: this.instanceId,
+    };
+    if (this.options.instanceKeyFile) {
+      writeInstanceKeyFile(this.options.instanceKeyFile, this.instanceKey);
+      env.AGENT_IN_BOX_INSTANCE_KEY_FILE = this.options.instanceKeyFile;
+    }
+    delete env.AGENT_IN_BOX_INSTANCE_NONCE;
     const command = this.options.spawnProcess ?? spawn;
     const detached = !this.options.spawnProcess && process.platform !== "win32";
     const child = command(
@@ -303,7 +354,6 @@ export class VmSupervisor {
         `${this.options.host}:${this.options.port}`,
         "-storage-root",
         this.options.storageRoot,
-        ...(this.instanceNonce ? ["-instance-nonce", this.instanceNonce] : []),
         "-qemu-system",
         joinPath(this.qemuBinDirectory, qemuSystem),
         "-qemu-img",
@@ -341,6 +391,7 @@ export class VmSupervisor {
       });
     });
     child.once("exit", (code, signal) => {
+      if (this.child !== child) return;
       this.child = null;
       this.childExited = true;
       if (this.expectedStop) {
@@ -361,8 +412,9 @@ export class VmSupervisor {
       if (child.exitCode !== null || this.childExited) {
         throw new Error(`VM Supervisor 启动后立即退出（code=${child.exitCode}）`);
       }
-      const health = await probe(healthUrl, this.options.healthTimeoutMs);
-      if (health && this.isOurs(health)) {
+      const challenge = newChallenge();
+      const health = await probe(healthUrl, this.options.healthTimeoutMs, challenge);
+      if (health && this.isOurs(health, challenge)) {
         this.setState("running", {
           pid: child.pid ?? null,
           message: "VM Supervisor 在线",

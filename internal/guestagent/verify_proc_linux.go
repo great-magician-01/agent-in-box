@@ -51,16 +51,18 @@ func verifyProcess(check VerifyCheck) VerifyCheckResult {
 }
 
 func processMatches(pid int, name string) bool {
+	// comm and argv[0] are attacker-controlled (prctl PR_SET_NAME and exec).
+	// Only the executable the kernel actually loaded proves the image name.
+	//
+	// The basename is still only an image-name check, not a path or content
+	// attestation; callers must not treat it as stronger evidence than that.
 	directory := filepath.Join("/proc", strconv.Itoa(pid))
-	if comm, err := os.ReadFile(filepath.Join(directory, "comm")); err == nil {
-		if strings.TrimSpace(string(comm)) == name {
-			return true
-		}
-	}
-	cmdline, err := os.ReadFile(filepath.Join(directory, "cmdline"))
+	exe, err := os.Readlink(filepath.Join(directory, "exe"))
 	if err != nil {
 		return false
 	}
-	first := strings.SplitN(string(cmdline), "\x00", 2)[0]
-	return first != "" && filepath.Base(first) == name
+	if strings.HasSuffix(exe, " (deleted)") {
+		return false
+	}
+	return filepath.Base(exe) == name
 }

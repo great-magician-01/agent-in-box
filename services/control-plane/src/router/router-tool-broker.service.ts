@@ -155,9 +155,15 @@ export class RouterToolBrokerService implements OnModuleInit, OnModuleDestroy {
       response.once("close", () => {
         if (!response.writableFinished) requestController?.abort();
       });
+      const routedTurn = await this.db
+        .selectFrom("router_sessions")
+        .select("active_turn_id")
+        .where("conversation_id", "=", conversationId)
+        .executeTakeFirst();
       const result = await this.tools.execute(toolName, args, {
         conversationId,
         signal: requestController.signal,
+        ...(routedTurn?.active_turn_id ? { turnId: routedTurn.active_turn_id } : {}),
         ...(typeof toolCallId === "string" &&
         toolCallId !== "" &&
         /^[A-Za-z0-9._:-]{1,200}$/.test(toolCallId)

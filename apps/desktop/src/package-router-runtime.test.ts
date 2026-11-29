@@ -115,7 +115,7 @@ describe("package-router-runtime", () => {
       '{"name":"shared","version":"2"}\n',
     );
     await expect(mergeRuntimeTree(conflictingModules, targetModules)).rejects.toThrow(
-      /different package metadata/,
+      /different file contents/,
     );
   });
 });

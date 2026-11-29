@@ -1,8 +1,13 @@
 import fs from "node:fs";
+import { randomBytes } from "node:crypto";
+import { instanceProof } from "./instance-identity";
 
 export interface ServiceShutdownContext {
   baseUrl: string;
-  instanceNonce: string;
+  /** Deprecated static nonce; kept only for legacy/test callers. */
+  instanceNonce?: string;
+  instanceId?: string;
+  instanceKey?: string;
   timeoutMs: number;
 }
 
@@ -70,13 +75,17 @@ async function verifyIdentity(
   baseUrl: string,
   healthPath: string,
   service: "control-plane" | "vm-supervisor",
-  instanceNonce: string,
+  identity: { instanceNonce?: string; instanceId?: string; instanceKey?: string },
   timeoutMs: number,
 ): Promise<void> {
+  const challenge = randomBytes(24).toString("base64url");
   let response: Response;
   try {
     response = await fetchImpl(`${baseUrl}${healthPath}`, {
-      headers: { accept: "application/json" },
+      headers: {
+        accept: "application/json",
+        "x-agent-in-box-challenge": challenge,
+      },
       signal: AbortSignal.timeout(timeoutMs),
       redirect: "error",
     });
@@ -90,13 +99,29 @@ async function verifyIdentity(
     status?: unknown;
     service?: unknown;
     instanceNonce?: unknown;
+    instanceId?: unknown;
+    instanceProof?: unknown;
   } | null;
+  const legacyMatch =
+    Boolean(identity.instanceNonce) && body?.instanceNonce === identity.instanceNonce;
+  const presentedProof = typeof body?.instanceProof === "string" ? body.instanceProof : null;
+  const proofMatch =
+    Boolean(identity.instanceId && identity.instanceKey) &&
+    body?.instanceId === identity.instanceId &&
+    presentedProof !== null &&
+    presentedProof ===
+      instanceProof({
+        service,
+        instanceId: identity.instanceId!,
+        challenge,
+        key: identity.instanceKey!,
+      });
   if (
     !response.ok ||
     !body ||
     body.status !== "ok" ||
     body.service !== service ||
-    body.instanceNonce !== instanceNonce
+    (!legacyMatch && !proofMatch)
   ) {
     throw new ServiceShutdownError(
       "IDENTITY_MISMATCH",
@@ -185,7 +210,11 @@ export function createControlPlaneShutdownHandler(
       baseUrl,
       "/api/v1/health",
       "control-plane",
-      context.instanceNonce,
+      {
+        ...(context.instanceNonce ? { instanceNonce: context.instanceNonce } : {}),
+        ...(context.instanceId ? { instanceId: context.instanceId } : {}),
+        ...(context.instanceKey ? { instanceKey: context.instanceKey } : {}),
+      },
       context.timeoutMs,
     );
     const accessKey = readCredential(options.accessKeyPath, "本机访问密钥");
@@ -215,7 +244,11 @@ export function createVmSupervisorShutdownHandler(
       baseUrl,
       "/healthz",
       "vm-supervisor",
-      context.instanceNonce,
+      {
+        ...(context.instanceNonce ? { instanceNonce: context.instanceNonce } : {}),
+        ...(context.instanceId ? { instanceId: context.instanceId } : {}),
+        ...(context.instanceKey ? { instanceKey: context.instanceKey } : {}),
+      },
       context.timeoutMs,
     );
     const tokenFile =

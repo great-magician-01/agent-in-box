@@ -12,6 +12,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -812,17 +813,29 @@ export class StorageService {
       ...(await listFiles(layout.vms, (name) => name.endsWith(".qcow2"))),
       ...(await listFiles(layout.snapshots, (name) => name.endsWith(".qcow2"))),
     ];
-    if (images.length === 0) {
+    if (images.length === 0 || configuredQemuImg === null) {
       return [];
     }
 
     const qemuImg = await this.findQemuImg(configuredQemuImg);
     if (!qemuImg) {
-      return ["未找到 qemu-img，未能校验迁移后的 qcow2/快照链"];
+      // A backing chain cannot be verified or rebased without qemu-img. The
+      // migration must fail before switching configuration, not leave a disk
+      // that still depends on the old root.
+      throw new StorageError(
+        "internal_error",
+        "未找到 qemu-img，无法校验或重写迁移后的 qcow2 backing 链；已拒绝提交迁移",
+      );
     }
 
     const warnings: string[] = [];
     for (const image of images) {
+      await this.rebaseOldRootBacking(qemuImg, image, layout.root, oldRoot);
+    }
+    // Re-read every chain after all rebases so a reference through an
+    // intermediate file is also caught before the config switch.
+    for (const image of images) {
+      await this.assertNoOldRootBacking(qemuImg, image, oldRoot);
       try {
         await execFileAsync(qemuImg, ["check", image], {
           timeout: 120_000,
@@ -835,28 +848,94 @@ export class StorageService {
           `迁移后的磁盘镜像校验失败：${path.basename(image)} (${error instanceof Error ? error.message : String(error)})`,
         );
       }
-
-      try {
-        const { stdout } = await execFileAsync(qemuImg, ["info", "--output=json", image], {
-          timeout: 30_000,
-          windowsHide: true,
-          maxBuffer: 1024 * 1024,
-        });
-        const info = JSON.parse(stdout) as {
-          "full-backing-filename"?: string;
-          "backing-filename"?: string;
-        };
-        const backing = info["full-backing-filename"] ?? info["backing-filename"];
-        if (backing && isPathInside(oldRoot, backing, this.platform)) {
-          warnings.push(
-            `镜像 ${path.basename(image)} 的 backing file 仍指向旧数据目录，旧目录在确认迁移前不能删除`,
-          );
-        }
-      } catch {
-        warnings.push(`无法读取镜像 ${path.basename(image)} 的 backing file 信息`);
-      }
     }
     return warnings;
+  }
+
+  private async qemuInfo(
+    qemuImg: string,
+    image: string,
+  ): Promise<{ backing?: string; format?: string }> {
+    const { stdout } = await execFileAsync(qemuImg, ["info", "--output=json", image], {
+      timeout: 30_000,
+      windowsHide: true,
+      maxBuffer: 1024 * 1024,
+    });
+    try {
+      const info = JSON.parse(stdout) as {
+        "full-backing-filename"?: string;
+        "backing-filename"?: string;
+        format?: string;
+      };
+      return {
+        ...((info["full-backing-filename"] ?? info["backing-filename"])
+          ? { backing: info["full-backing-filename"] ?? info["backing-filename"] }
+          : {}),
+        ...(info.format ? { format: info.format } : {}),
+      };
+    } catch (error) {
+      throw new StorageError(
+        "internal_error",
+        `无法解析 qemu-img info 输出：${path.basename(image)} (${error instanceof Error ? error.message : String(error)})`,
+      );
+    }
+  }
+
+  private async rebaseOldRootBacking(
+    qemuImg: string,
+    image: string,
+    newRoot: string,
+    oldRoot: string,
+  ): Promise<void> {
+    const info = await this.qemuInfo(qemuImg, image);
+    if (!info.backing || !isPathInside(oldRoot, info.backing, this.platform)) return;
+    const relative = path.relative(oldRoot, info.backing);
+    const mapped = path.resolve(newRoot, relative);
+    if (!isPathInside(newRoot, mapped, this.platform) || !existsSync(mapped)) {
+      throw new StorageError(
+        "internal_error",
+        `镜像 ${path.basename(image)} 的 backing file 无法映射到新数据目录：${relative}`,
+      );
+    }
+    const backingFormat = (await this.qemuInfo(qemuImg, mapped)).format ?? "qcow2";
+    try {
+      // The copied file was already hash-verified, and -u rewrites only the
+      // backing-file metadata, so the qcow2 contents are not reinterpreted.
+      await execFileAsync(
+        qemuImg,
+        ["rebase", "-u", "-f", "qcow2", "-F", backingFormat, "-b", mapped, image],
+        { timeout: 60_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+      );
+    } catch (error) {
+      throw new StorageError(
+        "internal_error",
+        `镜像 ${path.basename(image)} 的 backing file 重写失败 (${error instanceof Error ? error.message : String(error)})`,
+      );
+    }
+  }
+
+  private async assertNoOldRootBacking(
+    qemuImg: string,
+    image: string,
+    oldRoot: string,
+  ): Promise<void> {
+    let current = image;
+    const seen = new Set<string>();
+    for (let depth = 0; depth < 32; depth += 1) {
+      if (seen.has(current)) return;
+      seen.add(current);
+      const info = await this.qemuInfo(qemuImg, current);
+      if (!info.backing) return;
+      if (isPathInside(oldRoot, info.backing, this.platform)) {
+        throw new StorageError(
+          "internal_error",
+          `镜像 ${path.basename(image)} 的 backing 链仍引用旧数据目录：${path.basename(
+            info.backing,
+          )}；已拒绝提交迁移`,
+        );
+      }
+      current = info.backing;
+    }
   }
 
   private async findQemuImg(configured: string | null | undefined): Promise<string | null> {

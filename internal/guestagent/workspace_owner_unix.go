@@ -3,6 +3,7 @@
 package guestagent
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -31,14 +32,16 @@ func workspaceOwnerAt(workspace string) (workspaceOwner, error) {
 	return workspaceOwner{uid: int(stat.Uid), gid: int(stat.Gid), valid: true}, nil
 }
 
-func applyWorkspaceOwner(root string, owner workspaceOwner) error {
+func applyWorkspaceOwner(root *os.Root, owner workspaceOwner) error {
 	if !owner.valid {
 		return nil
 	}
-	return filepath.WalkDir(root, func(path string, _ os.DirEntry, err error) error {
+	// Walk the pinned root, never a path that the worker can replace. Archive
+	// extraction rejects symlinks, so Chown cannot be redirected outside.
+	return fs.WalkDir(root.FS(), ".", func(name string, _ fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		return os.Chown(path, owner.uid, owner.gid)
+		return root.Chown(name, owner.uid, owner.gid)
 	})
 }

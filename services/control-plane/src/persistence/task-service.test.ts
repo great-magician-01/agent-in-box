@@ -151,6 +151,39 @@ describe("TaskService", () => {
     expect(detail.events.map((event) => event.type)).toContain("task.created");
   });
 
+  it.each(["failed", "cancelled"] as const)(
+    "blocks created dependents when their dependency is %s",
+    async (outcome) => {
+      await setVmRunning();
+      const dependency = (
+        await service.create({ ...taskInput("dependency"), idempotencyKey: `dep-${outcome}` })
+      ).task;
+      const dependent = (
+        await service.create({
+          ...taskInput("dependent"),
+          idempotencyKey: `dependent-${outcome}`,
+          dependsOn: [dependency.id],
+        })
+      ).task;
+      expect(dependent.status).toBe("created");
+      expect((await service.claimNext(ctx.vmId))?.id).toBe(dependency.id);
+
+      const updated =
+        outcome === "failed"
+          ? await service.fail(dependency.id, "worker_crashed", "Worker exited")
+          : await service.cancel(dependency.id, "stop dependency");
+
+      expect(updated.status).toBe(outcome);
+      expect(await service.get(dependent.id)).toMatchObject({
+        status: "blocked",
+        errorCode: "dependency_failed",
+      });
+      expect((await taskRepository.listEvents(dependent.id)).map((event) => event.type)).toContain(
+        "task.status_changed",
+      );
+    },
+  );
+
   it("verifies artifact hashes and revalidation before exposing completion evidence", async () => {
     await setVmRunning();
     const artifactPath = path.join(ctx.dir, "artifacts", "report", "result.txt");

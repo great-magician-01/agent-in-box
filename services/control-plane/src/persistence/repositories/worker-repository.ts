@@ -254,6 +254,32 @@ export class WorkerRepository {
       .execute();
   }
 
+  /**
+   * Returns a Worker to idle only when it still owns the given task
+   * generation. A late cleanup for an old turn must not overwrite a newer
+   * claim that already started on the same Worker row.
+   */
+  async finishTurnIfCurrent(
+    workerId: string,
+    taskId: string,
+    executionAttempt: number,
+    at: string = nowIso(),
+  ): Promise<boolean> {
+    const result = await this.db
+      .updateTable("workers")
+      .set({
+        status: "idle",
+        current_task_id: null,
+        current_execution_attempt: null,
+        last_heartbeat_at: at,
+      })
+      .where("id", "=", workerId)
+      .where("current_task_id", "=", taskId)
+      .where("current_execution_attempt", "=", executionAttempt)
+      .executeTakeFirst();
+    return Number(result.numUpdatedRows ?? 0) > 0;
+  }
+
   /** Marks an idle Worker as archiving; false means it started a task first. */
   async markArchivingIfIdle(workerId: string): Promise<boolean> {
     const result = await this.db

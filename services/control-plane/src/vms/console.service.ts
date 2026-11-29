@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { lstat, readFile } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
 import type { Server as HttpServer } from "node:http";
 import net from "node:net";
@@ -260,7 +261,10 @@ export class ConsoleService implements OnModuleDestroy {
         try {
           const negotiated = await negotiateVncUpstream(
             upstream,
-            { requireTls: target.requireTls, ...(target.tls ? { tls: target.tls } : {}) },
+            {
+              requireTls: target.requireTls,
+              ...(target.tls ? { tls: await loadVncTlsOptions(target.tls) } : {}),
+            },
             CONSOLE_UPSTREAM_TIMEOUT_MS,
           );
           active = negotiated.socket;
@@ -386,6 +390,39 @@ function parseConsoleTarget(value: string): ConsoleTarget {
     port,
     requireTls: true,
     tls: { ca, cert, key, fingerprint },
+  };
+}
+
+/**
+ * The console URL carries credential *paths*; the TLS helper consumes PEM
+ * contents. Read each file through a regular-file, non-symlink check before
+ * handing it to the VeNCrypt negotiation.
+ */
+async function loadVncTlsOptions(options: {
+  ca: string;
+  cert: string;
+  key: string;
+  fingerprint: string;
+}): Promise<VncTlsOptions> {
+  const readPem = async (file: string): Promise<string> => {
+    const info = await lstat(file).catch(() => null);
+    if (!info?.isFile() || info.isSymbolicLink()) {
+      throw new Error("VNC TLS credential must be a regular file");
+    }
+    if (info.size <= 0 || info.size > 1024 * 1024) {
+      throw new Error("VNC TLS credential has an invalid size");
+    }
+    const content = await readFile(file, "utf8");
+    if (!content.includes("-----BEGIN")) {
+      throw new Error("VNC TLS credential is not PEM encoded");
+    }
+    return content;
+  };
+  return {
+    ca: await readPem(options.ca),
+    cert: await readPem(options.cert),
+    key: await readPem(options.key),
+    fingerprint: options.fingerprint,
   };
 }
 

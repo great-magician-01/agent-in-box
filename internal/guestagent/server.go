@@ -3,6 +3,7 @@ package guestagent
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -33,7 +34,7 @@ const (
 
 	defaultMaxUpdateBytes int64 = 128 << 20
 	defaultUpdateTimeout        = 2 * time.Minute
-	maxScreenshotPixels    int64 = 100_000_000
+	maxScreenshotPixels   int64 = 100_000_000
 )
 
 func validScreenshotSize(width, height int) bool {
@@ -58,10 +59,12 @@ type ServerOptions struct {
 	Desktop       Desktop
 	Logger        *slog.Logger
 	ActionTimeout time.Duration
-	// UpdateDir enables authenticated staged updates when non-empty.
-	UpdateDir        string
-	MaxUpdateBytes   int64
-	UpdateHTTPClient *http.Client
+	// UpdateDir enables authenticated staged updates when non-empty. A signed
+	// manifest and a configured public key are also required.
+	UpdateDir           string
+	UpdatePublicKeyFile string
+	MaxUpdateBytes      int64
+	UpdateHTTPClient    *http.Client
 	// VerifyRoots bounds read-only completion evidence to explicit guest roots.
 	// When empty, file evidence is rejected rather than silently allowed.
 	VerifyRoots []string
@@ -87,6 +90,7 @@ type Server struct {
 	logger                   *slog.Logger
 	actionTimeout            time.Duration
 	updateDir                string
+	updatePublicKey          ed25519.PublicKey
 	maxUpdateBytes           int64
 	updateTimeout            time.Duration
 	updateHTTPClient         *http.Client
@@ -146,6 +150,7 @@ func NewServerWithOptions(options ServerOptions) *Server {
 		logger:                   logger,
 		actionTimeout:            actionTimeout,
 		updateDir:                strings.TrimSpace(options.UpdateDir),
+		updatePublicKey:          loadUpdatePublicKey(options.UpdatePublicKeyFile),
 		maxUpdateBytes:           maxUpdateBytes,
 		updateTimeout:            defaultUpdateTimeout,
 		updateHTTPClient:         options.UpdateHTTPClient,

@@ -105,6 +105,7 @@ export interface TasksTable {
   project_id: string;
   vm_id: string;
   origin_conversation_id: string;
+  origin_turn_id: string | null;
   assigned_worker_id: string | null;
   target_worker_id: string | null;
   parent_task_id: string | null;
@@ -411,6 +412,7 @@ export interface RouterSessionsTable {
   model_id: string | null;
   tool_token_hash: string | null;
   tool_token_expires_at: string | null;
+  active_turn_id: string | null;
   last_active_at: string;
   last_error: string | null;
   created_at: string;
@@ -594,6 +596,9 @@ export interface BotOutboundTable {
   ref_id: string | null;
   dedupe_key: string;
   reply_to_message_id: string | null;
+  identity_id: string | null;
+  chat_id: string | null;
+  authorization_mode: string;
   state: string;
   attempts: number;
   next_attempt_at: string;
@@ -608,6 +613,8 @@ export interface BotTurnsTable {
   platform: string;
   platform_conversation_id: string;
   local_conversation_id: string;
+  identity_id: string | null;
+  chat_id: string | null;
   user_text: string;
   status: string;
   assistant_text: string | null;
@@ -729,6 +736,7 @@ export interface PluginVersionsTable {
   source: string;
   test_report_json: string | null;
   error_message: string | null;
+  package_bytes: number | null;
   created_at: string;
   registered_at: string | null;
 }

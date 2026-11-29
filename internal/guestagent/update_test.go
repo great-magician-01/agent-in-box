@@ -1,9 +1,14 @@
 package guestagent
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +18,44 @@ import (
 	"sync/atomic"
 	"testing"
 )
+
+var testUpdatePrivateKey ed25519.PrivateKey
+
+func TestMain(m *testing.M) {
+	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	testUpdatePrivateKey = privateKey
+	der, err := x509.MarshalPKIXPublicKey(privateKey.Public())
+	if err != nil {
+		panic(err)
+	}
+	directory, err := os.MkdirTemp("", "aib-update-key")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(directory)
+	path := filepath.Join(directory, "update-public.pem")
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0o600); err != nil {
+		panic(err)
+	}
+	os.Setenv("AGENT_IN_BOX_UPDATE_PUBLIC_KEY_FILE", path)
+	os.Exit(m.Run())
+}
+
+func signUpdateManifest(t *testing.T, manifest UpdateManifest) UpdateManifest {
+	t.Helper()
+	manifest.Signature = base64.StdEncoding.EncodeToString(
+		ed25519.Sign(testUpdatePrivateKey, canonicalUpdatePayload(manifest)),
+	)
+	return manifest
+}
+
+func mustSignedJSON(t *testing.T, manifest UpdateManifest) string {
+	t.Helper()
+	return mustJSON(t, signUpdateManifest(t, manifest))
+}
 
 type updateErrorEnvelope struct {
 	ActionID      string              `json:"actionId"`
@@ -80,7 +123,7 @@ func TestUpdateStagesVerifiedBuild(t *testing.T) {
 		OS:              runtime.GOOS,
 		Architecture:    runtime.GOARCH,
 	}
-	recorder := performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustJSON(t, manifest), "secret-token", "")
+	recorder := performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustSignedJSON(t, manifest), "secret-token", "")
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("update status %d: %s", recorder.Code, recorder.Body)
 	}
@@ -106,7 +149,7 @@ func TestUpdateStagesVerifiedBuild(t *testing.T) {
 	}
 
 	manifest.ActionID = "update-2"
-	recorder = performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustJSON(t, manifest), "secret-token", "")
+	recorder = performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustSignedJSON(t, manifest), "secret-token", "")
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("second update status %d: %s", recorder.Code, recorder.Body)
 	}
@@ -119,7 +162,7 @@ func TestUpdateStagesVerifiedBuild(t *testing.T) {
 	}
 
 	manifest.ActionID = "update-1"
-	recorder = performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustJSON(t, manifest), "secret-token", "")
+	recorder = performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustSignedJSON(t, manifest), "secret-token", "")
 	if recorder.Code != http.StatusConflict {
 		t.Fatalf("duplicate update status %d: %s", recorder.Code, recorder.Body)
 	}
@@ -161,7 +204,7 @@ func TestUpdateRejectsChecksumAndSizeMismatch(t *testing.T) {
 				SizeBytes: testCase.size,
 				SHA256:    testCase.sha,
 			}
-			recorder := performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustJSON(t, manifest), "secret-token", "")
+			recorder := performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustSignedJSON(t, manifest), "secret-token", "")
 			if recorder.Code != testCase.status {
 				t.Fatalf("expected %d, got %d: %s", testCase.status, recorder.Code, recorder.Body)
 			}
@@ -216,7 +259,7 @@ func TestUpdateRejectsInvalidManifests(t *testing.T) {
 				UpdateDir:      t.TempDir(),
 				MaxUpdateBytes: 1 << 20,
 			})
-			recorder := performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustJSON(t, manifest), "secret-token", "")
+			recorder := performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustSignedJSON(t, manifest), "secret-token", "")
 			if recorder.Code != testCase.status {
 				t.Fatalf("expected %d, got %d: %s", testCase.status, recorder.Code, recorder.Body)
 			}
@@ -273,7 +316,7 @@ func TestUpdateReportsIncompatibleTargets(t *testing.T) {
 				UpdateDir:      t.TempDir(),
 				MaxUpdateBytes: 1 << 20,
 			})
-			recorder := performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustJSON(t, manifest), "secret-token", "")
+			recorder := performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustSignedJSON(t, manifest), "secret-token", "")
 			if recorder.Code != http.StatusConflict {
 				t.Fatalf("expected 409, got %d: %s", recorder.Code, recorder.Body)
 			}
@@ -308,7 +351,7 @@ func TestUpdateAllowsHTTPS(t *testing.T) {
 		SizeBytes: int64(len(content)),
 		SHA256:    sha256Hex(content),
 	}
-	recorder := performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustJSON(t, manifest), "secret-token", "")
+	recorder := performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustSignedJSON(t, manifest), "secret-token", "")
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("HTTPS update status %d: %s", recorder.Code, recorder.Body)
 	}
@@ -341,7 +384,7 @@ func TestUpdateRefusesUntrustedRedirects(t *testing.T) {
 			SizeBytes: manifestSize,
 			SHA256:    sha256Hex(content),
 		}
-		recorder := performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustJSON(t, manifest), "secret-token", "")
+		recorder := performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustSignedJSON(t, manifest), "secret-token", "")
 		if recorder.Code != http.StatusBadGateway {
 			t.Fatalf("expected 502, got %d: %s", recorder.Code, recorder.Body)
 		}
@@ -379,7 +422,7 @@ func TestUpdateRefusesUntrustedRedirects(t *testing.T) {
 			SizeBytes: manifestSize,
 			SHA256:    sha256Hex(content),
 		}
-		recorder := performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustJSON(t, manifest), "secret-token", "")
+		recorder := performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustSignedJSON(t, manifest), "secret-token", "")
 		if recorder.Code != http.StatusBadGateway {
 			t.Fatalf("expected 502, got %d: %s", recorder.Code, recorder.Body)
 		}
@@ -409,7 +452,7 @@ func TestUpdateRejectsTamperedStagedFile(t *testing.T) {
 		SizeBytes: int64(len(content)),
 		SHA256:    sha,
 	}
-	recorder := performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustJSON(t, manifest), "secret-token", "")
+	recorder := performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustSignedJSON(t, manifest), "secret-token", "")
 	if recorder.Code != http.StatusConflict {
 		t.Fatalf("expected 409, got %d: %s", recorder.Code, recorder.Body)
 	}
@@ -433,7 +476,7 @@ func TestUpdateRequiresConfigurationAndAuthentication(t *testing.T) {
 		SizeBytes: int64(len(content)),
 		SHA256:    sha256Hex(content),
 	}
-	body := mustJSON(t, manifest)
+	body := mustSignedJSON(t, manifest)
 
 	unavailable := NewServerWithOptions(ServerOptions{Token: "secret-token", Desktop: &fakeDesktop{}})
 	recorder := performRequest(t, unavailable.Handler(), http.MethodPost, "/v1/update", body, "secret-token", "")
@@ -472,7 +515,7 @@ func TestUpdateReportsUpstreamFailure(t *testing.T) {
 		SizeBytes: int64(len(content)),
 		SHA256:    sha256Hex(content),
 	}
-	recorder := performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustJSON(t, manifest), "secret-token", "")
+	recorder := performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustSignedJSON(t, manifest), "secret-token", "")
 	if recorder.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502, got %d: %s", recorder.Code, recorder.Body)
 	}
@@ -506,5 +549,66 @@ func TestParseUpdateURLPolicy(t *testing.T) {
 		if _, err := parseUpdateURL(raw); err == nil {
 			t.Fatalf("%s should be rejected", raw)
 		}
+	}
+}
+
+func TestUpdateRequiresValidSignature(t *testing.T) {
+	content := []byte("verified guest-agent build bytes")
+	source, hits := updateServer(t, content, http.StatusOK)
+	server := NewServerWithOptions(ServerOptions{
+		Token:          "secret-token",
+		Desktop:        &fakeDesktop{},
+		UpdateDir:      t.TempDir(),
+		MaxUpdateBytes: 1 << 20,
+	})
+	manifest := UpdateManifest{
+		ActionID:  "signature-check",
+		Version:   "0.2.0",
+		URL:       source.URL,
+		SizeBytes: int64(len(content)),
+		SHA256:    sha256Hex(content),
+	}
+
+	unsigned := manifest
+	recorder := performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustJSON(t, unsigned), "secret-token", "")
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for an unsigned manifest, got %d: %s", recorder.Code, recorder.Body)
+	}
+	if envelope := decodeJSON[updateErrorEnvelope](t, recorder); envelope.Error.Code != "signature_required" {
+		t.Fatalf("unexpected unsigned error: %s", recorder.Body)
+	}
+
+	tampered := signUpdateManifest(t, manifest)
+	tampered.SHA256 = sha256Hex([]byte("different content"))
+	recorder = performRequest(t, server.Handler(), http.MethodPost, "/v1/update", mustJSON(t, tampered), "secret-token", "")
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for a tampered manifest, got %d: %s", recorder.Code, recorder.Body)
+	}
+	if envelope := decodeJSON[updateErrorEnvelope](t, recorder); envelope.Error.Code != "invalid_signature" {
+		t.Fatalf("unexpected tampered error: %s", recorder.Body)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("unsigned or tampered manifests must not fetch the source")
+	}
+}
+
+func TestCanonicalUpdatePayloadMatchesSignerVector(t *testing.T) {
+	manifest := UpdateManifest{
+		ActionID:        "ignored",
+		Version:         "0.2.0",
+		URL:             "https://example.com/agent?a=1&b=<2>",
+		SizeBytes:       123,
+		SHA256:          strings.Repeat("A", 64),
+		ProtocolVersion: "0.2.0",
+		OS:              "linux",
+		Architecture:    "amd64",
+		Signature:       "ignored",
+	}
+	got := string(canonicalUpdatePayload(manifest))
+	want := `agent-in-box/guest-agent-update/v1` + "\n" +
+		`{"architecture":"amd64","os":"linux","protocolVersion":"0.2.0","sha256":"` +
+		strings.Repeat("a", 64) + `","sizeBytes":123,"url":"https://example.com/agent?a=1&b=<2>","version":"0.2.0"}`
+	if got != want {
+		t.Fatalf("canonical payload mismatch:\n got: %s\nwant: %s", got, want)
 	}
 }

@@ -819,13 +819,18 @@ export class StorageService {
 
     const qemuImg = await this.findQemuImg(configuredQemuImg);
     if (!qemuImg) {
-      // A backing chain cannot be verified or rebased without qemu-img. The
-      // migration must fail before switching configuration, not leave a disk
-      // that still depends on the old root.
-      throw new StorageError(
-        "internal_error",
-        "未找到 qemu-img，无法校验或重写迁移后的 qcow2 backing 链；已拒绝提交迁移",
+      // Only fail when a disk actually carries a backing file. Plain images
+      // created from the catalog have no chain and need no qemu-img to move.
+      const withBacking = await Promise.all(
+        images.map(async (image) => ((await qcow2HasBacking(image)) ? image : null)),
       );
+      if (withBacking.some(Boolean)) {
+        throw new StorageError(
+          "internal_error",
+          "未找到 qemu-img，无法校验或重写迁移后的 qcow2 backing 链；已拒绝提交迁移",
+        );
+      }
+      return [];
     }
 
     const warnings: string[] = [];
@@ -968,5 +973,25 @@ async function verifySqliteDatabase(databasePath: string): Promise<void> {
     }
   } finally {
     database.close();
+  }
+}
+
+/**
+ * Reads the QCOW2 header without qemu-img. `backing_file_offset` at bytes 8-15
+ * is zero when the image is self-contained; otherwise the image has a backing
+ * chain that a migration must reconcile.
+ */
+async function qcow2HasBacking(imagePath: string): Promise<boolean> {
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    handle = await open(imagePath, "r");
+    const header = Buffer.alloc(16);
+    const { bytesRead } = await handle.read(header, 0, header.length, 0);
+    if (bytesRead < 16 || header.toString("latin1", 0, 4) !== "QFI\xfb") return false;
+    return header.readBigUInt64BE(8) !== 0n;
+  } catch {
+    return false;
+  } finally {
+    await handle?.close().catch(() => undefined);
   }
 }

@@ -4,8 +4,24 @@ import type {
   NotificationCenterView,
   NotificationRecord,
 } from "@agent-in-box/protocol";
+import {
+  ArrowUpRight,
+  Bell,
+  BellOff,
+  Bot,
+  Check,
+  CheckCheck,
+  Gauge,
+  ListChecks,
+  MessageSquare,
+  Monitor,
+  Route,
+  ShieldAlert,
+  X,
+  type LucideIcon,
+} from "lucide-react";
 import { api, subscribeTaskEvents } from "./api";
-import { formatDate } from "./format";
+import { EmptyState, ErrorState, LoadingState, MoreMenu, Page, PageBody, PageHead } from "./ui";
 
 export interface NotificationCenterState {
   view: NotificationCenterView | null;
@@ -187,10 +203,48 @@ const KIND_LABELS: Record<NotificationRecord["kind"], string> = {
   worker: "Worker",
   vm: "虚拟机",
   resource: "资源",
-  router: "Router",
+  router: "路由",
   bot: "机器人",
   system: "系统",
 };
+
+const KIND_ICONS: Record<NotificationRecord["kind"], LucideIcon> = {
+  task: ListChecks,
+  approval: ShieldAlert,
+  worker: Bot,
+  vm: Monitor,
+  resource: Gauge,
+  router: Route,
+  bot: MessageSquare,
+  system: Bell,
+};
+
+type NotificationFilter = "all" | "unread" | "approval" | "task" | "system";
+
+interface FilterOption {
+  id: NotificationFilter;
+  label: string;
+}
+
+const FILTERS: readonly FilterOption[] = [
+  { id: "all", label: "全部" },
+  { id: "unread", label: "未读" },
+  { id: "approval", label: "审批" },
+  { id: "task", label: "任务" },
+  { id: "system", label: "系统" },
+];
+
+interface NotificationTarget {
+  view: string;
+  entityId?: string;
+  label: string;
+}
+
+interface NotificationGroup {
+  key: string;
+  label: string;
+  items: NotificationRecord[];
+}
 
 interface NotificationCenterProps {
   state: NotificationCenterState;
@@ -202,8 +256,13 @@ export function NotificationCenter({
   onNavigate,
 }: NotificationCenterProps): React.JSX.Element {
   const [busy, setBusy] = useState(false);
+  const [filter, setFilter] = useState<NotificationFilter>(() =>
+    state.unreadOnly ? "unread" : "all",
+  );
   const items = state.view?.items ?? [];
-  const visible = items;
+  const unreadCount = state.view?.unreadCount ?? 0;
+  const visible = items.filter((item) => matchesFilter(item, filter));
+  const groups = groupNotifications(visible);
 
   async function run(action: () => Promise<void>): Promise<void> {
     setBusy(true);
@@ -216,122 +275,315 @@ export function NotificationCenter({
     }
   }
 
+  function selectFilter(next: NotificationFilter): void {
+    setFilter(next);
+    state.setUnreadOnly(next === "unread");
+  }
+
+  const emptyTitle =
+    filter === "unread" ? "没有未读通知" : filter === "all" ? "暂无通知" : "这个分类没有通知";
+  const emptyDescription =
+    filter === "unread"
+      ? "所有通知都已读，新的任务和审批消息会出现在这里。"
+      : filter === "all"
+        ? "任务、审批、Worker、虚拟机和系统消息都会汇总在这里。"
+        : "切换到「全部」查看其他通知。";
+
   return (
-    <section className="panel notifications-panel" aria-labelledby="notifications-title">
-      <div className="panel-heading">
-        <div>
-          <h2 id="notifications-title">通知列表</h2>
-        </div>
-        <div className="action-row">
-          <label className="toggle">
-            <input
-              type="checkbox"
-              checked={state.unreadOnly}
-              onChange={(event) => state.setUnreadOnly(event.target.checked)}
-            />
-            <span>只看未读</span>
-          </label>
-          <button
-            type="button"
-            className="secondary"
-            disabled={busy || (state.view?.unreadCount ?? 0) === 0}
-            onClick={() => void run(state.markAllRead)}
-          >
-            全部标为已读
-          </button>
-        </div>
-      </div>
-      <p className="muted small">任务、审批、Worker、VM 和系统消息统一汇总在这里。</p>
-      {state.error && <div className="notice">{state.error}</div>}
-      {visible.length === 0 ? (
-        <p className="muted">暂无通知。</p>
-      ) : (
-        <ul className="notification-list" aria-live="polite">
-          {visible.map((item) => (
-            <li
-              key={item.id}
-              className={`notification-item ${item.severity} ${item.readAt ? "read" : ""}`}
+    <section className="notification-center" aria-label="通知">
+      <Page className="narrow notifications-page">
+        <PageHead
+          title="通知"
+          sub="任务、审批、Worker、虚拟机和系统消息"
+          actions={
+            <button
+              type="button"
+              className="primary"
+              disabled={busy || unreadCount === 0}
+              onClick={() => void run(state.markAllRead)}
             >
-              <div className="notification-title">
-                <span className={`pill ${severityTone(item.severity)}`}>
-                  {KIND_LABELS[item.kind]}
-                </span>
-                <strong>{item.title}</strong>
-                {!item.readAt && <span className="dot live" aria-label="未读" />}
-              </div>
-              <p>{item.body}</p>
-              <div className="notification-meta">
-                <span className="muted small">{formatDate(item.createdAt)}</span>
-                <div className="action-row">
-                  {item.taskId && (
-                    <button
-                      type="button"
-                      className="link-button"
-                      onClick={() => onNavigate("tasks", item.taskId ?? undefined)}
-                    >
-                      查看任务
-                    </button>
-                  )}
-                  {item.projectId && (
-                    <button
-                      type="button"
-                      className="link-button"
-                      onClick={() => onNavigate("projects", item.projectId ?? undefined)}
-                    >
-                      查看项目
-                    </button>
-                  )}
-                  {item.vmId && (
-                    <button type="button" className="link-button" onClick={() => onNavigate("vms")}>
-                      查看 VM
-                    </button>
-                  )}
-                  {item.workerId && (
-                    <button
-                      type="button"
-                      className="link-button"
-                      onClick={() => onNavigate("session", item.workerId ?? undefined)}
-                    >
-                      查看 Worker
-                    </button>
-                  )}
-                  {!item.readAt && (
-                    <button
-                      type="button"
-                      className="link-button"
-                      disabled={busy}
-                      onClick={() => void run(() => state.markRead(item.id))}
-                    >
-                      标为已读
-                    </button>
-                  )}
+              <CheckCheck aria-hidden="true" />
+              {busy ? "处理中…" : "全部标为已读"}
+            </button>
+          }
+        />
+
+        <div className="chips notif-filters" role="group" aria-label="通知筛选">
+          {FILTERS.map((option) => (
+            <button
+              key={option.id}
+              type="button"
+              className="chip"
+              aria-pressed={filter === option.id}
+              onClick={() => selectFilter(option.id)}
+            >
+              {option.label}
+              {option.id === "unread" && state.view && (
+                <span className="count">{state.view.unreadCount}</span>
+              )}
+              {option.id === "all" && state.view && !state.unreadOnly && (
+                <span className="count">{items.length}</span>
+              )}
+            </button>
+          ))}
+        </div>
+
+        <PageBody className="notif-body" aria-live="polite">
+          {state.error && (
+            <ErrorState
+              title="通知没有刷新完成"
+              message={state.error}
+              onRetry={() => void state.reload()}
+            />
+          )}
+
+          {state.view === null ? (
+            state.error ? null : (
+              <LoadingState label="正在加载通知…" />
+            )
+          ) : visible.length === 0 ? (
+            <EmptyState
+              icon={<BellOff aria-hidden="true" />}
+              title={emptyTitle}
+              description={emptyDescription}
+              action={
+                filter !== "all" ? (
                   <button
                     type="button"
-                    className="link-button"
-                    disabled={busy}
-                    onClick={() => void run(() => state.dismiss(item.id))}
+                    className="secondary sm"
+                    onClick={() => selectFilter("all")}
                   >
-                    移除
+                    查看全部
                   </button>
-                </div>
-              </div>
-            </li>
-          ))}
-        </ul>
-      )}
+                ) : undefined
+              }
+            />
+          ) : (
+            groups.map((group) => (
+              <section
+                key={group.key}
+                className="notif-group"
+                aria-labelledby={"notif-day-" + group.key}
+              >
+                <h2 className="section-title" id={"notif-day-" + group.key}>
+                  {group.label}
+                </h2>
+                <ul className="ngroup">
+                  {group.items.map((item) => (
+                    <NotificationRow
+                      key={item.id}
+                      item={item}
+                      busy={busy}
+                      onNavigate={onNavigate}
+                      onMarkRead={() => void run(() => state.markRead(item.id))}
+                      onDismiss={() => void run(() => state.dismiss(item.id))}
+                    />
+                  ))}
+                </ul>
+              </section>
+            ))
+          )}
+        </PageBody>
+      </Page>
     </section>
   );
 }
 
-function severityTone(severity: NotificationRecord["severity"]): "ok" | "warn" | "bad" | "live" {
+interface NotificationRowProps {
+  item: NotificationRecord;
+  busy: boolean;
+  onNavigate(view: string, entityId?: string): void;
+  onMarkRead(): void;
+  onDismiss(): void;
+}
+
+function NotificationRow({
+  item,
+  busy,
+  onNavigate,
+  onMarkRead,
+  onDismiss,
+}: NotificationRowProps): React.JSX.Element {
+  const Icon = KIND_ICONS[item.kind];
+  const tone = notificationTone(item.severity, item.kind);
+  const targets = notificationTargets(item);
+  const mainTarget = targets[0] ?? null;
+  const extraTargets = targets.slice(1);
+  const menuItems = extraTargets.map((target, index) => ({
+    id: item.id + "-target-" + index,
+    label: target.label,
+    icon: ArrowUpRight,
+    onSelect: () => onNavigate(target.view, target.entityId),
+  }));
+
+  return (
+    <li className={cx("nitem", !item.readAt && "unread")}>
+      <span className={cx("n-ic", tone)} aria-hidden="true">
+        <Icon />
+      </span>
+      <div className="n-main">
+        <h3>
+          {!item.readAt && <span className="dot run" role="img" aria-label="未读" />}
+          <span>{item.title}</span>
+        </h3>
+        {item.body && <p>{item.body}</p>}
+        <div className="n-time">
+          {formatRelativeTime(item.createdAt)} · {KIND_LABELS[item.kind]}
+        </div>
+      </div>
+      <div className="n-act">
+        {mainTarget && (
+          <button
+            type="button"
+            className="secondary sm"
+            onClick={() => onNavigate(mainTarget.view, mainTarget.entityId)}
+          >
+            {mainTarget.label}
+          </button>
+        )}
+        {menuItems.length > 0 && <MoreMenu items={menuItems} label="更多跳转" />}
+        {!item.readAt && (
+          <button
+            type="button"
+            className="ghost sm"
+            disabled={busy}
+            aria-label={"将「" + item.title + "」标为已读"}
+            onClick={onMarkRead}
+          >
+            <Check aria-hidden="true" />
+            标为已读
+          </button>
+        )}
+        <button
+          type="button"
+          className="ghost sm"
+          disabled={busy}
+          aria-label={"忽略「" + item.title + "」"}
+          onClick={onDismiss}
+        >
+          <X aria-hidden="true" />
+          忽略
+        </button>
+      </div>
+    </li>
+  );
+}
+
+function matchesFilter(item: NotificationRecord, filter: NotificationFilter): boolean {
+  switch (filter) {
+    case "unread":
+      return item.readAt === null;
+    case "approval":
+      return item.kind === "approval";
+    case "task":
+      return item.kind === "task";
+    case "system":
+      return (
+        item.kind === "system" ||
+        item.kind === "vm" ||
+        item.kind === "resource" ||
+        item.kind === "router" ||
+        item.kind === "bot"
+      );
+    default:
+      return true;
+  }
+}
+
+function notificationTargets(item: NotificationRecord): NotificationTarget[] {
+  const targets: NotificationTarget[] = [];
+  if (item.taskId) {
+    targets.push({ view: "tasks", entityId: item.taskId, label: "查看任务" });
+  }
+  if (item.workerId) {
+    targets.push({ view: "session", entityId: item.workerId, label: "查看 Worker" });
+  }
+  if (item.vmId) {
+    targets.push({ view: "vms", label: "查看虚拟机" });
+  }
+  if (item.projectId) {
+    targets.push({ view: "projects", entityId: item.projectId, label: "查看项目" });
+  }
+  return targets;
+}
+
+function notificationTone(
+  severity: NotificationRecord["severity"],
+  kind: NotificationRecord["kind"],
+): "ok" | "warn" | "bad" | "accent" | null {
   switch (severity) {
     case "success":
       return "ok";
-    case "danger":
-      return "bad";
     case "warning":
       return "warn";
+    case "danger":
+      return "bad";
     default:
-      return "live";
+      return kind === "vm" || kind === "worker" || kind === "router" || kind === "bot"
+        ? "accent"
+        : null;
   }
+}
+
+function groupNotifications(items: NotificationRecord[]): NotificationGroup[] {
+  const today: NotificationRecord[] = [];
+  const yesterday: NotificationRecord[] = [];
+  const older: NotificationRecord[] = [];
+  const now = new Date();
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const yesterdayStart = todayStart - 86_400_000;
+  for (const item of items) {
+    const time = new Date(item.createdAt).getTime();
+    if (!Number.isFinite(time) || time < yesterdayStart) {
+      older.push(item);
+    } else if (time < todayStart) {
+      yesterday.push(item);
+    } else {
+      today.push(item);
+    }
+  }
+  return [
+    { key: "today", label: "今天", items: today },
+    { key: "yesterday", label: "昨天", items: yesterday },
+    { key: "older", label: "更早", items: older },
+  ].filter((group) => group.items.length > 0);
+}
+
+function formatRelativeTime(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "时间未知";
+  const now = new Date();
+  const diff = now.getTime() - date.getTime();
+  if (diff >= 0 && diff < 60_000) return "刚刚";
+  if (diff >= 0 && diff < 3_600_000) return Math.floor(diff / 60_000) + " 分钟前";
+  if (sameDay(date, now)) {
+    return diff >= 0
+      ? Math.max(1, Math.floor(diff / 3_600_000)) + " 小时前"
+      : "今天 " + clock(date);
+  }
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (sameDay(date, yesterday)) return "昨天 " + clock(date);
+  if (date.getFullYear() === now.getFullYear()) {
+    return date.getMonth() + 1 + " 月 " + date.getDate() + " 日";
+  }
+  return date.getFullYear() + " 年 " + (date.getMonth() + 1) + " 月 " + date.getDate() + " 日";
+}
+
+function sameDay(left: Date, right: Date): boolean {
+  return (
+    left.getFullYear() === right.getFullYear() &&
+    left.getMonth() === right.getMonth() &&
+    left.getDate() === right.getDate()
+  );
+}
+
+function clock(date: Date): string {
+  const hours = String(date.getHours()).padStart(2, "0");
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  return hours + ":" + minutes;
+}
+
+function cx(...values: Array<string | false | null | undefined>): string {
+  return values.filter(Boolean).join(" ");
 }

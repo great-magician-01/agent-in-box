@@ -7,6 +7,7 @@ import type {
   DesktopPreferences,
   DesktopUpdateStatus,
   HealthResponse,
+  HostCheck,
   HostInspectionReport,
   LocalAuthSessionView,
   OnboardingState,
@@ -15,7 +16,31 @@ import type {
   StorageCleanupResult,
   StorageReport,
   StorageValidation,
+  TaskBoardSnapshot,
+  VmListResponse,
 } from "@agent-in-box/protocol";
+import {
+  Activity,
+  AlertTriangle,
+  CircleCheck,
+  Cpu,
+  Database,
+  Download,
+  HardDrive,
+  History,
+  Info,
+  KeyRound,
+  ListChecks,
+  MessageSquare,
+  Monitor,
+  Palette,
+  Plug,
+  Shield,
+  Sparkles,
+  Wrench,
+  XCircle,
+  type LucideIcon,
+} from "lucide-react";
 import type { AppView, SettingsSection } from "./routes";
 import { api, ApiRequestError } from "./api";
 import { Select } from "./Select";
@@ -39,6 +64,7 @@ const PluginManager = lazy(() =>
   import("./PluginManager").then((module) => ({ default: module.PluginManager })),
 );
 import {
+  THEME_EVENT,
   THEME_LABELS,
   applyThemePreference,
   getThemePreference,
@@ -50,27 +76,91 @@ import {
   DATA_ROOT_SOURCE_LABELS,
   HOST_CHECK_STATUS_LABELS,
   STORAGE_CATEGORY_LABELS,
+  TASK_STATUS_LABELS,
   formatBytes,
   formatDate,
   formatGb,
   parseGb,
 } from "./format";
+import {
+  ConfirmDialog,
+  EmptyState,
+  ErrorState,
+  LoadingState,
+  Page,
+  PageBody,
+  PageHead,
+  ScrollArea,
+} from "./ui";
 
 export interface RestartRequest {
   targetRoot: string;
   reason: string;
 }
 
-const SETTINGS_SECTIONS: Array<{ id: SettingsSection; label: string }> = [
-  { id: "models", label: "模型" },
-  { id: "general", label: "通用" },
-  { id: "runtime", label: "运行环境" },
-  { id: "plugins", label: "插件" },
-  { id: "bots", label: "机器人" },
-  { id: "storage", label: "存储" },
-  { id: "security", label: "安全" },
-  { id: "diagnostics", label: "诊断" },
+type PendingAction = "install" | "rollback" | "rotate" | "cleanup" | "restart" | "stop" | "migrate";
+
+const SETTINGS_NAV_GROUPS: Array<{
+  label: string;
+  items: Array<{ id: SettingsSection; label: string; icon: LucideIcon }>;
+}> = [
+  {
+    label: "AI",
+    items: [
+      { id: "models", label: "模型", icon: Sparkles },
+      { id: "plugins", label: "插件", icon: Plug },
+      { id: "bots", label: "机器人", icon: MessageSquare },
+    ],
+  },
+  {
+    label: "系统",
+    items: [
+      { id: "general", label: "通用", icon: Palette },
+      { id: "runtime", label: "运行环境", icon: Wrench },
+      { id: "storage", label: "存储", icon: Database },
+      { id: "security", label: "安全", icon: Shield },
+      { id: "diagnostics", label: "诊断", icon: Activity },
+    ],
+  },
 ];
+
+const HOST_CHECK_LABELS: Record<string, string> = {
+  os: "操作系统",
+  cpu_virtualization: "硬件虚拟化",
+  memory: "可用内存",
+  disk: "磁盘空间",
+};
+
+const UPDATE_STATE_LABELS: Record<DesktopUpdateStatus["state"], string> = {
+  idle: "尚未检查",
+  checking: "正在检查",
+  up_to_date: "已是最新",
+  available: "发现新版本",
+  downloading: "正在下载",
+  ready: "可以安装",
+  installing: "正在安装",
+  error: "检查失败",
+};
+
+const CONFIRM_TITLES: Record<PendingAction, string> = {
+  install: "安装已下载的更新？",
+  rollback: "回滚到上一版本？",
+  rotate: "更换本机访问密钥？",
+  cleanup: "清理下载缓存？",
+  restart: "重启本地服务？",
+  stop: "停止本地服务？",
+  migrate: "开始迁移存储位置？",
+};
+
+const CONFIRM_LABELS: Record<PendingAction, string> = {
+  install: "安装并重启",
+  rollback: "回滚",
+  rotate: "更换密钥",
+  cleanup: "清理缓存",
+  restart: "重启服务",
+  stop: "停止服务",
+  migrate: "开始迁移",
+};
 
 interface DashboardProps {
   view: Exclude<AppView, "notifications">;
@@ -112,6 +202,8 @@ export function Dashboard({
   const [host, setHost] = useState<HostInspectionReport | null>(null);
   const [storage, setStorage] = useState<StorageReport | null>(null);
   const [settings, setSettings] = useState<SettingsView | null>(null);
+  const [tasks, setTasks] = useState<TaskBoardSnapshot | null>(null);
+  const [vms, setVms] = useState<VmListResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [theme, setTheme] = useState<ThemePreference>(() => getThemePreference());
@@ -131,18 +223,22 @@ export function Dashboard({
   const [autoArchive, setAutoArchive] = useState(true);
   const [idleMinutes, setIdleMinutes] = useState("30");
   const [policyMessage, setPolicyMessage] = useState<string | null>(null);
+  const [securityMessage, setSecurityMessage] = useState<string | null>(null);
   const [diagnosticsBusy, setDiagnosticsBusy] = useState(false);
   const [diagnosticsMessage, setDiagnosticsMessage] = useState<string | null>(null);
 
   const [cleanupMessage, setCleanupMessage] = useState<string | null>(null);
   const [preferences, setPreferences] = useState<DesktopPreferences | null>(null);
+  const [preferencesLoadError, setPreferencesLoadError] = useState<string | null>(null);
   const [preferencesMessage, setPreferencesMessage] = useState<string | null>(null);
   const [updateFeedDraft, setUpdateFeedDraft] = useState("");
   const [updateStatus, setUpdateStatus] = useState<DesktopUpdateStatus | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateMessage, setUpdateMessage] = useState<string | null>(null);
+  const [serviceMessage, setServiceMessage] = useState<string | null>(null);
   const [rotateBusy, setRotateBusy] = useState(false);
   const [rotateMessage, setRotateMessage] = useState<string | null>(null);
+  const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
   const [showMigration, setShowMigration] = useState(false);
   const [targetRoot, setTargetRoot] = useState("");
   const [migrationValidation, setMigrationValidation] = useState<StorageValidation | null>(null);
@@ -153,21 +249,19 @@ export function Dashboard({
   const [migrationError, setMigrationError] = useState<string | null>(null);
   const [consoleRequest, setConsoleRequest] = useState<ConsoleRequest | null>(null);
   const consoleNonce = useRef(0);
-  const settingsNavRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    const nav = settingsNavRef.current;
-    if (!nav || nav.scrollWidth <= nav.clientWidth) return;
-    const active = nav.querySelector<HTMLElement>('[aria-current="page"]');
-    if (!active) return;
-    nav.scrollTo({
-      left: Math.max(
-        0,
-        active.offsetLeft - nav.offsetLeft - nav.clientWidth / 2 + active.clientWidth / 2,
-      ),
-      behavior: "auto",
-    });
-  }, [settingsSection]);
+    const syncTheme = (event: Event): void => {
+      const detail = (event as CustomEvent<ThemePreference>).detail;
+      setTheme(
+        detail === "light" || detail === "dark" || detail === "system"
+          ? detail
+          : getThemePreference(),
+      );
+    };
+    window.addEventListener(THEME_EVENT, syncTheme);
+    return () => window.removeEventListener(THEME_EVENT, syncTheme);
+  }, []);
 
   const reload = useCallback(async () => {
     setLoadError(null);
@@ -190,6 +284,10 @@ export function Dashboard({
       setApproval(nextSettings.security.requireApprovalForSensitiveActions);
       setAutoArchive(nextSettings.workerLifecycle.autoArchiveEnabled);
       setIdleMinutes(String(Math.round(nextSettings.workerLifecycle.idleTimeoutMs / 60_000)));
+
+      const [taskResult, vmResult] = await Promise.allSettled([api.taskBoard(), api.vms()]);
+      setTasks(taskResult.status === "fulfilled" ? taskResult.value : null);
+      setVms(vmResult.status === "fulfilled" ? vmResult.value : null);
     } catch (error) {
       setLoadError(errorMessage(error));
     }
@@ -203,13 +301,14 @@ export function Dashboard({
     if (!bridge) {
       return;
     }
+    setPreferencesLoadError(null);
     void bridge.config
       .getPreferences()
       .then((next) => {
         setPreferences(next);
         setUpdateFeedDraft(next.updateFeedUrl ?? "");
       })
-      .catch(() => undefined);
+      .catch((error) => setPreferencesLoadError(errorMessage(error)));
     void bridge.updates
       .status()
       .then(setUpdateStatus)
@@ -222,12 +321,12 @@ export function Dashboard({
   async function savePolicy(): Promise<void> {
     const bytes = parseGb(reserveGb);
     if (bytes === null) {
-      setPolicyMessage("Host Reserve 必须是有效数字");
+      setPolicyMessage("宿主保留内存必须是有效数字");
       return;
     }
     const softBudgetBytes = parseGb(softBudgetGb);
     if (softBudgetBytes === null) {
-      setPolicyMessage("Soft Memory Budget 必须是有效数字（0 表示自动）");
+      setPolicyMessage("Worker 内存预算必须是有效数字（0 表示自动）");
       return;
     }
     const idleSuspendTimeout = Number(idleSuspendMinutes);
@@ -236,7 +335,7 @@ export function Dashboard({
       idleSuspendTimeout < 5 ||
       idleSuspendTimeout > 1440
     ) {
-      setPolicyMessage("VM 空闲休眠时间必须为 5～1440 分钟");
+      setPolicyMessage("虚拟机空闲休眠时间必须为 5～1440 分钟");
       return;
     }
     const minutes = Number(idleMinutes);
@@ -255,17 +354,34 @@ export function Dashboard({
           idleSuspendEnabled: idleSuspend,
           idleSuspendTimeoutMs: Math.round(idleSuspendTimeout * 60_000),
         },
-        security: { requireApprovalForSensitiveActions: approval },
         workerLifecycle: {
           autoArchiveEnabled: autoArchive,
           idleTimeoutMs: Math.round(minutes * 60_000),
         },
       });
       setSettings(next);
-      setPolicyMessage("资源与安全设置已保存");
+      setPolicyMessage("资源与归档策略已保存");
       await onChanged();
     } catch (error) {
       setPolicyMessage(errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveSecurity(): Promise<void> {
+    setBusy(true);
+    setSecurityMessage(null);
+    try {
+      const next = await api.updateSettings({
+        security: { requireApprovalForSensitiveActions: approval },
+      });
+      setSettings(next);
+      setApproval(next.security.requireApprovalForSensitiveActions);
+      setSecurityMessage("安全设置已保存");
+      await onChanged();
+    } catch (error) {
+      setSecurityMessage(errorMessage(error));
     } finally {
       setBusy(false);
     }
@@ -301,7 +417,7 @@ export function Dashboard({
     try {
       const result: StorageCleanupResult = await api.cleanupDownloads();
       setCleanupMessage(
-        `已清理 ${result.filesDeleted} 个缓存文件，释放 ${formatBytes(result.bytesFreed)}。VM、镜像和项目数据未受影响。`,
+        `已清理 ${result.filesDeleted} 个缓存文件，释放 ${formatBytes(result.bytesFreed)}。虚拟机、镜像和项目数据未受影响。`,
       );
       setStorage(await api.storage());
     } catch (error) {
@@ -321,7 +437,18 @@ export function Dashboard({
       migrationValidationGeneration.current += 1;
       setMigrationValidation(null);
       setMigrationValidatedInput(null);
+      setMigrationBusy(false);
+      setMigrationError(null);
     }
+  }
+
+  function changeTargetRoot(value: string): void {
+    setTargetRoot(value);
+    migrationValidationGeneration.current += 1;
+    setMigrationValidation(null);
+    setMigrationValidatedInput(null);
+    setMigrationBusy(false);
+    setMigrationError(null);
   }
 
   async function validateTarget(): Promise<void> {
@@ -380,7 +507,7 @@ export function Dashboard({
       const next = await savePreferences(bridge, { closeBehavior: value });
       if (next) setPreferences(next);
     } catch (error) {
-      setPolicyMessage(errorMessage(error));
+      setPreferencesMessage(errorMessage(error));
     }
   }
 
@@ -424,19 +551,12 @@ export function Dashboard({
 
   async function runUpdateInstall(): Promise<void> {
     if (!bridge || updateBusy) return;
-    if (
-      !window.confirm(
-        "安装更新会先停止本地服务，备份 SQLite 数据库和当前应用资源，然后退出并启动安装程序。继续吗？",
-      )
-    ) {
-      return;
-    }
     setUpdateBusy(true);
     setUpdateMessage(null);
     try {
       await bridge.updates.install();
     } catch (error) {
-      setUpdateMessage(errorMessage(error));
+      setServiceMessage(errorMessage(error));
     } finally {
       setUpdateBusy(false);
     }
@@ -444,17 +564,12 @@ export function Dashboard({
 
   async function runUpdateRollback(): Promise<void> {
     if (!bridge || updateBusy) return;
-    if (
-      !window.confirm("回滚会停止本地服务，恢复上一版本的资源和数据库备份，然后重启应用。继续吗？")
-    ) {
-      return;
-    }
     setUpdateBusy(true);
     setUpdateMessage(null);
     try {
       await bridge.updates.rollback();
     } catch (error) {
-      setUpdateMessage(errorMessage(error));
+      setServiceMessage(errorMessage(error));
     } finally {
       setUpdateBusy(false);
     }
@@ -462,13 +577,6 @@ export function Dashboard({
 
   async function rotateAccessKey(): Promise<void> {
     if (rotateBusy) return;
-    if (
-      !window.confirm(
-        "更换本机访问密钥会让其他浏览器会话立即失效（当前会话保留）。请准备好重新读取密钥文件。继续吗？",
-      )
-    ) {
-      return;
-    }
     setRotateBusy(true);
     setRotateMessage(null);
     try {
@@ -480,6 +588,68 @@ export function Dashboard({
       setRotateMessage(errorMessage(error));
     } finally {
       setRotateBusy(false);
+    }
+  }
+
+  async function restartLocalService(): Promise<void> {
+    if (!bridge) return;
+    setServiceMessage(null);
+    try {
+      await bridge.app.restartControlPlane();
+      setServiceMessage("已请求重启本地服务。");
+    } catch (error) {
+      setServiceMessage(errorMessage(error));
+    }
+  }
+
+  async function startLocalService(): Promise<void> {
+    if (!bridge) return;
+    setServiceMessage(null);
+    try {
+      await bridge.app.startControlPlane();
+      setServiceMessage("已请求启动本地服务。");
+    } catch (error) {
+      setServiceMessage(errorMessage(error));
+    }
+  }
+
+  async function stopLocalService(): Promise<void> {
+    if (!bridge) return;
+    setServiceMessage(null);
+    try {
+      await bridge.app.stopControlPlane();
+      setServiceMessage("已请求停止本地服务。");
+    } catch (error) {
+      setServiceMessage(errorMessage(error));
+    }
+  }
+
+  function confirmPending(): void {
+    const action = pendingAction;
+    setPendingAction(null);
+    if (!action) return;
+    switch (action) {
+      case "install":
+        void runUpdateInstall();
+        break;
+      case "rollback":
+        void runUpdateRollback();
+        break;
+      case "rotate":
+        void rotateAccessKey();
+        break;
+      case "cleanup":
+        void cleanupDownloads();
+        break;
+      case "restart":
+        void restartLocalService();
+        break;
+      case "stop":
+        void stopLocalService();
+        break;
+      case "migrate":
+        void migrate();
+        break;
     }
   }
 
@@ -498,116 +668,1116 @@ export function Dashboard({
 
   return (
     <div className="dashboard">
-      {loadError && (
+      {view !== "overview" && view !== "settings" && loadError && (
         <div className="notice" role="alert">
           {loadError}
         </div>
       )}
 
-      {view === "settings" && (
-        <nav className="settings-nav" aria-label="设置分类" ref={settingsNavRef}>
-          {SETTINGS_SECTIONS.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className={settingsSection === item.id ? "active" : ""}
-              aria-current={settingsSection === item.id ? "page" : undefined}
-              onClick={() => onSettingsSectionChange(item.id)}
-            >
-              {item.label}
-            </button>
-          ))}
-        </nav>
-      )}
-
-      {view === "settings" && settingsSection === "general" && (
-        <section className="panel" aria-labelledby="appearance-title">
-          <div className="panel-heading">
-            <h2 id="appearance-title">外观</h2>
-          </div>
-          <label className="field settings-theme-field">
-            <span>主题</span>
-            <Select
-              value={theme}
-              onChange={(event) => {
-                const next = event.target.value as ThemePreference;
-                setTheme(next);
-                saveThemePreference(next);
-                applyThemePreference(next);
-              }}
-            >
-              {Object.entries(THEME_LABELS).map(([value, label]) => (
-                <option key={value} value={value}>
-                  {label}
-                </option>
-              ))}
-            </Select>
-          </label>
-        </section>
-      )}
-
       {view === "overview" && (
-        <section className="grid dashboard-grid" aria-label="本机总览">
-          <article className="card">
-            <div className="card-title">
-              <h2>本地控制平面</h2>
-              <span
-                className={`pill ${controlPlaneState === "running" || !controlPlaneState ? "ok" : "warn"}`}
-              >
-                {controlPlaneState ? CONTROL_PLANE_STATE_LABELS[controlPlaneState] : "运行中"}
-              </span>
-            </div>
-            <dl>
-              <div>
-                <dt>启动时间</dt>
-                <dd>{formatDate(health.startedAt)}</dd>
-              </div>
-              <div>
-                <dt>数据目录</dt>
-                <dd>{DATA_ROOT_SOURCE_LABELS[runtime.dataRootSource]}</dd>
-              </div>
-            </dl>
-          </article>
+        <OverviewView
+          health={health}
+          runtime={runtime}
+          host={host}
+          storage={storage}
+          settings={settings}
+          controlPlaneState={controlPlaneState}
+          tasks={tasks}
+          vms={vms}
+          error={loadError}
+          onRetry={() => void reload()}
+          onNavigate={onNavigate}
+          onOpenSettings={onSettingsSectionChange}
+        />
+      )}
 
-          <article className="card">
-            <div className="card-title">
-              <h2>宿主机</h2>
-              <span className={`pill ${host?.ready ? "ok" : "warn"}`}>
-                {host ? (host.ready ? "就绪" : "待修复") : "检查中"}
-              </span>
-            </div>
-            {host ? (
-              <>
-                <dl>
-                  <div>
-                    <dt>系统</dt>
-                    <dd>
-                      {host.platform} · {host.release}
-                    </dd>
+      {view === "settings" && (
+        <Page className="settings-page">
+          <PageHead title="设置" sub="模型、扩展与本机运行参数" />
+          <PageBody className="split set-split">
+            <nav className="set-nav col scroll" aria-label="设置分区" data-scroll>
+              {SETTINGS_NAV_GROUPS.map((group) => (
+                <div className="group" key={group.label}>
+                  <div className="side-label">
+                    <span>{group.label}</span>
                   </div>
-                  <div>
-                    <dt>内存</dt>
-                    <dd>{formatBytes(host.totalMemoryBytes)}</dd>
-                  </div>
-                  <div>
-                    <dt>存储可用</dt>
-                    <dd>{formatBytes(host.freeDiskBytes)}</dd>
-                  </div>
-                </dl>
-                <ul className="mini-checks">
-                  {host.checks.map((check) => (
-                    <li key={check.id} className={check.status}>
-                      <span>{HOST_CHECK_STATUS_LABELS[check.status]}</span>
-                      {check.id}
-                    </li>
-                  ))}
-                </ul>
-              </>
-            ) : (
-              <p className="muted">正在读取宿主机信息…</p>
-            )}
-          </article>
-        </section>
+                  {group.items.map((item) => {
+                    const Icon = item.icon;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        aria-current={settingsSection === item.id ? "page" : undefined}
+                        onClick={() => onSettingsSectionChange(item.id)}
+                      >
+                        <Icon aria-hidden="true" />
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
+            </nav>
+
+            <ScrollArea className="set-body col">
+              {loadError && (
+                <ErrorState
+                  title="读取本机设置失败"
+                  message={loadError}
+                  onRetry={() => void reload()}
+                />
+              )}
+              {settingsSection === "models" && (
+                <div className="set-panel">
+                  <Suspense fallback={<LoadingState label="正在加载模型设置…" />}>
+                    <ModelSettings bridge={bridge} />
+                  </Suspense>
+                </div>
+              )}
+
+              {settingsSection === "plugins" && (
+                <div className="set-panel">
+                  <Suspense fallback={<LoadingState label="正在加载插件…" />}>
+                    <PluginManager bridge={bridge} onOpenWorker={onOpenWorker} />
+                  </Suspense>
+                </div>
+              )}
+
+              {settingsSection === "bots" && (
+                <div className="set-panel">
+                  <Suspense fallback={<LoadingState label="正在加载机器人…" />}>
+                    <BotManager bridge={bridge} />
+                  </Suspense>
+                </div>
+              )}
+
+              {settingsSection === "general" && (
+                <div className="set-panel">
+                  <h2>通用</h2>
+
+                  <section className="card" aria-labelledby="appearance-title">
+                    <div className="card-h">
+                      <Palette aria-hidden="true" />
+                      <h2 id="appearance-title">外观</h2>
+                    </div>
+                    <div className="card-b tight">
+                      <div className="row">
+                        <div className="row-main">
+                          <strong>主题</strong>
+                          <span>跟随系统，或固定为亮色 / 暗色</span>
+                        </div>
+                        <div className="row-ctl">
+                          <Select
+                            value={theme}
+                            aria-label="主题"
+                            onChange={(event) => {
+                              const next = event.target.value as ThemePreference;
+                              setTheme(next);
+                              saveThemePreference(next);
+                              applyThemePreference(next);
+                            }}
+                          >
+                            {Object.entries(THEME_LABELS).map(([value, label]) => (
+                              <option key={value} value={value}>
+                                {label}
+                              </option>
+                            ))}
+                          </Select>
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+
+                  <section className="card" aria-labelledby="desktop-title">
+                    <div className="card-h">
+                      <Monitor aria-hidden="true" />
+                      <h2 id="desktop-title">桌面应用</h2>
+                      <span className="spacer" />
+                      {controlPlaneState && (
+                        <span className={"pill " + controlPlaneTone(controlPlaneState)}>
+                          {CONTROL_PLANE_STATE_LABELS[controlPlaneState]}
+                        </span>
+                      )}
+                    </div>
+                    {bridge ? (
+                      preferences ? (
+                        <div className="card-b tight">
+                          <div className="row">
+                            <div className="row-main">
+                              <strong>开机自动启动</strong>
+                              <span>登录后自动运行并驻留托盘</span>
+                            </div>
+                            <div className="row-ctl">
+                              <button
+                                type="button"
+                                role="switch"
+                                className="switch"
+                                aria-checked={preferences.launchAtLogin}
+                                aria-label="开机自动启动"
+                                onClick={() =>
+                                  setPreferences({
+                                    ...preferences,
+                                    launchAtLogin: !preferences.launchAtLogin,
+                                  })
+                                }
+                              />
+                            </div>
+                          </div>
+                          <div className="row">
+                            <div className="row-main">
+                              <strong>关闭窗口时</strong>
+                              <span>后台继续运行，或停止本地服务后退出</span>
+                            </div>
+                            <div className="row-ctl">
+                              <Select
+                                value={preferences.closeBehavior}
+                                aria-label="关闭窗口时"
+                                onChange={(event) =>
+                                  void changeCloseBehavior(
+                                    event.target.value as DesktopPreferences["closeBehavior"],
+                                  )
+                                }
+                              >
+                                <option value="keep_running">后台继续运行</option>
+                                <option value="quit">停止服务并退出</option>
+                              </Select>
+                            </div>
+                          </div>
+                          <div className="row">
+                            <div className="row-main">
+                              <strong>任务和审批使用桌面通知</strong>
+                              <span>任务完成、失败或等待审批时提醒</span>
+                            </div>
+                            <div className="row-ctl">
+                              <button
+                                type="button"
+                                role="switch"
+                                className="switch"
+                                aria-checked={preferences.notificationsEnabled}
+                                aria-label="任务和审批使用桌面通知"
+                                onClick={() =>
+                                  setPreferences({
+                                    ...preferences,
+                                    notificationsEnabled: !preferences.notificationsEnabled,
+                                  })
+                                }
+                              />
+                            </div>
+                          </div>
+                          <div className="row">
+                            <div className="row-main">
+                              <strong>启动后自动检查更新</strong>
+                              <span>发现新版本时只提示，不自动安装</span>
+                            </div>
+                            <div className="row-ctl">
+                              <button
+                                type="button"
+                                role="switch"
+                                className="switch"
+                                aria-checked={preferences.autoUpdateCheck}
+                                aria-label="启动后自动检查更新"
+                                onClick={() =>
+                                  setPreferences({
+                                    ...preferences,
+                                    autoUpdateCheck: !preferences.autoUpdateCheck,
+                                  })
+                                }
+                              />
+                            </div>
+                          </div>
+                          <div className="row">
+                            <div className="row-main">
+                              <strong>更新源</strong>
+                              <span>由安装包或环境变量配置，界面内不可修改</span>
+                            </div>
+                            <div className="row-ctl">
+                              <code className="inline truncate">{updateFeedDraft || "未配置"}</code>
+                            </div>
+                          </div>
+                          <div className="row">
+                            <div className="row-main">
+                              <strong>本地服务</strong>
+                              <span>
+                                {controlPlaneState
+                                  ? CONTROL_PLANE_STATE_LABELS[controlPlaneState]
+                                  : "未知"}
+                              </span>
+                            </div>
+                            <div className="row-ctl">
+                              {controlPlaneState === "stopped" || controlPlaneState === "failed" ? (
+                                <button
+                                  type="button"
+                                  className="secondary sm"
+                                  onClick={() => void startLocalService()}
+                                >
+                                  启动本地服务
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                className="ghost sm"
+                                onClick={() => void bridge.app.openLogs()}
+                              >
+                                打开日志目录
+                              </button>
+                            </div>
+                          </div>
+                          <div className="set-actions">
+                            <button
+                              type="button"
+                              className="primary sm"
+                              onClick={() => void saveDesktopPreferences()}
+                            >
+                              保存桌面设置
+                            </button>
+                            {preferencesMessage && (
+                              <span className="muted small" role="status">
+                                {preferencesMessage}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      ) : preferencesLoadError ? (
+                        <div className="card-b">
+                          <ErrorState title="读取桌面设置失败" message={preferencesLoadError} />
+                        </div>
+                      ) : (
+                        <div className="card-b">
+                          <LoadingState label="正在读取桌面设置…" />
+                        </div>
+                      )
+                    ) : (
+                      <div className="card-b">
+                        <p className="muted">
+                          当前通过浏览器访问；开机启动、桌面通知和本地服务管理仅在桌面应用中可用。
+                        </p>
+                      </div>
+                    )}
+                  </section>
+
+                  <section className="card" aria-labelledby="updates-title">
+                    <div className="card-h">
+                      <Download aria-hidden="true" />
+                      <h2 id="updates-title">更新</h2>
+                      <span className="spacer" />
+                      <span className="pill">{updateStatus?.currentVersion ?? "—"}</span>
+                    </div>
+                    {bridge ? (
+                      <div className="card-b tight">
+                        <div className="row">
+                          <div className="row-main">
+                            <strong>当前版本 {updateStatus?.currentVersion ?? "—"}</strong>
+                            <span>
+                              {updateStatus ? UPDATE_STATE_LABELS[updateStatus.state] : "尚未检查"}
+                              {updateStatus?.checkedAt
+                                ? " · 上次检查 " + formatDate(updateStatus.checkedAt)
+                                : ""}
+                            </span>
+                          </div>
+                          <div className="row-ctl">
+                            <button
+                              type="button"
+                              className="secondary sm"
+                              disabled={updateBusy}
+                              onClick={() => void runUpdateAction("check")}
+                            >
+                              {updateBusy ? "处理中…" : "检查更新"}
+                            </button>
+                          </div>
+                        </div>
+                        {updateStatus?.availableVersion && (
+                          <div className="row">
+                            <div className="row-main">
+                              <strong>可用版本 {updateStatus.availableVersion}</strong>
+                              <span>下载后会在安装前做 SHA-256 校验</span>
+                            </div>
+                            <div className="row-ctl">
+                              <button
+                                type="button"
+                                className="secondary sm"
+                                disabled={updateBusy || updateStatus.state !== "available"}
+                                onClick={() => void runUpdateAction("download")}
+                              >
+                                下载并校验
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                        {typeof updateStatus?.downloadProgress === "number" && (
+                          <div
+                            className="bar-track update-progress"
+                            role="progressbar"
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            aria-valuenow={Math.round(updateStatus.downloadProgress * 100)}
+                            aria-label={
+                              "下载进度 " + Math.round(updateStatus.downloadProgress * 100) + "%"
+                            }
+                          >
+                            <div
+                              className="bar-fill"
+                              style={{
+                                width:
+                                  String(Math.round(updateStatus.downloadProgress * 100)) + "%",
+                              }}
+                            />
+                          </div>
+                        )}
+                        {updateStatus?.notes && (
+                          <p className="muted small update-note">{updateStatus.notes}</p>
+                        )}
+                        {updateStatus?.error && (
+                          <div className="notice" role="alert">
+                            {updateStatus.error}
+                          </div>
+                        )}
+                        {updateMessage && (
+                          <p className="muted small" role="status">
+                            {updateMessage}
+                          </p>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="card-b">
+                        <p className="muted">更新只适用于桌面安装版。</p>
+                      </div>
+                    )}
+                  </section>
+
+                  {bridge && (
+                    <section className="card danger-zone" aria-labelledby="general-danger-title">
+                      <div className="card-h">
+                        <AlertTriangle aria-hidden="true" />
+                        <h2 id="general-danger-title">危险操作</h2>
+                      </div>
+                      <div className="card-b tight">
+                        <div className="row">
+                          <div className="row-main">
+                            <strong>重启本地服务</strong>
+                            <span>正在运行的会话和任务会短暂中断</span>
+                          </div>
+                          <div className="row-ctl">
+                            <button
+                              type="button"
+                              className="danger sm"
+                              onClick={() => setPendingAction("restart")}
+                            >
+                              重启本地服务
+                            </button>
+                          </div>
+                        </div>
+                        <div className="row">
+                          <div className="row-main">
+                            <strong>停止本地服务</strong>
+                            <span>所有会话与正在执行的任务都会中断</span>
+                          </div>
+                          <div className="row-ctl">
+                            <button
+                              type="button"
+                              className="danger sm"
+                              onClick={() => setPendingAction("stop")}
+                            >
+                              停止本地服务
+                            </button>
+                          </div>
+                        </div>
+                        {updateStatus?.readyToInstall && (
+                          <div className="row">
+                            <div className="row-main">
+                              <strong>安装已下载的更新</strong>
+                              <span>安装前会备份数据库和当前应用资源，并重启应用</span>
+                            </div>
+                            <div className="row-ctl">
+                              <button
+                                type="button"
+                                className="danger sm"
+                                disabled={updateBusy}
+                                onClick={() => setPendingAction("install")}
+                              >
+                                安装并重启
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                        {updateStatus?.rollbackAvailable && (
+                          <div className="row">
+                            <div className="row-main">
+                              <strong>回滚到上一版本</strong>
+                              <span>
+                                将恢复 {updateStatus.rollbackAvailable.version} 的资源和数据库备份
+                              </span>
+                            </div>
+                            <div className="row-ctl">
+                              <button
+                                type="button"
+                                className="danger sm"
+                                disabled={updateBusy}
+                                onClick={() => setPendingAction("rollback")}
+                              >
+                                回滚到上一版本
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                        {serviceMessage && (
+                          <p className="muted small" role="status">
+                            {serviceMessage}
+                          </p>
+                        )}
+                      </div>
+                    </section>
+                  )}
+                </div>
+              )}
+
+              {settingsSection === "runtime" && (
+                <div className="set-panel">
+                  <Suspense fallback={<LoadingState label="正在加载运行环境…" />}>
+                    <VmRuntimeSettings bridge={bridge} host={host} onRefreshHost={reload} />
+                  </Suspense>
+
+                  {settings ? (
+                    <section className="card" aria-labelledby="resource-title">
+                      <div className="card-h">
+                        <Cpu aria-hidden="true" />
+                        <h2 id="resource-title">资源策略</h2>
+                        <span className="spacer" />
+                        <span className="muted small">
+                          宿主机内存 {host ? formatBytes(host.totalMemoryBytes) : "未知"}
+                        </span>
+                      </div>
+                      <div className="card-b tight">
+                        <div className="row">
+                          <div className="row-main">
+                            <strong>宿主保留内存</strong>
+                            <span>始终留给操作系统，不分配给虚拟机</span>
+                          </div>
+                          <div className="row-ctl">
+                            <input
+                              className="input set-num"
+                              type="number"
+                              min="0"
+                              step="0.5"
+                              value={reserveGb}
+                              aria-label="宿主保留内存（GiB）"
+                              onChange={(event) => setReserveGb(event.target.value)}
+                            />
+                            <span className="muted small">GiB</span>
+                          </div>
+                        </div>
+                        <div className="row">
+                          <div className="row-main">
+                            <strong>Worker 内存预算</strong>
+                            <span>超过预算的虚拟机将排队等待资源；0 表示自动</span>
+                          </div>
+                          <div className="row-ctl">
+                            <input
+                              className="input set-num"
+                              type="number"
+                              min="0"
+                              step="0.5"
+                              value={softBudgetGb}
+                              aria-label="Worker 内存预算（GiB）"
+                              onChange={(event) => setSoftBudgetGb(event.target.value)}
+                            />
+                            <span className="muted small">GiB</span>
+                          </div>
+                        </div>
+                        <div className="row">
+                          <div className="row-main">
+                            <strong>自动启动</strong>
+                            <span>有任务时按需启动虚拟机，或只允许手动启动</span>
+                          </div>
+                          <div className="row-ctl">
+                            <Select
+                              value={autoStart}
+                              aria-label="虚拟机自动启动策略"
+                              onChange={(event) =>
+                                setAutoStart(event.target.value as AutoStartPolicy)
+                              }
+                            >
+                              <option value="manual">仅手动启动</option>
+                              <option value="when_needed">有任务时自动启动</option>
+                            </Select>
+                          </div>
+                        </div>
+                        <div className="row">
+                          <div className="row-main">
+                            <strong>VM 空闲后自动休眠</strong>
+                            <span>无任务、无 Worker、无人工接管时暂停虚拟机</span>
+                          </div>
+                          <div className="row-ctl">
+                            <input
+                              className="input set-num"
+                              type="number"
+                              min="5"
+                              max="1440"
+                              step="1"
+                              value={idleSuspendMinutes}
+                              disabled={!idleSuspend}
+                              aria-label="VM 空闲休眠时间（分钟）"
+                              onChange={(event) => setIdleSuspendMinutes(event.target.value)}
+                            />
+                            <span className="muted small">分钟</span>
+                            <button
+                              type="button"
+                              role="switch"
+                              className="switch"
+                              aria-checked={idleSuspend}
+                              aria-label="VM 空闲后自动休眠"
+                              onClick={() => setIdleSuspend(!idleSuspend)}
+                            />
+                          </div>
+                        </div>
+                        <div className="row">
+                          <div className="row-main">
+                            <strong>Worker 空闲后自动归档</strong>
+                            <span>只停止 Worker 会话，不停止虚拟机</span>
+                          </div>
+                          <div className="row-ctl">
+                            <input
+                              className="input set-num"
+                              type="number"
+                              min="1"
+                              max="1440"
+                              step="1"
+                              value={idleMinutes}
+                              disabled={!autoArchive}
+                              aria-label="Worker 空闲归档时间（分钟）"
+                              onChange={(event) => setIdleMinutes(event.target.value)}
+                            />
+                            <span className="muted small">分钟</span>
+                            <button
+                              type="button"
+                              role="switch"
+                              className="switch"
+                              aria-checked={autoArchive}
+                              aria-label="Worker 空闲后自动归档"
+                              onClick={() => setAutoArchive(!autoArchive)}
+                            />
+                          </div>
+                        </div>
+                        <p className="muted small set-note">
+                          有运行任务、待审批、排队消息或执行租约的 Worker 不会被归档；归档只停止
+                          Worker 会话，不停止虚拟机。
+                        </p>
+                        <div className="set-actions">
+                          <button
+                            type="button"
+                            className="primary sm"
+                            disabled={busy}
+                            onClick={() => void savePolicy()}
+                          >
+                            {busy ? "保存中…" : "保存设置"}
+                          </button>
+                          {policyMessage && (
+                            <span className="muted small" role="status">
+                              {policyMessage}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </section>
+                  ) : loadError ? null : (
+                    <section className="card">
+                      <div className="card-b">
+                        <LoadingState label="正在读取资源策略…" />
+                      </div>
+                    </section>
+                  )}
+                </div>
+              )}
+
+              {settingsSection === "storage" && (
+                <div className="set-panel">
+                  <h2>存储</h2>
+
+                  {!storage ? (
+                    loadError ? null : (
+                      <section className="card">
+                        <div className="card-b">
+                          <LoadingState label="正在读取存储信息…" />
+                        </div>
+                      </section>
+                    )
+                  ) : (
+                    <>
+                      <section className="card" aria-labelledby="storage-root-title">
+                        <div className="card-h">
+                          <Database aria-hidden="true" />
+                          <h2 id="storage-root-title">数据目录</h2>
+                          <span className="spacer" />
+                          <span className="pill">
+                            {DATA_ROOT_SOURCE_LABELS[runtime.dataRootSource]}
+                          </span>
+                        </div>
+                        <div className="card-b tight">
+                          <div className="row">
+                            <div className="row-main">
+                              <strong>当前目录</strong>
+                              <span className="set-path">
+                                <code className="inline">{storage.root}</code>
+                              </span>
+                            </div>
+                            <div className="row-ctl">
+                              <button
+                                type="button"
+                                className="secondary sm"
+                                disabled={busy}
+                                onClick={() => void reload()}
+                              >
+                                重新检查
+                              </button>
+                            </div>
+                          </div>
+                          <div className="row">
+                            <div className="row-main">
+                              <strong>可用空间</strong>
+                              <span>
+                                {formatBytes(storage.freeBytes)} / {formatBytes(storage.totalBytes)}
+                              </span>
+                            </div>
+                            <div className="row-ctl">
+                              <span className="muted small">已用 {usedPercent.toFixed(0)}%</span>
+                            </div>
+                          </div>
+                          {storage.lock && (
+                            <div className="notice warn">
+                              存储正被其他操作占用（进程 {storage.lock.pid}
+                              {storage.lock.owner ? " · " + storage.lock.owner : ""}
+                              ）。请等待其完成后再重试。
+                            </div>
+                          )}
+                          {storage.pendingMigration && (
+                            <div className="notice warn">
+                              检测到未完成迁移：{storage.pendingMigration.targetRoot}（
+                              {formatDate(storage.pendingMigration.startedAt)}
+                              ）。请重新执行迁移或检查日志。
+                            </div>
+                          )}
+                        </div>
+                      </section>
+
+                      <section className="card" aria-labelledby="storage-usage-title">
+                        <div className="card-h">
+                          <HardDrive aria-hidden="true" />
+                          <h2 id="storage-usage-title">空间占用</h2>
+                          <span className="spacer" />
+                          <span className="muted small">
+                            已用 {formatBytes(storage.totalBytes - storage.freeBytes)} /{" "}
+                            {formatBytes(storage.totalBytes)}
+                          </span>
+                        </div>
+                        <div className="card-b stack">
+                          {storage.categories.map((category) => (
+                            <div className="bar-row" key={category.category}>
+                              <span className="lbl">
+                                {STORAGE_CATEGORY_LABELS[category.category]}
+                              </span>
+                              <div className="bar-track">
+                                <div
+                                  className="bar-fill"
+                                  style={{
+                                    width:
+                                      String(
+                                        clampPercent(
+                                          storage.totalBytes > 0
+                                            ? (category.bytes / storage.totalBytes) * 100
+                                            : 0,
+                                        ),
+                                      ) + "%",
+                                  }}
+                                />
+                              </div>
+                              <span className="val">{formatBytes(category.bytes)}</span>
+                            </div>
+                          ))}
+                          <div className="bar-row">
+                            <span className="lbl">数据库</span>
+                            <div className="bar-track">
+                              <div
+                                className="bar-fill"
+                                style={{
+                                  width:
+                                    String(
+                                      clampPercent(
+                                        storage.totalBytes > 0
+                                          ? (storage.databaseBytes / storage.totalBytes) * 100
+                                          : 0,
+                                      ),
+                                    ) + "%",
+                                }}
+                              />
+                            </div>
+                            <span className="val">{formatBytes(storage.databaseBytes)}</span>
+                          </div>
+                          <p className="muted small set-note">
+                            占用来自数据目录扫描；数据库单独统计，不包含在分类占用中。
+                          </p>
+                        </div>
+                      </section>
+                    </>
+                  )}
+
+                  <section className="card danger-zone" aria-labelledby="storage-danger-title">
+                    <div className="card-h">
+                      <AlertTriangle aria-hidden="true" />
+                      <h2 id="storage-danger-title">危险操作</h2>
+                    </div>
+                    <div className="card-b tight">
+                      <div className="row">
+                        <div className="row-main">
+                          <strong>清理下载缓存</strong>
+                          <span>只删除下载缓存，不影响虚拟机、镜像和项目数据</span>
+                        </div>
+                        <div className="row-ctl">
+                          <button
+                            type="button"
+                            className="danger sm"
+                            disabled={busy}
+                            onClick={() => setPendingAction("cleanup")}
+                          >
+                            清理下载缓存
+                          </button>
+                        </div>
+                      </div>
+                      {cleanupMessage && (
+                        <p className="muted small" role="status">
+                          {cleanupMessage}
+                        </p>
+                      )}
+
+                      <div className="row">
+                        <div className="row-main">
+                          <strong>迁移存储位置</strong>
+                          <span>复制镜像、虚拟机、快照和产物到新目录；旧目录不会自动删除</span>
+                        </div>
+                        <div className="row-ctl">
+                          <button
+                            type="button"
+                            className="secondary sm"
+                            disabled={runtime.dataRootSource === "environment"}
+                            onClick={() => setShowMigration((value) => !value)}
+                          >
+                            {showMigration ? "收起迁移" : "迁移存储位置"}
+                          </button>
+                        </div>
+                      </div>
+                      {runtime.dataRootSource === "environment" && (
+                        <p className="muted small set-note">
+                          数据根目录由环境变量管理，当前界面不允许迁移。
+                        </p>
+                      )}
+
+                      {showMigration && (
+                        <div className="set-migration">
+                          <p className="muted small">
+                            迁移会在存储锁保护下复制镜像、虚拟机、快照和产物，校验文件哈希与 SQLite
+                            完整性，最后更新配置。迁移期间不要运行虚拟机。
+                          </p>
+                          <div className="input-row">
+                            <input
+                              className="input"
+                              value={targetRoot}
+                              placeholder="例如 D:\\AgentInBox"
+                              spellCheck={false}
+                              aria-label="新的数据目录"
+                              onChange={(event) => changeTargetRoot(event.target.value)}
+                            />
+                            {bridge && (
+                              <button
+                                type="button"
+                                className="secondary sm"
+                                onClick={() => void browseTarget()}
+                              >
+                                浏览…
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="secondary sm"
+                              disabled={migrationBusy}
+                              onClick={() => void validateTarget()}
+                            >
+                              {migrationBusy ? "检查中…" : "检查目标"}
+                            </button>
+                          </div>
+
+                          {migrationValidation && (
+                            <div
+                              className={
+                                "validation-box " + (migrationValidation.ok ? "ok" : "bad")
+                              }
+                            >
+                              <strong>{migrationValidation.ok ? "目标可用" : "目标不可用"}</strong>
+                              <span className="muted small">
+                                {migrationValidation.resolvedPath}
+                              </span>
+                              <span className="muted small">
+                                可用 {formatBytes(migrationValidation.freeBytes)} /{" "}
+                                {formatBytes(migrationValidation.totalBytes)}
+                              </span>
+                              {migrationValidation.errors.map((error) => (
+                                <span key={error} className="error-line">
+                                  {error}
+                                </span>
+                              ))}
+                              {migrationValidation.warnings.map((warning) => (
+                                <span key={warning} className="warning-line">
+                                  {warning}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          <label className="set-check">
+                            <input
+                              type="checkbox"
+                              checked={migrationAcknowledged}
+                              onChange={(event) => setMigrationAcknowledged(event.target.checked)}
+                            />
+                            <span>
+                              我确认迁移期间没有运行中的虚拟机，并理解完成后需要重启本地服务。
+                            </span>
+                          </label>
+
+                          {migrationError && (
+                            <div className="notice" role="alert">
+                              {migrationError}
+                            </div>
+                          )}
+
+                          <button
+                            type="button"
+                            className="danger sm"
+                            disabled={
+                              migrationBusy || !migrationValidation?.ok || !migrationAcknowledged
+                            }
+                            onClick={() => setPendingAction("migrate")}
+                          >
+                            开始迁移
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </section>
+                </div>
+              )}
+
+              {settingsSection === "security" && (
+                <div className="set-panel">
+                  <h2>安全</h2>
+
+                  <section className="card" aria-labelledby="access-title">
+                    <div className="card-h">
+                      <Shield aria-hidden="true" />
+                      <h2 id="access-title">本机访问</h2>
+                      <span className="spacer" />
+                      <span className="pill ok">{authInfo.user?.displayName ?? "本机管理员"}</span>
+                    </div>
+                    <div className="card-b tight">
+                      <div className="row">
+                        <div className="row-main">
+                          <strong>访问密钥文件</strong>
+                          <span>浏览器登录本机 Web 时使用；路径只在本机可读</span>
+                        </div>
+                        <div className="row-ctl">
+                          <code className="inline set-path">{authInfo.accessKeyPath}</code>
+                        </div>
+                      </div>
+                      <div className="row">
+                        <div className="row-main">
+                          <strong>当前会话</strong>
+                          <span>会话过期后需要重新读取访问密钥</span>
+                        </div>
+                        <div className="row-ctl">
+                          <span className="muted small">
+                            {authInfo.expiresAt ? formatDate(authInfo.expiresAt) : "—"}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="row">
+                        <div className="row-main">
+                          <strong>访问范围</strong>
+                          <span>控制平面只接受回环地址和同源请求，写操作需要 CSRF 令牌</span>
+                        </div>
+                        <div className="row-ctl">
+                          <span className="pill ok">仅本机回环</span>
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+
+                  <section className="card" aria-labelledby="protection-title">
+                    <div className="card-h">
+                      <KeyRound aria-hidden="true" />
+                      <h2 id="protection-title">操作保护</h2>
+                    </div>
+                    <div className="card-b tight">
+                      <div className="row">
+                        <div className="row-main">
+                          <strong>敏感操作二次确认</strong>
+                          <span>取消任务、删除虚拟机、更换密钥等操作需要再确认一次</span>
+                        </div>
+                        <div className="row-ctl">
+                          <button
+                            type="button"
+                            role="switch"
+                            className="switch"
+                            aria-checked={approval}
+                            aria-label="敏感操作二次确认"
+                            onClick={() => setApproval(!approval)}
+                          />
+                        </div>
+                      </div>
+                      <div className="set-actions">
+                        <button
+                          type="button"
+                          className="primary sm"
+                          disabled={busy}
+                          onClick={() => void saveSecurity()}
+                        >
+                          {busy ? "保存中…" : "保存安全设置"}
+                        </button>
+                        {securityMessage && (
+                          <span className="muted small" role="status">
+                            {securityMessage}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </section>
+
+                  <section className="card danger-zone" aria-labelledby="security-danger-title">
+                    <div className="card-h">
+                      <AlertTriangle aria-hidden="true" />
+                      <h2 id="security-danger-title">危险操作</h2>
+                    </div>
+                    <div className="card-b tight">
+                      <div className="row">
+                        <div className="row-main">
+                          <strong>更换本机访问密钥</strong>
+                          <span>其他浏览器会话会立即失效，当前会话保留</span>
+                        </div>
+                        <div className="row-ctl">
+                          <button
+                            type="button"
+                            className="danger sm"
+                            disabled={rotateBusy}
+                            onClick={() => setPendingAction("rotate")}
+                          >
+                            {rotateBusy ? "正在更换…" : "更换本机访问密钥"}
+                          </button>
+                        </div>
+                      </div>
+                      {rotateMessage && (
+                        <p className="muted small" role="status">
+                          {rotateMessage}
+                        </p>
+                      )}
+                    </div>
+                  </section>
+                </div>
+              )}
+
+              {settingsSection === "diagnostics" && (
+                <div className="set-panel">
+                  <h2>诊断</h2>
+
+                  <section className="card" aria-labelledby="diagnostics-report-title">
+                    <div className="card-h">
+                      <Activity aria-hidden="true" />
+                      <h2 id="diagnostics-report-title">诊断报告</h2>
+                    </div>
+                    <div className="card-b tight">
+                      <div className="row">
+                        <div className="row-main">
+                          <strong>导出本机诊断报告</strong>
+                          <span>
+                            包含版本、迁移、数据库计数与最近日志；不会自动上传，分享前请检查
+                          </span>
+                        </div>
+                        <div className="row-ctl">
+                          <button
+                            type="button"
+                            className="secondary sm"
+                            disabled={diagnosticsBusy}
+                            onClick={() => void exportDiagnostics()}
+                          >
+                            {diagnosticsBusy ? "生成中…" : "导出 JSON"}
+                          </button>
+                          {bridge && (
+                            <button
+                              type="button"
+                              className="ghost sm"
+                              onClick={() => void bridge.app.openLogs()}
+                            >
+                              打开日志目录
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {diagnosticsMessage && (
+                        <p className="muted small" role="status">
+                          {diagnosticsMessage}
+                        </p>
+                      )}
+                    </div>
+                  </section>
+
+                  <section className="card" aria-labelledby="diagnostics-runtime-title">
+                    <div className="card-h">
+                      <Info aria-hidden="true" />
+                      <h2 id="diagnostics-runtime-title">运行信息</h2>
+                      <span className="spacer" />
+                      <span className="muted small">本机诊断</span>
+                    </div>
+                    <div className="card-b">
+                      <dl className="kv set-kv">
+                        <dt>应用版本</dt>
+                        <dd>{updateStatus?.currentVersion ?? "—"}</dd>
+                        <dt>协议版本</dt>
+                        <dd>{health.protocolVersion}</dd>
+                        <dt>控制平面启动</dt>
+                        <dd>{formatDate(health.startedAt)}</dd>
+                        <dt>平台</dt>
+                        <dd>
+                          {platformLabel(runtime.platform)} ·{" "}
+                          {architectureLabel(runtime.architecture)}
+                        </dd>
+                        <dt>数据根目录</dt>
+                        <dd>
+                          <code className="inline">{runtime.dataRoot}</code>
+                          <span className="set-kv-note">
+                            {DATA_ROOT_SOURCE_LABELS[runtime.dataRootSource]}
+                          </span>
+                        </dd>
+                        <dt>数据库</dt>
+                        <dd>
+                          <code className="inline">{runtime.databasePath}</code>
+                        </dd>
+                        <dt>配置文件</dt>
+                        <dd>
+                          <code className="inline">{runtime.configPath}</code>
+                        </dd>
+                        <dt>镜像 / 下载</dt>
+                        <dd>
+                          <code className="inline">{runtime.storage.images}</code>
+                          <code className="inline">{runtime.storage.downloads}</code>
+                        </dd>
+                        <dt>虚拟机 / 快照</dt>
+                        <dd>
+                          <code className="inline">{runtime.storage.vms}</code>
+                          <code className="inline">{runtime.storage.snapshots}</code>
+                        </dd>
+                      </dl>
+                    </div>
+                  </section>
+                </div>
+              )}
+            </ScrollArea>
+          </PageBody>
+        </Page>
       )}
 
       {workView && (
@@ -627,29 +1797,8 @@ export function Dashboard({
         />
       )}
 
-      {view === "settings" && settingsSection === "models" && (
-        <Suspense fallback={<PanelLoading />}>
-          <ModelSettings bridge={bridge} />
-        </Suspense>
-      )}
-      {view === "settings" && settingsSection === "plugins" && (
-        <Suspense fallback={<PanelLoading />}>
-          <PluginManager bridge={bridge} onOpenWorker={onOpenWorker} />
-        </Suspense>
-      )}
-      {view === "settings" && settingsSection === "runtime" && (
-        <Suspense fallback={<PanelLoading />}>
-          <VmRuntimeSettings bridge={bridge} host={host} onRefreshHost={reload} />
-        </Suspense>
-      )}
-      {view === "settings" && settingsSection === "bots" && (
-        <Suspense fallback={<PanelLoading />}>
-          <BotManager bridge={bridge} />
-        </Suspense>
-      )}
-
       {view === "vms" && (
-        <Suspense fallback={<PanelLoading />}>
+        <Suspense fallback={<LoadingState label="正在加载虚拟机…" />}>
           <VmManager
             host={host}
             consoleRequest={consoleRequest}
@@ -664,670 +1813,425 @@ export function Dashboard({
         </Suspense>
       )}
 
-      {view === "settings" && settingsSection === "storage" && (
-        <section className="panel" aria-labelledby="storage-title">
-          <div className="panel-heading">
-            <h2 id="storage-title">存储</h2>
-            <button
-              type="button"
-              className="secondary"
-              onClick={() => void reload()}
-              disabled={busy}
-            >
-              重新检查
-            </button>
-          </div>
-          {storage ? (
-            <>
-              <div className="storage-summary">
-                <div>
-                  <span className="muted small">数据根目录</span>
-                  <code>{storage.root}</code>
-                </div>
-                <div>
-                  <span className="muted small">可用 / 总量</span>
-                  <strong>
-                    {formatBytes(storage.freeBytes)} / {formatBytes(storage.totalBytes)}
-                  </strong>
-                </div>
-              </div>
-              <div className="meter" aria-hidden="true">
-                <span style={{ width: `${usedPercent}%` }} />
-              </div>
-              <ul className="usage-list">
-                {storage.categories.map((category) => (
-                  <li key={category.category}>
-                    <span>{STORAGE_CATEGORY_LABELS[category.category]}</span>
-                    <span className="muted">{category.files} 个文件</span>
-                    <strong>{formatBytes(category.bytes)}</strong>
-                  </li>
-                ))}
-                <li>
-                  <span>数据库</span>
-                  <span className="muted">元数据</span>
-                  <strong>{formatBytes(storage.databaseBytes)}</strong>
-                </li>
-              </ul>
-              {storage.lock && (
-                <div className="notice small">
-                  存储锁：{storage.lock.operation} · {storage.lock.owner} · pid {storage.lock.pid}
-                </div>
-              )}
-              {storage.pendingMigration && (
-                <div className="notice small">
-                  检测到未完成迁移：{storage.pendingMigration.targetRoot}（
-                  {formatDate(storage.pendingMigration.startedAt)}）。请重新执行迁移或检查日志。
-                </div>
-              )}
-              <div className="action-row">
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => void cleanupDownloads()}
-                  disabled={busy}
-                >
-                  清理下载缓存
-                </button>
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => setShowMigration((value) => !value)}
-                  disabled={runtime.dataRootSource === "environment"}
-                >
-                  {showMigration ? "收起迁移" : "迁移存储位置"}
-                </button>
-              </div>
-              {runtime.dataRootSource === "environment" && (
-                <p className="muted small">
-                  数据根目录由 AGENT_IN_BOX_DATA_ROOT 管理，当前界面不允许迁移。
-                </p>
-              )}
-              {cleanupMessage && <p className="muted small">{cleanupMessage}</p>}
-
-              {showMigration && (
-                <div className="migration-box">
-                  <h3>迁移到新目录</h3>
-                  <p className="muted small">
-                    迁移会在存储锁保护下复制镜像、VM、快照和产物，校验文件哈希与 SQLite
-                    完整性，最后更新配置。旧目录不会自动删除。迁移期间不要运行 VM。
-                  </p>
-                  <div className="input-row">
-                    <input
-                      value={targetRoot}
-                      onChange={(event) => {
-                        setTargetRoot(event.target.value);
-                        migrationValidationGeneration.current += 1;
-                        setMigrationValidation(null);
-                        setMigrationValidatedInput(null);
-                      }}
-                      placeholder="例如 D:\\AgentInBox"
-                      spellCheck={false}
-                    />
-                    {bridge && (
-                      <button
-                        type="button"
-                        className="secondary"
-                        onClick={() => void browseTarget()}
-                      >
-                        浏览…
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="secondary"
-                      onClick={() => void validateTarget()}
-                      disabled={migrationBusy}
-                    >
-                      检查目标
-                    </button>
-                  </div>
-                  {migrationValidation && (
-                    <div className={`validation-box ${migrationValidation.ok ? "ok" : "bad"}`}>
-                      <strong>{migrationValidation.ok ? "目标可用" : "目标不可用"}</strong>
-                      <span className="muted small">{migrationValidation.resolvedPath}</span>
-                      <span className="muted small">
-                        可用 {formatBytes(migrationValidation.freeBytes)}
-                      </span>
-                      {migrationValidation.errors.map((error) => (
-                        <span key={error} className="error-line">
-                          {error}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  <label className="toggle">
-                    <input
-                      type="checkbox"
-                      checked={migrationAcknowledged}
-                      onChange={(event) => setMigrationAcknowledged(event.target.checked)}
-                    />
-                    <span>我确认迁移期间没有运行中的 VM，并理解完成后需要重启本地服务。</span>
-                  </label>
-                  {migrationError && <div className="notice">{migrationError}</div>}
-                  <button
-                    type="button"
-                    className="primary"
-                    onClick={() => void migrate()}
-                    disabled={migrationBusy || !migrationValidation?.ok || !migrationAcknowledged}
-                  >
-                    {migrationBusy ? "正在迁移…" : "开始迁移"}
-                  </button>
-                </div>
-              )}
-            </>
-          ) : (
-            <p className="muted">正在读取存储信息…</p>
-          )}
-        </section>
-      )}
-
-      {view === "settings" && settingsSection === "runtime" && (
-        <section className="panel" aria-labelledby="resource-title">
-          <div className="panel-heading">
-            <h2 id="resource-title">资源策略</h2>
-            <span className="muted small">
-              宿主机内存 {host ? formatBytes(host.totalMemoryBytes) : "未知"}
-            </span>
-          </div>
-          <div className="policy-grid">
-            <label className="field">
-              <span>为电脑保留内存（GB）</span>
-              <input
-                type="number"
-                min="0"
-                step="0.5"
-                value={reserveGb}
-                onChange={(event) => setReserveGb(event.target.value)}
-              />
-            </label>
-            <label className="field">
-              <span>自动启动</span>
-              <Select
-                value={autoStart}
-                onChange={(event) => setAutoStart(event.target.value as AutoStartPolicy)}
-              >
-                <option value="manual">仅手动启动</option>
-                <option value="when_needed">有任务时自动启动</option>
-              </Select>
-            </label>
-            <label className="field">
-              <span>Worker 内存预算（GB，0 = 自动）</span>
-              <input
-                type="number"
-                min="0"
-                step="0.5"
-                value={softBudgetGb}
-                onChange={(event) => setSoftBudgetGb(event.target.value)}
-              />
-            </label>
-            <label className="toggle policy-toggle">
-              <input
-                type="checkbox"
-                checked={idleSuspend}
-                onChange={(event) => setIdleSuspend(event.target.checked)}
-              />
-              <span>VM 空闲后自动休眠</span>
-            </label>
-            <label className="field">
-              <span>VM 空闲休眠（分钟）</span>
-              <input
-                type="number"
-                min="5"
-                max="1440"
-                step="1"
-                value={idleSuspendMinutes}
-                onChange={(event) => setIdleSuspendMinutes(event.target.value)}
-                disabled={!idleSuspend}
-              />
-            </label>
-            <label className="toggle policy-toggle">
-              <input
-                type="checkbox"
-                checked={approval}
-                onChange={(event) => setApproval(event.target.checked)}
-              />
-              <span>敏感操作需要审批</span>
-            </label>
-            <label className="toggle policy-toggle">
-              <input
-                type="checkbox"
-                checked={autoArchive}
-                onChange={(event) => setAutoArchive(event.target.checked)}
-              />
-              <span>Worker 空闲后自动归档</span>
-            </label>
-            <label className="field">
-              <span>Worker 空闲归档（分钟）</span>
-              <input
-                type="number"
-                min="1"
-                max="1440"
-                step="1"
-                value={idleMinutes}
-                onChange={(event) => setIdleMinutes(event.target.value)}
-                disabled={!autoArchive}
-              />
-            </label>
-          </div>
-          <p className="muted small">
-            有运行任务、待审批、排队消息或 Execution Lease 的 Worker 不会被归档；归档只停止 Worker
-            会话，不停止 VM。
-          </p>
-          <div className="action-row">
-            <button
-              type="button"
-              className="primary"
-              onClick={() => void savePolicy()}
-              disabled={busy}
-            >
-              {busy ? "保存中…" : "保存设置"}
-            </button>
-            {policyMessage && <span className="muted small">{policyMessage}</span>}
-          </div>
-        </section>
-      )}
-
-      {view === "settings" && settingsSection === "diagnostics" && (
-        <section className="panel muted-panel" aria-labelledby="runtime-title">
-          <div className="panel-heading">
-            <h2 id="runtime-title">运行信息</h2>
-            <span className="muted small">本机诊断</span>
-          </div>
-          <dl className="runtime-list">
-            <div>
-              <dt>配置文件</dt>
-              <dd>
-                <code>{runtime.configPath}</code>
-              </dd>
-            </div>
-            <div>
-              <dt>数据根目录</dt>
-              <dd>
-                <code>{runtime.dataRoot}</code>
-              </dd>
-            </div>
-            <div>
-              <dt>镜像 / 下载</dt>
-              <dd>
-                <code>{runtime.storage.images}</code>
-              </dd>
-            </div>
-            <div>
-              <dt>VM / 快照</dt>
-              <dd>
-                <code>{runtime.storage.vms}</code>
-              </dd>
-            </div>
-          </dl>
-          <div className="action-row">
-            <button
-              type="button"
-              className="secondary"
-              onClick={() => void exportDiagnostics()}
-              disabled={diagnosticsBusy}
-            >
-              {diagnosticsBusy ? "生成中…" : "导出本机诊断报告"}
-            </button>
-            {bridge && (
-              <>
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => void bridge.app.openLogs()}
-                >
-                  打开日志目录
-                </button>
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => void bridge.app.restartControlPlane()}
-                >
-                  重启本地服务
-                </button>
-              </>
-            )}
-          </div>
-          <p className="muted small">
-            诊断报告包含版本、数据库计数、迁移备份和最近的桌面日志，不会自动上传。报告可能包含本机路径、任务或错误片段等敏感信息，分享前请检查。
-          </p>
-          {diagnosticsMessage && <p className="muted small">{diagnosticsMessage}</p>}
-        </section>
-      )}
-
-      {view === "settings" && (
-        <DesktopSettingsPanels
-          section={settingsSection}
-          bridge={bridge}
-          preferences={preferences}
-          setPreferences={setPreferences}
-          preferencesMessage={preferencesMessage}
-          updateFeedDraft={updateFeedDraft}
-          updateStatus={updateStatus}
-          updateBusy={updateBusy}
-          updateMessage={updateMessage}
-          onSavePreferences={() => void saveDesktopPreferences()}
-          onUpdateAction={(action) => void runUpdateAction(action)}
-          onInstall={() => void runUpdateInstall()}
-          onRollback={() => void runUpdateRollback()}
-          onCloseBehaviorChange={(value) => void changeCloseBehavior(value)}
-          authInfo={authInfo}
-          rotateBusy={rotateBusy}
-          rotateMessage={rotateMessage}
-          onRotate={() => void rotateAccessKey()}
-          controlPlaneState={controlPlaneState}
-        />
-      )}
+      <ConfirmDialog
+        open={pendingAction !== null}
+        title={pendingAction ? CONFIRM_TITLES[pendingAction] : ""}
+        {...(pendingAction ? { description: confirmDescription(pendingAction) } : {})}
+        confirmLabel={pendingAction ? CONFIRM_LABELS[pendingAction] : "确认"}
+        danger
+        onConfirm={confirmPending}
+        onCancel={() => setPendingAction(null)}
+      />
     </div>
   );
+
+  function confirmDescription(action: PendingAction): string {
+    switch (action) {
+      case "install":
+        return "安装会先停止本地服务，备份 SQLite 数据库和当前应用资源，然后退出并启动安装程序。";
+      case "rollback":
+        return "回滚会停止本地服务，恢复上一版本的资源和数据库备份，然后重启应用。";
+      case "rotate":
+        return "更换本机访问密钥会让其他浏览器会话立即失效（当前会话保留）。请准备好重新读取密钥文件。";
+      case "cleanup":
+        return "只会删除下载缓存，虚拟机、镜像和项目数据不受影响。";
+      case "restart":
+        return "正在运行的会话和任务会短暂中断，本地服务恢复后继续。";
+      case "stop":
+        return "所有会话与正在执行的任务都会中断，需要手动重新启动本地服务。";
+      case "migrate":
+        return `将数据从 ${runtime.dataRoot} 复制到 ${targetRoot.trim() || "新目录"}，完成后需要重启本地服务；旧目录不会自动删除。`;
+    }
+  }
 }
 
-interface DesktopSettingsPanelsProps {
-  section: SettingsSection;
-  bridge: DesktopBridge | null;
-  preferences: DesktopPreferences | null;
-  setPreferences(value: DesktopPreferences): void;
-  preferencesMessage: string | null;
-  updateFeedDraft: string;
-  updateStatus: DesktopUpdateStatus | null;
-  updateBusy: boolean;
-  updateMessage: string | null;
-  onSavePreferences(): void;
-  onUpdateAction(action: "check" | "download"): void;
-  onInstall(): void;
-  onRollback(): void;
-  onCloseBehaviorChange(value: DesktopPreferences["closeBehavior"]): void;
-  authInfo: LocalAuthSessionView;
-  rotateBusy: boolean;
-  rotateMessage: string | null;
-  onRotate(): void;
+interface OverviewViewProps {
+  health: HealthResponse;
+  runtime: RuntimeInfo;
+  host: HostInspectionReport | null;
+  storage: StorageReport | null;
+  settings: SettingsView | null;
   controlPlaneState: ControlPlaneState | null;
+  tasks: TaskBoardSnapshot | null;
+  vms: VmListResponse | null;
+  error: string | null;
+  onRetry(): void;
+  onNavigate(view: string): void;
+  onOpenSettings(section: SettingsSection): void;
 }
 
-function DesktopSettingsPanels({
-  section,
-  bridge,
-  preferences,
-  setPreferences,
-  preferencesMessage,
-  updateFeedDraft,
-  updateStatus,
-  updateBusy,
-  updateMessage,
-  onSavePreferences,
-  onUpdateAction,
-  onInstall,
-  onRollback,
-  onCloseBehaviorChange,
-  authInfo,
-  rotateBusy,
-  rotateMessage,
-  onRotate,
+function OverviewView({
+  health,
+  host,
+  storage,
+  settings,
   controlPlaneState,
-}: DesktopSettingsPanelsProps): React.JSX.Element {
+  tasks,
+  vms,
+  error,
+  onRetry,
+  onNavigate,
+  onOpenSettings,
+}: OverviewViewProps): React.JSX.Element {
+  const loading = !host || !storage || !settings;
+  const checks = host?.checks ?? [];
+  const okChecks = checks.filter((check) => check.status === "ok").length;
+  const badChecks = checks.filter((check) => check.status === "error").length;
+  const warnChecks = checks.filter(
+    (check) => check.status === "warning" || check.status === "unknown",
+  ).length;
+  const approvalTasks = tasks?.tasks.filter((task) => task.status === "waiting_approval") ?? [];
+  const approvalTask = approvalTasks[0];
+  const activeTasks =
+    tasks?.tasks.filter(
+      (task) =>
+        task.status !== "completed" && task.status !== "failed" && task.status !== "cancelled",
+    ) ?? [];
+  const queuedTasks =
+    tasks?.tasks.filter(
+      (task) =>
+        task.status === "queued" ||
+        task.status === "waiting_resources" ||
+        task.status === "waiting_vm",
+    ) ?? [];
+  const vmServiceReady = vms?.supervisor.available === true;
+  const runningVms = vms?.items.filter((item) => item.vm.powerState === "running").length ?? 0;
+  const totalVms = vms?.items.length ?? 0;
+  const vmNames =
+    vms?.items
+      .slice(0, 2)
+      .map((item) => item.vm.name)
+      .join(" · ") ?? "";
+  const memoryPercent =
+    host && host.totalMemoryBytes > 0
+      ? clampPercent(((host.totalMemoryBytes - host.freeMemoryBytes) / host.totalMemoryBytes) * 100)
+      : null;
+  const diskPercent =
+    storage && storage.totalBytes > 0
+      ? clampPercent(((storage.totalBytes - storage.freeBytes) / storage.totalBytes) * 100)
+      : null;
+  const feed = [...(tasks?.tasks ?? [])]
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, 5);
+  const virtualizationCheck = checks.find((check) => check.id === "cpu_virtualization");
+  const policy = settings?.resourcePolicy;
+  const checkTone =
+    checks.length === 0
+      ? { className: "", label: "暂无结果" }
+      : badChecks > 0
+        ? { className: "bad", label: badChecks + " 项未通过" }
+        : warnChecks > 0
+          ? { className: "warn", label: warnChecks + " 项需处理" }
+          : { className: "ok", label: okChecks + " 项通过" };
+
   return (
-    <>
-      {section === "general" && bridge && (
-        <section className="panel" aria-labelledby="desktop-settings-title">
-          <div className="panel-heading">
-            <div>
-              <h2 id="desktop-settings-title">桌面与后台服务</h2>
-              <p className="muted small">这些选项只在 Electron 桌面应用中可用。</p>
-            </div>
-            <span className="pill ok">
-              {controlPlaneState ? CONTROL_PLANE_STATE_LABELS[controlPlaneState] : "运行中"}
-            </span>
-          </div>
-          {!bridge || !preferences ? (
-            <p className="muted">
-              当前通过浏览器访问；桌面服务管理、开机启动和原生通知仅桌面应用可用。
-            </p>
-          ) : (
-            <>
-              <div className="policy-grid">
-                <label className="field">
-                  <span>关闭窗口时</span>
-                  <Select
-                    value={preferences.closeBehavior}
-                    onChange={(event) =>
-                      onCloseBehaviorChange(
-                        event.target.value as DesktopPreferences["closeBehavior"],
-                      )
-                    }
-                  >
-                    <option value="keep_running">后台继续运行</option>
-                    <option value="quit">停止服务并退出</option>
-                  </Select>
-                </label>
-                <label className="toggle policy-toggle">
-                  <input
-                    type="checkbox"
-                    checked={preferences.launchAtLogin}
-                    onChange={(event) =>
-                      setPreferences({ ...preferences, launchAtLogin: event.target.checked })
-                    }
-                  />
-                  <span>开机时启动（隐藏到托盘）</span>
-                </label>
-                <label className="toggle policy-toggle">
-                  <input
-                    type="checkbox"
-                    checked={preferences.notificationsEnabled}
-                    onChange={(event) =>
-                      setPreferences({
-                        ...preferences,
-                        notificationsEnabled: event.target.checked,
-                      })
-                    }
-                  />
-                  <span>任务和审批使用桌面通知</span>
-                </label>
-                <label className="toggle policy-toggle">
-                  <input
-                    type="checkbox"
-                    checked={preferences.autoUpdateCheck}
-                    onChange={(event) =>
-                      setPreferences({ ...preferences, autoUpdateCheck: event.target.checked })
-                    }
-                  />
-                  <span>启动后自动检查更新</span>
-                </label>
-                <label className="field">
-                  <span>更新源（由安装包或环境变量配置）</span>
-                  <input
-                    value={updateFeedDraft}
-                    placeholder="未配置"
-                    spellCheck={false}
-                    readOnly
-                    disabled
-                  />
-                </label>
-              </div>
-              <div className="action-row">
-                <button type="button" className="primary" onClick={onSavePreferences}>
-                  保存桌面设置
-                </button>
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => void bridge.app.restartControlPlane()}
-                >
-                  重启本地服务
-                </button>
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => {
-                    if (window.confirm("停止本地服务会中断所有会话与正在执行的任务，确定继续？")) {
-                      void bridge.app.stopControlPlane();
-                    }
-                  }}
-                >
-                  停止本地服务
-                </button>
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => void bridge.app.startControlPlane()}
-                >
-                  启动本地服务
-                </button>
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => void bridge.app.openLogs()}
-                >
-                  打开日志目录
+    <Page className="overview-page">
+      <PageHead
+        title="总览"
+        sub="本机状态与最近活动"
+        actions={
+          <button type="button" className="primary" onClick={() => onNavigate("session")}>
+            <MessageSquare aria-hidden="true" />
+            打开主会话
+          </button>
+        }
+      />
+      <PageBody>
+        {error ? (
+          <ErrorState title="读取本机状态失败" message={error} onRetry={onRetry} />
+        ) : loading ? (
+          <LoadingState label="正在读取本机状态…" />
+        ) : (
+          <>
+            {approvalTask && (
+              <div className="callout" role="status">
+                <span className="c-ic" aria-hidden="true">
+                  <AlertTriangle />
+                </span>
+                <div>
+                  <strong>有 {approvalTasks.length} 个任务在等你审批</strong>
+                  <p>
+                    「<span className="truncate">{approvalTask.objective}</span>」需要你的确认。
+                  </p>
+                </div>
+                <button type="button" className="secondary sm" onClick={() => onNavigate("tasks")}>
+                  查看任务
                 </button>
               </div>
-              {preferencesMessage && <p className="muted small">{preferencesMessage}</p>}
-            </>
-          )}
-        </section>
-      )}
+            )}
 
-      {section === "general" && bridge && (
-        <section className="panel" aria-labelledby="updates-title">
-          <div className="panel-heading">
-            <div>
-              <h2 id="updates-title">更新与回滚</h2>
-              <p className="muted small">
-                安装前备份 SQLite 数据库和当前应用资源；更新失败可在本页回到上一版本。
-              </p>
+            <div className="tiles">
+              <button type="button" className="tile" onClick={() => onOpenSettings("diagnostics")}>
+                <span className="t-top">
+                  <Cpu aria-hidden="true" />
+                  控制平面
+                </span>
+                <span className="t-val">
+                  {controlPlaneState ? CONTROL_PLANE_STATE_LABELS[controlPlaneState] : "在线"}
+                </span>
+                <span className="t-sub">
+                  协议 {health.protocolVersion} · 启动于 {formatDate(health.startedAt)}
+                </span>
+              </button>
+
+              <button type="button" className="tile" onClick={() => onOpenSettings("runtime")}>
+                <span className="t-top">
+                  <HardDrive aria-hidden="true" />
+                  宿主机
+                </span>
+                <span className="t-val">
+                  {host ? (host.ready ? "就绪" : "待修复") : "暂不可用"}
+                </span>
+                <span className="t-sub">
+                  {host
+                    ? formatBytes(host.totalMemoryBytes) +
+                      " 内存" +
+                      (virtualizationCheck
+                        ? " · 硬件虚拟化：" + HOST_CHECK_STATUS_LABELS[virtualizationCheck.status]
+                        : "")
+                    : "无法读取宿主机信息"}
+                </span>
+              </button>
+
+              <button type="button" className="tile" onClick={() => onNavigate("vms")}>
+                <span className="t-top">
+                  <Monitor aria-hidden="true" />
+                  虚拟机
+                </span>
+                <span className="t-val">
+                  {vms && vmServiceReady ? runningVms + " / " + totalVms + " 运行" : "暂不可用"}
+                </span>
+                <span className="t-sub">
+                  {vms
+                    ? vmServiceReady
+                      ? vmNames || "尚未创建虚拟机"
+                      : "虚拟机服务暂不可用"
+                    : "无法读取虚拟机列表"}
+                </span>
+              </button>
+
+              <button type="button" className="tile" onClick={() => onNavigate("tasks")}>
+                <span className="t-top">
+                  <ListChecks aria-hidden="true" />
+                  任务
+                </span>
+                <span className="t-val">{tasks ? activeTasks.length + " 进行中" : "暂不可用"}</span>
+                <span className="t-sub">
+                  {tasks
+                    ? approvalTasks.length + " 待审批 · " + queuedTasks.length + " 排队"
+                    : "无法读取任务列表"}
+                </span>
+              </button>
             </div>
-            <span className={`pill ${updateStatus?.state === "error" ? "warn" : "ok"}`}>
-              {updateStatus?.currentVersion ?? "—"}
-            </span>
-          </div>
-          {!bridge ? (
-            <p className="muted">更新只适用于桌面安装版。</p>
-          ) : (
-            <>
-              <dl className="runtime-list">
-                <div>
-                  <dt>当前版本</dt>
-                  <dd>{updateStatus?.currentVersion ?? "—"}</dd>
+            <p className="overview-note muted small">点击任意磁贴可直达对应页面。</p>
+
+            <div className="cols-2">
+              <section className="card" aria-labelledby="overview-resources-title">
+                <div className="card-h">
+                  <Activity aria-hidden="true" />
+                  <h2 id="overview-resources-title">资源</h2>
+                  <span className="spacer" />
+                  <span className="muted small">宿主机</span>
                 </div>
-                <div>
-                  <dt>可用版本</dt>
-                  <dd>{updateStatus?.availableVersion ?? "—"}</dd>
+                <div className="card-b stack">
+                  {memoryPercent !== null && host && (
+                    <div className="bar-row">
+                      <span className="lbl">内存</span>
+                      <div className="bar-track">
+                        <div
+                          className={memoryPercent >= 90 ? "bar-fill warn" : "bar-fill"}
+                          style={{ width: String(memoryPercent) + "%" }}
+                        />
+                      </div>
+                      <span className="val">
+                        {formatBytes(host.totalMemoryBytes - host.freeMemoryBytes)} /{" "}
+                        {formatBytes(host.totalMemoryBytes)}
+                      </span>
+                    </div>
+                  )}
+                  {diskPercent !== null && storage && (
+                    <div className="bar-row">
+                      <span className="lbl">磁盘</span>
+                      <div className="bar-track">
+                        <div
+                          className={diskPercent >= 90 ? "bar-fill warn" : "bar-fill"}
+                          style={{ width: String(diskPercent) + "%" }}
+                        />
+                      </div>
+                      <span className="val">
+                        {formatBytes(storage.totalBytes - storage.freeBytes)} /{" "}
+                        {formatBytes(storage.totalBytes)}
+                      </span>
+                    </div>
+                  )}
+                  {policy && (
+                    <p className="muted small">
+                      {policy.softMemoryBudgetBytes > 0
+                        ? "虚拟机内存预算 " + formatGb(policy.softMemoryBudgetBytes) + " GiB"
+                        : "虚拟机内存预算按可用内存自动计算"}
+                      ，宿主保留 {formatGb(policy.hostReserveBytes)} GiB。
+                    </p>
+                  )}
                 </div>
-                <div>
-                  <dt>状态</dt>
-                  <dd>{updateStatus?.state ?? "idle"}</dd>
+              </section>
+
+              <section className="card" aria-labelledby="overview-checks-title">
+                <div className="card-h">
+                  <CircleCheck aria-hidden="true" />
+                  <h2 id="overview-checks-title">环境检查</h2>
+                  <span className="spacer" />
+                  <span className={("pill " + checkTone.className).trim()}>{checkTone.label}</span>
                 </div>
-              </dl>
-              {updateStatus?.notes && <p className="muted small">{updateStatus.notes}</p>}
-              {updateStatus?.downloadProgress !== null &&
-                updateStatus?.downloadProgress !== undefined && (
-                  <div
-                    className="meter"
-                    role="progressbar"
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={Math.round(updateStatus.downloadProgress * 100)}
-                    aria-label={`下载进度 ${Math.round(updateStatus.downloadProgress * 100)}%`}
-                  >
-                    <span
-                      style={{ width: `${Math.round(updateStatus.downloadProgress * 100)}%` }}
+                <div className="card-b">
+                  {checks.length === 0 ? (
+                    <EmptyState
+                      icon={<CircleCheck aria-hidden="true" />}
+                      title="暂无检查结果"
+                      description="启动本地服务后会自动执行环境检查。"
                     />
-                  </div>
-                )}
-              {updateStatus?.error && (
-                <div className="notice" role="alert">
-                  {updateStatus.error}
+                  ) : (
+                    <div className="checks">
+                      {checks.map((check) => {
+                        const tone = hostCheckTone(check.status);
+                        return (
+                          <div className="check" key={check.id}>
+                            <span className={"check-ic " + tone} aria-hidden="true">
+                              <HostCheckIcon status={check.status} />
+                            </span>
+                            <span className="check-name">
+                              {HOST_CHECK_LABELS[check.id] ?? "其他检查"}
+                            </span>
+                            <span className="check-val">{hostCheckResult(check)}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <p className="muted small overview-check-note">
+                    每次启动时自动执行，全部通过才会创建虚拟机。
+                  </p>
                 </div>
-              )}
-              {updateMessage && (
-                <p className="muted small" role="status">
-                  {updateMessage}
-                </p>
-              )}
-              <div className="action-row">
-                <button
-                  type="button"
-                  className="secondary"
-                  disabled={updateBusy}
-                  onClick={() => onUpdateAction("check")}
-                >
-                  检查更新
-                </button>
-                <button
-                  type="button"
-                  className="secondary"
-                  disabled={updateBusy || updateStatus?.state !== "available"}
-                  onClick={() => onUpdateAction("download")}
-                >
-                  下载并校验
-                </button>
-                <button
-                  type="button"
-                  className="primary"
-                  disabled={updateBusy || !updateStatus?.readyToInstall}
-                  onClick={onInstall}
-                >
-                  安装并重启
-                </button>
-                <button
-                  type="button"
-                  className="secondary"
-                  disabled={updateBusy || !updateStatus?.rollbackAvailable}
-                  onClick={onRollback}
-                >
-                  回滚到上一版本
-                </button>
-              </div>
-              {updateStatus?.rollbackAvailable && (
-                <p className="muted small">
-                  可回滚版本：{updateStatus.rollbackAvailable.version} · 数据库备份：
-                  {updateStatus.rollbackAvailable.databaseBackupPath ?? "无"}
-                </p>
-              )}
-            </>
-          )}
-        </section>
-      )}
+              </section>
+            </div>
 
-      {section === "security" && (
-        <section className="panel" aria-labelledby="auth-settings-title">
-          <div className="panel-heading">
-            <h2 id="auth-settings-title">本机身份与认证</h2>
-            <span className="pill ok">{authInfo.user?.displayName ?? "本机管理员"}</span>
-          </div>
-          <dl className="runtime-list">
-            <div>
-              <dt>访问密钥文件</dt>
-              <dd>
-                <code>{authInfo.accessKeyPath}</code>
-              </dd>
-            </div>
-            <div>
-              <dt>会话过期</dt>
-              <dd>{authInfo.expiresAt ? formatDate(authInfo.expiresAt) : "—"}</dd>
-            </div>
-          </dl>
-          <p className="muted small">
-            控制平面只接受回环地址和同源请求，写操作需要 CSRF
-            令牌。更换访问密钥会使其他浏览器会话立即失效。
-          </p>
-          <div className="action-row">
-            <button type="button" className="secondary" disabled={rotateBusy} onClick={onRotate}>
-              {rotateBusy ? "正在更换…" : "更换本机访问密钥"}
-            </button>
-            {rotateMessage && <span className="muted small">{rotateMessage}</span>}
-          </div>
-        </section>
-      )}
-    </>
+            {tasks && (
+              <section className="card" aria-labelledby="overview-activity-title">
+                <div className="card-h">
+                  <History aria-hidden="true" />
+                  <h2 id="overview-activity-title">最近活动</h2>
+                  <span className="spacer" />
+                  <button type="button" className="link small" onClick={() => onNavigate("tasks")}>
+                    全部任务
+                  </button>
+                </div>
+                <div className="card-b tight">
+                  {feed.length === 0 ? (
+                    <EmptyState
+                      icon={<History aria-hidden="true" />}
+                      title="暂无最近活动"
+                      description="创建任务后，这里会显示最新的执行状态。"
+                    />
+                  ) : (
+                    <ul className="feed">
+                      {feed.map((task) => {
+                        const tone = taskStatusTone(task.status);
+                        return (
+                          <li key={task.id}>
+                            <span className="f-time">{formatRelativeTime(task.updatedAt)}</span>
+                            <span className="f-text">
+                              <b>{task.objective}</b> · {TASK_STATUS_LABELS[task.status]}
+                            </span>
+                            <span className={pillClass(tone)}>
+                              {TASK_STATUS_LABELS[task.status]}
+                            </span>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              </section>
+            )}
+          </>
+        )}
+      </PageBody>
+    </Page>
   );
 }
 
-function PanelLoading() {
-  return (
-    <section className="panel loading-panel" aria-live="polite">
-      <span className="spinner" aria-hidden="true" />
-      <p className="muted">正在加载当前设置…</p>
-    </section>
-  );
+function HostCheckIcon({ status }: { status: HostCheck["status"] }): React.JSX.Element {
+  if (status === "ok") return <CircleCheck />;
+  if (status === "error") return <XCircle />;
+  return <AlertTriangle />;
+}
+
+function hostCheckTone(status: HostCheck["status"]): string {
+  if (status === "ok") return "ok";
+  if (status === "error") return "bad";
+  return "warn";
+}
+
+function hostCheckResult(check: HostCheck): string {
+  const message = check.message?.trim() ?? "";
+  if (/[\u4e00-\u9fff]/.test(message)) return message;
+  return HOST_CHECK_STATUS_LABELS[check.status];
+}
+
+function taskStatusTone(
+  status: TaskBoardSnapshot["tasks"][number]["status"],
+): "ok" | "warn" | "bad" | "accent" | null {
+  switch (status) {
+    case "completed":
+      return "ok";
+    case "failed":
+    case "cancelled":
+      return "bad";
+    case "waiting_approval":
+      return "warn";
+    case "running":
+      return "accent";
+    default:
+      return null;
+  }
+}
+
+function pillClass(tone: "ok" | "warn" | "bad" | "accent" | null): string {
+  return tone ? "pill " + tone : "pill";
+}
+
+function controlPlaneTone(state: ControlPlaneState): "ok" | "warn" | "bad" {
+  if (state === "running" || state === "external") return "ok";
+  if (state === "starting" || state === "stopping") return "warn";
+  return "bad";
+}
+
+function clampPercent(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(100, Math.max(0, value));
+}
+
+function formatRelativeTime(value: string): string {
+  const time = new Date(value).getTime();
+  if (!Number.isFinite(time)) return formatDate(value);
+  const diff = Date.now() - time;
+  if (diff <= 60_000) return "刚刚";
+  if (diff < 3_600_000) return Math.floor(diff / 60_000) + " 分钟前";
+  if (diff < 86_400_000) return Math.floor(diff / 3_600_000) + " 小时前";
+  return Math.floor(diff / 86_400_000) + " 天前";
+}
+
+function platformLabel(platform: string): string {
+  if (platform === "win32") return "Windows";
+  if (platform === "darwin") return "macOS";
+  if (platform === "linux") return "Linux";
+  return "未知系统";
+}
+
+function architectureLabel(architecture: string): string {
+  if (architecture === "x64") return "64 位";
+  if (architecture === "arm64") return "ARM 64 位";
+  if (architecture === "ia32") return "32 位";
+  return "未知架构";
 }
 
 function errorMessage(error: unknown): string {

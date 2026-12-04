@@ -1,0 +1,444 @@
+/* settings-panels 视图样式：模型 / 插件 / 机器人 / 运行环境四个设置子面板。 */
+
+/* 卡片由 card-h / card-b 自己控制内边距，避免和基础层 .card 的 padding 叠加。 */
+body .model-settings > .card,
+body .plugin-manager > .card,
+body .bot-manager > .card,
+body .vm-runtime > .card {
+  padding: 0;
+}
+
+/* ---------- 通用：标题图标、标签、行、表单、操作 ---------- */
+body .model-settings .card-h > svg,
+body .plugin-manager .card-h > svg,
+body .vm-runtime .card-h > svg,
+body .bot-manager .card-h > svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+body .plugin-manager .callout .c-ic svg,
+body .vm-runtime .callout .c-ic svg {
+  width: 18px;
+  height: 18px;
+}
+body .model-settings .tagchip,
+body .plugin-manager .tagchip,
+body .bot-manager .tagchip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: auto;
+  height: 22px;
+  margin-left: 6px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--text-2);
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+body .model-settings .row-main .pill,
+body .plugin-manager .row-main .pill,
+body .vm-runtime .row-main .pill,
+body .bot-manager .row-main .pill {
+  margin-left: 6px;
+}
+
+body .model-settings .row,
+body .plugin-manager .row,
+body .vm-runtime .row,
+body .bot-manager .row {
+  flex-wrap: wrap;
+}
+
+body .model-settings .row-main,
+body .plugin-manager .row-main,
+body .vm-runtime .row-main,
+body .bot-manager .row-main {
+  flex: 1 1 280px;
+}
+
+body .model-settings .row-ctl,
+body .plugin-manager .row-ctl,
+body .vm-runtime .row-ctl,
+body .bot-manager .row-ctl {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+body .sp-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+  align-items: start;
+}
+
+body .sp-form-grid .span-2 {
+  grid-column: span 2;
+}
+
+body .sp-row-inline {
+  align-items: center;
+  padding: 4px 0;
+  border-bottom: 0;
+}
+
+body .card .sp-subhead {
+  margin: 18px 0 8px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 650;
+}
+
+body .card-b .sp-subhead:first-child {
+  margin-top: 0;
+}
+
+body .sp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+body .sp-editor-actions {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+body .sp-block-actions {
+  margin-top: 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+body .sp-note {
+  margin: 8px 0 4px;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+body .sp-info {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+body .sp-info > svg {
+  width: 16px;
+  height: 16px;
+  margin-top: 3px;
+  color: var(--muted);
+  flex: none;
+}
+
+body .sp-info strong {
+  display: block;
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* ---------- 模型：服务商卡片 ---------- */
+body .model-settings .prov {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 16px;
+  align-items: start;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+body .model-settings .prov:last-child {
+  border-bottom: 0;
+}
+
+body .model-settings .prov h3 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+body .model-settings .prov h3 .tagchip,
+body .model-settings .prov h3 .pill {
+  margin-left: 0;
+}
+
+body .model-settings .prov p {
+  margin: 2px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+body .model-settings .prov .models {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+body .model-settings .prov .models .tagchip {
+  margin-left: 0;
+}
+
+body .model-settings .prov-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* ---------- 模型：编辑器 ---------- */
+body .model-edit-list {
+  display: grid;
+}
+
+body .model-edit-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.1fr) max-content max-content 32px;
+  gap: 10px;
+  align-items: end;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+body .model-edit-row:last-child {
+  border-bottom: 0;
+}
+
+body .model-edit-row .field span {
+  font-size: 12px;
+}
+
+body .sp-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 38px;
+  padding: 0 4px;
+  color: var(--text-2);
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+body .sp-check input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+/* ---------- 模型：默认选择与密钥 ---------- */
+body .plugin-manager .row-ctl .select-control {
+  width: auto;
+  min-width: 200px;
+}
+
+body .model-settings .model-pick .select-control {
+  width: 190px;
+}
+
+body .model-settings .sp-key-ctl .select-control {
+  width: 170px;
+}
+
+body .model-settings .sp-key-input {
+  width: 250px;
+}
+
+/* ---------- 机器人：能力与诊断 ---------- */
+body .bot-manager .sp-caps {
+  gap: 6px;
+  max-width: 440px;
+}
+
+body .sp-cap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-full);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+body .sp-cap::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--border-strong);
+}
+
+body .sp-cap.ok::before {
+  background: var(--ok);
+}
+
+body .sp-cap.off {
+  border-style: dashed;
+  background: var(--surface);
+  color: var(--muted);
+}
+
+body .bot-manager .sp-account-form {
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+  border-radius: 0 0 var(--r-lg) var(--r-lg);
+}
+
+body .bot-manager .sp-code-box {
+  display: grid;
+  gap: 4px;
+  margin: 8px 0 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+body .bot-manager .sp-code-box strong {
+  display: block;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+body .bot-manager .sp-code-box code {
+  width: fit-content;
+  padding: 2px 8px;
+  background: var(--surface);
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+}
+
+body .sp-form-block {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+
+body .bot-manager .sp-diag-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px;
+  align-items: start;
+}
+
+body .sp-event-list {
+  display: grid;
+}
+
+body .sp-event {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: start;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+body .sp-event:last-child {
+  border-bottom: 0;
+}
+
+body .sp-event strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+body .sp-event p {
+  margin: 2px 0 0;
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+body .sp-event .error-line {
+  display: block;
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+}
+
+body .model-settings .card-h,
+body .plugin-manager .card-h,
+body .vm-runtime .card-h,
+body .bot-manager .card-h {
+  flex-wrap: wrap;
+}
+
+/* ---------- 窄屏 ---------- */
+@media (max-width: 900px) {
+  body .sp-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  body .sp-form-grid .span-2 {
+    grid-column: auto;
+  }
+
+  body .model-settings .prov {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  body .model-settings .prov-actions {
+    justify-content: flex-start;
+  }
+
+  body .model-edit-row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: start;
+  }
+
+  body .model-edit-row .ibtn {
+    justify-self: start;
+  }
+
+  body .bot-manager .sp-diag-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  body .bot-manager .sp-caps {
+    justify-content: flex-start;
+    max-width: none;
+  }
+
+  body .model-settings .model-pick .select-control,
+  body .model-settings .sp-key-ctl .select-control,
+  body .model-settings .sp-key-input {
+    width: 100%;
+    min-width: 180px;
+  }
+}

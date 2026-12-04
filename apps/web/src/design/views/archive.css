@@ -1,0 +1,470 @@
+/* ============================================================
+   归档视图：活跃 Worker 概览 + 检索列表 + 归档详情
+   只负责 .archive-page 内部；外层滚动交给 PageBody 与各列。
+   ============================================================ */
+
+body .archive-page .page-body.split.wide {
+  overflow: hidden;
+  align-content: stretch;
+  grid-template-rows: minmax(0, 1fr);
+  padding-bottom: 0;
+}
+
+/* ---------- 活跃 Worker 概览条 ---------- */
+body .archive-roster {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: none;
+  min-width: 0;
+}
+
+body .archive-roster .r-label {
+  margin-right: 4px;
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+body .archive-roster .state-loading {
+  justify-content: flex-start;
+  padding: 0;
+  color: var(--muted);
+}
+
+body .archive-roster .state-loading .spinner {
+  width: 14px;
+  height: 14px;
+}
+
+body .archive-roster .roster-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 12px 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-full);
+  background: var(--surface);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 0.15s,
+    border-color 0.15s,
+    box-shadow 0.15s;
+}
+
+body .archive-roster .roster-chip:hover {
+  background: var(--surface-2);
+}
+
+body .archive-roster .roster-chip.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+body .archive-roster .roster-chip .r-name {
+  max-width: 156px;
+  min-width: 0;
+}
+
+body .archive-roster .roster-chip .r-state {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+body .archive-roster .roster-chip.active .r-state {
+  color: var(--accent-text);
+}
+
+body .archive-roster .roster-chip .r-badge {
+  color: var(--warn);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* ---------- 恢复成功提示 ---------- */
+body .archive-restore-note {
+  position: relative;
+  margin-bottom: 0;
+  padding-right: 48px;
+}
+
+body .archive-restore-note .archive-note-close {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  color: currentColor;
+}
+
+/* ---------- 左列：搜索与列表 ---------- */
+body .archive-browser {
+  gap: 10px;
+}
+
+body .archive-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+
+body .archive-search > svg {
+  position: absolute;
+  left: 14px;
+  width: 18px;
+  height: 18px;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+body .archive-search input#archive-search-input {
+  height: 44px;
+  min-height: 44px;
+  padding: 0 64px 0 42px;
+  font-size: 15px;
+}
+
+body .archive-search kbd {
+  position: absolute;
+  right: 12px;
+  pointer-events: none;
+}
+
+body .archive-search .search-clear {
+  position: absolute;
+  right: 6px;
+}
+
+body .archive-chips {
+  flex: none;
+}
+
+body .archive-chips .chip .truncate {
+  max-width: 140px;
+  min-width: 0;
+}
+
+body .archive-browser .arch-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding-right: 2px;
+}
+
+body .archive-results {
+  display: grid;
+  gap: 10px;
+  align-content: start;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+body .arch-item {
+  display: grid;
+  gap: 6px;
+  width: 100%;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 0.15s,
+    border-color 0.15s,
+    box-shadow 0.15s;
+}
+
+body .arch-item:hover {
+  background: var(--surface-2);
+}
+
+body .arch-item.active {
+  border-color: var(--accent);
+  background: var(--surface);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+body .arch-item .a-title {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+body .arch-item .a-summary {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+body .arch-item .a-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px 14px;
+  flex-wrap: wrap;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+body .arch-item .a-meta .pill {
+  height: 20px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+/* ---------- 右列：详情卡片 ---------- */
+body .archive-detail.card {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+body .archive-detail .detail-head {
+  display: grid;
+  gap: 8px;
+  flex: none;
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--border);
+}
+
+body .archive-detail .d-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+body .archive-detail .detail-head h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+body .archive-detail .detail-meta {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+body .archive-detail .detail-body {
+  display: grid;
+  align-content: start;
+  gap: 14px;
+  flex: 1;
+  min-height: 0;
+  padding: 14px 18px 18px;
+  overflow: auto;
+}
+
+body .archive-detail .kv {
+  margin: 0;
+}
+
+body .archive-detail .detail-section {
+  display: grid;
+  gap: 6px;
+}
+
+body .archive-detail .detail-section .section-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+}
+
+body .archive-detail .detail-section .section-title .count {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+body .archive-detail .detail-copy {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+body .archive-artifacts {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+body .archive-artifacts li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+body .archive-artifacts li:last-child {
+  border-bottom: 0;
+}
+
+body .archive-artifacts .artifact-ic {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--muted);
+  flex: none;
+}
+
+body .archive-artifacts .artifact-ic svg {
+  width: 16px;
+  height: 16px;
+}
+
+body .archive-artifacts .artifact-main {
+  display: grid;
+  gap: 1px;
+  flex: 1;
+  min-width: 0;
+}
+
+body .archive-artifacts .artifact-main strong {
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+body .archive-artifacts .artifact-main span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+body .archive-detail .detail-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+body .archive-detail .detail-note {
+  margin: 0;
+}
+
+body .archive-detail .empty {
+  padding: 28px 12px;
+}
+
+/* ---------- Worker 摘要详情 ---------- */
+body .worker-task-list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+body .worker-task-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  font-size: 13px;
+}
+
+body .worker-task-list li .truncate {
+  min-width: 0;
+}
+
+body .blocker-list {
+  display: grid;
+  gap: 2px;
+  margin: 4px 0 0;
+  padding-left: 18px;
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+body .latest-archive {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+body .latest-archive .detail-copy {
+  margin: 0;
+}
+
+/* ---------- 窄屏：整页交给 PageBody 滚动 ---------- */
+@media (max-width: 1000px) {
+  body .archive-page .page-body.split.wide {
+    overflow: auto;
+    grid-template-rows: none;
+    align-content: start;
+    padding-bottom: 8px;
+  }
+
+  body .archive-browser .arch-list {
+    flex: none;
+    overflow: visible;
+  }
+
+  body .archive-detail.card {
+    overflow: visible;
+  }
+
+  body .archive-detail .detail-body {
+    overflow: visible;
+  }
+}
+
+@media (max-width: 560px) {
+  body .archive-roster .roster-chip {
+    max-width: 100%;
+  }
+
+  body .archive-roster .roster-chip .r-name {
+    max-width: 110px;
+  }
+
+  body .archive-detail .detail-head,
+  body .archive-detail .detail-body {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+}

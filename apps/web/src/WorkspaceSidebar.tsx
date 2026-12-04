@@ -1,18 +1,32 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Archive,
+  Bell,
   ChevronDown,
   ChevronRight,
   Folder,
+  LayoutGrid,
   ListChecks,
+  Lock,
   Monitor,
+  Moon,
   PanelLeftClose,
   Plus,
   Settings,
+  Sun,
   type LucideIcon,
 } from "lucide-react";
 import type { ProjectView, WorkerView } from "@agent-in-box/protocol";
 import type { AppView } from "./routes";
 import { api, subscribeTaskEvents } from "./api";
+import {
+  THEME_LABELS,
+  applyThemePreference,
+  cycleThemePreference,
+  getThemePreference,
+  saveThemePreference,
+  type ThemePreference,
+} from "./theme";
 import { useModalFocus } from "./useModalFocus";
 
 interface WorkspaceSidebarProps {
@@ -20,17 +34,28 @@ interface WorkspaceSidebarProps {
   selectedWorkerId: string | null;
   revision: number;
   modal: boolean;
+  unreadCount: number;
+  version: string | null;
+  canLock: boolean;
+  lockBusy: boolean;
   onSelectView(view: AppView): void;
   onSelectProject(projectId: string): void;
   onSelectWorker(workerId: string, projectId: string, vmId: string): void;
   onSelectRouter(): void;
   onCollapse(): void;
+  onLock(): void;
 }
 
-const FOOTER_VIEWS: Array<{ id: AppView; label: string; icon: LucideIcon }> = [
+const WORKSPACE_VIEWS: Array<{ id: AppView; label: string; icon: LucideIcon }> = [
+  { id: "overview", label: "总览", icon: LayoutGrid },
   { id: "projects", label: "项目", icon: Folder },
   { id: "tasks", label: "任务", icon: ListChecks },
   { id: "vms", label: "虚拟机", icon: Monitor },
+  { id: "archive", label: "归档", icon: Archive },
+];
+
+const FOOT_VIEWS: Array<{ id: AppView; label: string; icon: LucideIcon }> = [
+  { id: "notifications", label: "通知", icon: Bell },
   { id: "settings", label: "设置", icon: Settings },
 ];
 
@@ -39,11 +64,16 @@ export function WorkspaceSidebar({
   selectedWorkerId,
   revision,
   modal,
+  unreadCount,
+  version,
+  canLock,
+  lockBusy,
   onSelectView,
   onSelectProject,
   onSelectWorker,
   onSelectRouter,
   onCollapse,
+  onLock,
 }: WorkspaceSidebarProps): React.JSX.Element {
   const [projects, setProjects] = useState<ProjectView[]>([]);
   const [workers, setWorkers] = useState<WorkerView[]>([]);
@@ -54,6 +84,7 @@ export function WorkspaceSidebar({
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [creatingFor, setCreatingFor] = useState<string | null>(null);
+  const [theme, setTheme] = useState<ThemePreference>(() => getThemePreference());
   const loadInFlight = useRef(false);
   const loadQueued = useRef(false);
   const sidebarRef = useModalFocus<HTMLElement>(modal, onCollapse);
@@ -83,11 +114,11 @@ export function WorkspaceSidebar({
       setNewSessionOpen(false);
     }
     document.addEventListener("keydown", onKeyDown, true);
-    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("pointerdown", onPointerDown, true);
     return () => {
       cancelAnimationFrame(frame);
       document.removeEventListener("keydown", onKeyDown, true);
-      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("pointerdown", onPointerDown, true);
     };
   }, [newSessionOpen]);
 
@@ -152,6 +183,13 @@ export function WorkspaceSidebar({
     });
   }
 
+  function toggleTheme(): void {
+    const next = cycleThemePreference(theme);
+    setTheme(next);
+    saveThemePreference(next);
+    applyThemePreference(next);
+  }
+
   async function createWorkerFor(project: ProjectView): Promise<void> {
     const vmId = project.bindings[0]?.binding.vmId ?? null;
     if (!vmId) {
@@ -184,14 +222,12 @@ export function WorkspaceSidebar({
       aria-modal={modal || undefined}
       tabIndex={modal ? -1 : undefined}
     >
-      <div className="workspace-brand">
-        <div className="brand">
-          <img className="brand-logo" src="/logo.svg" alt="" width={24} height={24} />
-          <div className="brand-name">Agent-in-Box</div>
-        </div>
+      <div className="side-brand">
+        <img className="side-logo" src="/logo.svg" alt="" width={24} height={24} />
+        <strong>Agent-in-Box</strong>
         <button
           type="button"
-          className="icon-button"
+          className="ibtn"
           onClick={onCollapse}
           title="收起侧栏"
           aria-label="收起侧栏"
@@ -203,7 +239,7 @@ export function WorkspaceSidebar({
 
       <button
         type="button"
-        className={`workspace-primary${newSessionOpen ? " active" : ""}`}
+        className="btn primary side-new"
         aria-expanded={newSessionOpen}
         aria-controls="new-session-menu"
         ref={newSessionTriggerRef}
@@ -213,7 +249,7 @@ export function WorkspaceSidebar({
         新会话
       </button>
       {newSessionOpen && (
-        <div className="new-session-menu" id="new-session-menu" ref={newSessionMenuRef}>
+        <div className="side-menu" id="new-session-menu" ref={newSessionMenuRef}>
           <button
             type="button"
             onClick={() => {
@@ -242,128 +278,175 @@ export function WorkspaceSidebar({
         </div>
       )}
 
-      {error && <div className="notice small">{error}</div>}
+      {error && <div className="notice small side-notice">{error}</div>}
 
-      <div className="workspace-projects">
-        <div className="workspace-section-title">
-          <span>会话</span>
-          <button type="button" className="link-button" onClick={() => onSelectView("projects")}>
-            管理项目
+      <div className="side-scroll">
+        <div className="side-group">
+          <div className="side-label">
+            <span>会话</span>
+            <button type="button" className="link" onClick={() => onSelectView("projects")}>
+              管理项目
+            </button>
+          </div>
+          <button
+            type="button"
+            className={`side-item${view === "session" && selectedWorkerId === null ? " active" : ""}`}
+            aria-current={view === "session" && selectedWorkerId === null ? "page" : undefined}
+            onClick={onSelectRouter}
+          >
+            <span className="txt">主会话</span>
           </button>
+          {projects.length === 0 ? (
+            <p className="side-empty">还没有项目会话</p>
+          ) : (
+            <ul className="side-session-list">
+              {projects.map((item) => {
+                const projectWorkers = workers.filter(
+                  (worker) => worker.worker.projectId === item.project.id,
+                );
+                const isExpanded = expanded.has(item.project.id);
+                return (
+                  <li key={item.project.id}>
+                    <div className="side-project-row">
+                      <button
+                        type="button"
+                        className="side-item"
+                        aria-expanded={isExpanded}
+                        onClick={() => toggleProject(item.project.id)}
+                      >
+                        <span className="chev" aria-hidden="true">
+                          {isExpanded ? <ChevronDown /> : <ChevronRight />}
+                        </span>
+                        <span className="txt">{item.project.name}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="side-add"
+                        title="在此项目中新建会话"
+                        aria-label={`在 ${item.project.name} 中新建会话`}
+                        disabled={creatingFor === item.project.id}
+                        onClick={() => void createWorkerFor(item)}
+                      >
+                        <Plus aria-hidden="true" />
+                      </button>
+                    </div>
+                    {isExpanded && (
+                      <ul className="side-session-list">
+                        {projectWorkers.length === 0 ? (
+                          <li className="side-empty">暂无会话</li>
+                        ) : (
+                          projectWorkers.map((worker) => {
+                            const active = selectedWorkerId === worker.worker.id;
+                            const status = worker.worker.status;
+                            return (
+                              <li key={worker.worker.id}>
+                                <button
+                                  type="button"
+                                  className={`side-item sub${active ? " active" : ""}`}
+                                  aria-current={active ? "page" : undefined}
+                                  onClick={() =>
+                                    onSelectWorker(
+                                      worker.worker.id,
+                                      worker.worker.projectId,
+                                      worker.worker.vmId,
+                                    )
+                                  }
+                                >
+                                  {status === "running" && (
+                                    <span className="dot run" aria-hidden="true" />
+                                  )}
+                                  {status === "failed" && (
+                                    <span className="dot bad" aria-hidden="true" />
+                                  )}
+                                  <span className="txt">
+                                    {conversationTitles.get(worker.worker.conversationId) ??
+                                      "新会话"}
+                                  </span>
+                                  {status === "running" && <span className="tag">执行中</span>}
+                                  {status === "failed" && <span className="tag bad">异常</span>}
+                                </button>
+                              </li>
+                            );
+                          })
+                        )}
+                      </ul>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
         </div>
-        <button
-          type="button"
-          className={`workspace-session workspace-router-link${
-            view === "session" && selectedWorkerId === null ? " active" : ""
-          }`}
-          aria-current={view === "session" && selectedWorkerId === null ? "page" : undefined}
-          onClick={onSelectRouter}
-        >
-          <span>主会话</span>
-        </button>
-        {projects.length === 0 ? (
-          <p className="muted small workspace-empty-hint">还没有项目会话</p>
-        ) : (
-          <ul className="workspace-project-list">
-            {projects.map((item) => {
-              const projectWorkers = workers.filter(
-                (worker) => worker.worker.projectId === item.project.id,
-              );
-              const isExpanded = expanded.has(item.project.id);
-              return (
-                <li key={item.project.id}>
-                  <div className="workspace-project-row">
-                    <button
-                      type="button"
-                      className="workspace-project"
-                      aria-expanded={isExpanded}
-                      onClick={() => toggleProject(item.project.id)}
-                    >
-                      <span className="workspace-chevron" aria-hidden="true">
-                        {isExpanded ? <ChevronDown /> : <ChevronRight />}
-                      </span>
-                      <span className="workspace-project-name">{item.project.name}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="workspace-add-session"
-                      title="在此项目中新建会话"
-                      aria-label={`在 ${item.project.name} 中新建会话`}
-                      disabled={creatingFor === item.project.id}
-                      onClick={() => void createWorkerFor(item)}
-                    >
-                      <Plus aria-hidden="true" />
-                    </button>
-                  </div>
-                  {isExpanded && (
-                    <ul className="workspace-session-list">
-                      {projectWorkers.length === 0 ? (
-                        <li className="muted small">暂无会话</li>
-                      ) : (
-                        projectWorkers.map((worker) => (
-                          <li key={worker.worker.id}>
-                            <button
-                              type="button"
-                              className={`workspace-session ${
-                                selectedWorkerId === worker.worker.id ? "active" : ""
-                              }`}
-                              aria-current={
-                                selectedWorkerId === worker.worker.id ? "page" : undefined
-                              }
-                              onClick={() =>
-                                onSelectWorker(
-                                  worker.worker.id,
-                                  worker.worker.projectId,
-                                  worker.worker.vmId,
-                                )
-                              }
-                            >
-                              {(worker.worker.status === "running" ||
-                                worker.worker.status === "failed") && (
-                                <span
-                                  className={`workspace-dot ${worker.worker.status}`}
-                                  aria-hidden="true"
-                                />
-                              )}
-                              <span>
-                                {conversationTitles.get(worker.worker.conversationId) ?? "新会话"}
-                              </span>
-                              {worker.worker.status === "running" && (
-                                <span className="workspace-status">执行中</span>
-                              )}
-                              {worker.worker.status === "failed" && (
-                                <span className="workspace-status error-line">异常</span>
-                              )}
-                            </button>
-                          </li>
-                        ))
-                      )}
-                    </ul>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        )}
+
+        <div className="side-group">
+          <div className="side-label">
+            <span>工作区</span>
+          </div>
+          {WORKSPACE_VIEWS.map((item) => {
+            const Icon = item.icon;
+            const active = view === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={`side-item${active ? " active" : ""}`}
+                aria-current={active ? "page" : undefined}
+                onClick={() => onSelectView(item.id)}
+              >
+                <Icon aria-hidden="true" />
+                <span className="txt">{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
       </div>
 
-      <nav className="workspace-footer" aria-label="工作区管理">
-        {FOOTER_VIEWS.map((item) => {
+      <div className="side-foot">
+        {FOOT_VIEWS.map((item) => {
           const Icon = item.icon;
+          const active = view === item.id;
           return (
             <button
               key={item.id}
               type="button"
-              className={view === item.id ? "active" : ""}
-              aria-current={view === item.id ? "page" : undefined}
+              className={`side-item${active ? " active" : ""}`}
+              aria-current={active ? "page" : undefined}
               onClick={() => onSelectView(item.id)}
             >
               <Icon aria-hidden="true" />
-              {item.label}
+              <span className="txt">{item.label}</span>
+              {item.id === "notifications" && unreadCount > 0 && (
+                <span className="badge accent">{unreadCount}</span>
+              )}
             </button>
           );
         })}
-      </nav>
+        <div className="side-tools">
+          {version && <span className="ver">{version}</span>}
+          <span className="spacer" />
+          <button
+            type="button"
+            className="ibtn"
+            onClick={toggleTheme}
+            title={`主题：${THEME_LABELS[theme]}（点击切换）`}
+            aria-label={`切换主题，当前${THEME_LABELS[theme]}`}
+          >
+            {theme === "dark" ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
+          </button>
+          {canLock && (
+            <button
+              type="button"
+              className="ibtn"
+              onClick={onLock}
+              disabled={lockBusy}
+              title={lockBusy ? "正在锁定" : "锁定当前会话"}
+              aria-label={lockBusy ? "正在锁定" : "锁定当前会话"}
+            >
+              <Lock aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      </div>
     </aside>
   );
 }

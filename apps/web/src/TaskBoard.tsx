@@ -1,18 +1,54 @@
 /* eslint-disable react-hooks/set-state-in-effect -- task trace loads as a server snapshot */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  Ban,
+  Check,
+  Clock,
+  FileText,
+  Image as ImageIcon,
+  ListRestart,
+  MessageSquare,
+  Monitor,
+  Plus,
+  RefreshCw,
+  Search,
+  UserRound,
+  X,
+} from "lucide-react";
 import {
   ACTIVE_TASK_STATUSES,
   TASK_STATUSES,
+  type ComputerActionType,
+  type CuaActionStatus,
+  type CuaApprovalStatus,
+  type CuaScreenshotKind,
+  type HumanVerificationStatus,
   type ProjectDetail,
+  type ResourcePressure,
   type TaskBoardItem,
   type TaskBoardSnapshot,
   type TaskDetail,
+  type TaskEventRecord,
   type TaskStatus,
   type TaskTraceView,
 } from "@agent-in-box/protocol";
 import { api } from "./api";
 import { formatBytes, formatDate, TASK_STATUS_LABELS, VM_POWER_STATE_LABELS } from "./format";
 import { Select } from "./Select";
+import {
+  ConfirmDialog,
+  EmptyState,
+  ErrorState,
+  LoadingState,
+  MoreMenu,
+  Page,
+  PageBody,
+  PageHead,
+  ScrollArea,
+  type MoreMenuItem,
+} from "./ui";
+import { useModalFocus } from "./useModalFocus";
 
 interface TaskBoardProps {
   board: TaskBoardSnapshot | null;
@@ -27,6 +63,135 @@ interface TaskBoardProps {
   onOpenVmConsole?(vmId: string): void;
   onChanged(): Promise<void>;
 }
+
+type RunAction = <T>(action: () => Promise<T>) => Promise<T | null>;
+type TaskScope = "all" | "active" | "approval" | "queued" | "done" | "failed";
+
+const DETAIL_TABS = [
+  { id: "overview", label: "概览" },
+  { id: "trace", label: "轨迹" },
+  { id: "shots", label: "截图" },
+  { id: "artifacts", label: "产物" },
+  { id: "events", label: "事件" },
+] as const;
+
+type DetailTab = (typeof DETAIL_TABS)[number]["id"];
+
+const TASK_SCOPES: ReadonlyArray<{ id: TaskScope; label: string }> = [
+  { id: "all", label: "全部" },
+  { id: "active", label: "进行中" },
+  { id: "approval", label: "待审批" },
+  { id: "queued", label: "排队" },
+  { id: "done", label: "已完成" },
+  { id: "failed", label: "失败" },
+];
+
+/** Every task status belongs to exactly one segment, so the counts add up. */
+const TASK_SCOPE_STATUSES: Record<Exclude<TaskScope, "all">, readonly TaskStatus[]> = {
+  active: ["running", "waiting_human"],
+  approval: ["waiting_approval"],
+  queued: ["created", "waiting_resources", "waiting_vm", "queued", "blocked"],
+  done: ["completed"],
+  failed: ["failed", "cancelled"],
+};
+
+const TASK_SCOPE_KEYS: ReadonlyArray<Exclude<TaskScope, "all">> = [
+  "active",
+  "approval",
+  "queued",
+  "done",
+  "failed",
+];
+
+const STATUS_TONES: Record<TaskStatus, string> = {
+  created: "",
+  waiting_resources: "warn",
+  waiting_vm: "warn",
+  queued: "",
+  running: "accent",
+  waiting_approval: "warn",
+  waiting_human: "warn",
+  blocked: "bad",
+  completed: "ok",
+  failed: "bad",
+  cancelled: "",
+};
+
+const ACTION_TYPE_LABELS: Record<ComputerActionType, string> = {
+  screenshot: "截图",
+  click: "点击",
+  move: "移动",
+  scroll: "滚动",
+  type_text: "输入文本",
+  keypress: "按键",
+  drag: "拖拽",
+  wait: "等待",
+};
+
+const ACTION_STATUS_LABELS: Record<CuaActionStatus, string> = {
+  pending_approval: "等待审批",
+  executed: "已执行",
+  rejected: "已拒绝",
+  timed_out: "已超时",
+  cancelled: "已取消",
+  failed: "失败",
+  blocked: "已阻塞",
+};
+
+const APPROVAL_STATUS_LABELS: Record<CuaApprovalStatus, string> = {
+  pending: "等待审批",
+  approved: "已批准",
+  rejected: "已拒绝",
+  timed_out: "已超时",
+  cancelled: "已取消",
+};
+
+const APPROVAL_TONES: Record<CuaApprovalStatus, string> = {
+  pending: "warn",
+  approved: "ok",
+  rejected: "bad",
+  timed_out: "bad",
+  cancelled: "",
+};
+
+const SCREENSHOT_KIND_LABELS: Record<CuaScreenshotKind, string> = {
+  observation: "观察",
+  before: "操作前",
+  after: "操作后",
+  completion: "完成证据",
+};
+
+const HUMAN_VERIFICATION_STATUS_LABELS: Record<HumanVerificationStatus, string> = {
+  pending: "等待处理",
+  completed: "已处理",
+  cancelled: "已取消",
+};
+
+const EXECUTION_OUTCOME_LABELS: Record<
+  Exclude<NonNullable<TaskTraceView["execution"]>["outcome"], null>,
+  string
+> = {
+  completed: "已完成",
+  waiting_human: "等待人工处理",
+  blocked: "已阻塞",
+  failed: "失败",
+  cancelled: "已取消",
+};
+
+const TASK_EVENT_LABELS: Record<string, string> = {
+  "task.created": "任务创建",
+  "task.status_changed": "状态变更",
+  "task.priority_changed": "优先级调整",
+  "task.claim_released": "Worker 释放任务",
+  "task.human_verification_requested": "请求人工处理",
+  "task.human_verification_resolved": "人工处理完成",
+  "task.artifacts_verified": "产物校验通过",
+  "task.artifact_verification_failed": "产物校验失败",
+  "task.artifact_reverified": "产物重新校验",
+  "task.requeued": "任务重新排队",
+  "task.retried": "任务重试",
+  "task.cancelled": "任务取消",
+};
 
 export function TaskBoard({
   board,
@@ -43,6 +208,7 @@ export function TaskBoard({
 }: TaskBoardProps): React.JSX.Element {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
   const [objective, setObjective] = useState("");
   const [vmId, setVmId] = useState("");
   const [conversationId, setConversationId] = useState("");
@@ -51,29 +217,46 @@ export function TaskBoard({
   const [projectFilter, setProjectFilter] = useState("");
   const [vmFilter, setVmFilter] = useState("");
   const [workerFilter, setWorkerFilter] = useState("");
-  const [statusFilter, setStatusFilter] = useState("");
+  const [scope, setScope] = useState<TaskScope>("all");
+  const [search, setSearch] = useState("");
+  const [detailTab, setDetailTab] = useState<DetailTab>("overview");
   const [trace, setTrace] = useState<TaskTraceView | null>(null);
-  const createTaskRef = useRef<HTMLDetailsElement | null>(null);
-  const objectiveRef = useRef<HTMLTextAreaElement | null>(null);
+  const [traceLoading, setTraceLoading] = useState(false);
+  const [cancelTarget, setCancelTarget] = useState<TaskBoardItem | null>(null);
+  const [rejectTarget, setRejectTarget] = useState<{ id: string; summary: string } | null>(null);
+  const tabsId = useId();
+  const createPanelRef = useModalFocus<HTMLFormElement>(createOpen, closeCreate);
 
   useEffect(() => {
     setTrace(null);
     if (!selectedTaskId) {
+      setTraceLoading(false);
       return;
     }
     let active = true;
+    setTraceLoading(true);
     void api
       .taskTrace(selectedTaskId)
       .then((next) => {
-        if (active) setTrace(next);
+        if (active) {
+          setTrace(next);
+          setTraceLoading(false);
+        }
       })
       .catch((cause: unknown) => {
-        if (active) setError(errorMessage(cause));
+        if (active) {
+          setError(errorMessage(cause));
+          setTraceLoading(false);
+        }
       });
     return () => {
       active = false;
     };
   }, [selectedTaskId, revision]);
+
+  useEffect(() => {
+    setDetailTab("overview");
+  }, [selectedTaskId]);
 
   const primaryBinding =
     selectedProject?.bindings.find((item) => item.binding.isPrimary) ??
@@ -87,25 +270,55 @@ export function TaskBoard({
     ? conversationId
     : (selectedProject?.conversations[0]?.id ?? "");
 
-  const tasks = useMemo(() => {
+  const query = search.trim().toLocaleLowerCase();
+  const scopedTasks = useMemo(() => {
     return (board?.tasks ?? []).filter(
       (task) =>
         (!projectFilter || task.projectId === projectFilter) &&
         (!vmFilter || task.vmId === vmFilter) &&
         (!workerFilter || task.assignedWorkerId === workerFilter) &&
-        (!statusFilter || task.status === statusFilter),
+        (!query || task.objective.toLocaleLowerCase().includes(query)),
     );
-  }, [board, projectFilter, vmFilter, workerFilter, statusFilter]);
+  }, [board, projectFilter, vmFilter, workerFilter, query]);
+
+  const tasks = useMemo(
+    () => scopedTasks.filter((task) => taskInScope(task.status, scope)),
+    [scopedTasks, scope],
+  );
+
+  const counts = useMemo(() => {
+    const next: Record<TaskScope, number> = {
+      all: scopedTasks.length,
+      active: 0,
+      approval: 0,
+      queued: 0,
+      done: 0,
+      failed: 0,
+    };
+    for (const task of scopedTasks) {
+      for (const key of TASK_SCOPE_KEYS) {
+        if (taskInScope(task.status, key)) next[key] += 1;
+      }
+    }
+    return next;
+  }, [scopedTasks]);
 
   const projects = useMemo(
     () => new Map(board?.projects.map((project) => [project.id, project]) ?? []),
     [board],
   );
   const vms = useMemo(() => new Map(board?.vms.map((vm) => [vm.id, vm]) ?? []), [board]);
-  const workers = useMemo(
-    () => new Map(board?.workers.map((worker) => [worker.id, worker]) ?? []),
-    [board],
-  );
+  const workerLabels = useMemo(() => {
+    const sorted = [...(board?.workers ?? [])].sort(
+      (left, right) =>
+        left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id),
+    );
+    const labels = new Map<string, string>();
+    sorted.forEach((worker, index) => {
+      labels.set(worker.id, "Worker-" + String(index + 1).padStart(2, "0"));
+    });
+    return labels;
+  }, [board]);
 
   async function run<T>(action: () => Promise<T>): Promise<T | null> {
     if (busy) return null;
@@ -142,8 +355,21 @@ export function TaskBoard({
     if (result) {
       setObjective("");
       setDependencyId("");
+      setCreateOpen(false);
       onSelectTask(result.task.id);
     }
+  }
+
+  async function confirmCancel(): Promise<void> {
+    if (!cancelTarget) return;
+    const result = await run(() => api.cancelTask(cancelTarget.id, "用户从看板取消"));
+    if (result) setCancelTarget(null);
+  }
+
+  async function confirmReject(): Promise<void> {
+    if (!rejectTarget) return;
+    const result = await run(() => api.rejectApproval(rejectTarget.id, "界面拒绝"));
+    if (result) setRejectTarget(null);
   }
 
   function jumpToProject(projectId: string): void {
@@ -155,553 +381,654 @@ export function TaskBoard({
 
   const detail = taskDetail?.task.id === selectedTaskId ? taskDetail : null;
   const hasTasks = (board?.tasks.length ?? 0) > 0;
+  const resources = board?.resources ?? null;
+  const canCreate = Boolean(selectedProject && selectedProject.project.archivedAt === null);
+  const filtersActive = Boolean(
+    projectFilter || vmFilter || workerFilter || query || scope !== "all",
+  );
 
   function resetFilters(): void {
     setProjectFilter("");
     setVmFilter("");
     setWorkerFilter("");
-    setStatusFilter("");
+    setSearch("");
+    setScope("all");
+  }
+
+  function closeCreate(): void {
+    setCreateOpen(false);
+    setError(null);
   }
 
   function openCreateTask(): void {
-    if (createTaskRef.current) createTaskRef.current.open = true;
-    requestAnimationFrame(() => objectiveRef.current?.focus());
+    if (!canCreate) return;
+    setError(null);
+    setCreateOpen(true);
+  }
+
+  function changeCreateProject(projectId: string): void {
+    if (!projectId || projectId === selectedProject?.project.id) return;
+    setVmId("");
+    setConversationId("");
+    setDependencyId("");
+    onSelectProject(projectId);
+  }
+
+  function handleTabKeyDown(event: React.KeyboardEvent<HTMLDivElement>): void {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const currentIndex = DETAIL_TABS.findIndex((tab) => tab.id === detailTab);
+    const lastIndex = DETAIL_TABS.length - 1;
+    let nextIndex = currentIndex;
+    if (event.key === "ArrowLeft") {
+      nextIndex = currentIndex <= 0 ? lastIndex : currentIndex - 1;
+    } else if (event.key === "ArrowRight") {
+      nextIndex = currentIndex >= lastIndex ? 0 : currentIndex + 1;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else {
+      nextIndex = lastIndex;
+    }
+    const nextTab = DETAIL_TABS[nextIndex];
+    if (!nextTab) return;
+    setDetailTab(nextTab.id);
+    requestAnimationFrame(() => document.getElementById(tabsId + "-tab-" + nextTab.id)?.focus());
+  }
+
+  function showScreenshots(): void {
+    setDetailTab("shots");
+    requestAnimationFrame(() => document.getElementById(tabsId + "-tab-shots")?.focus());
+  }
+
+  const actionItems: MoreMenuItem[] = [];
+  if (detail) {
+    const task = detail.task;
+    if (task.status === "blocked") {
+      actionItems.push({
+        id: "requeue",
+        label: "重新排队",
+        description: "清空阻塞状态并重新进入队列",
+        icon: ListRestart,
+        disabled: busy,
+        onSelect: () => void run(() => api.requeueTask(task.id)),
+      });
+    }
+    if (task.status === "failed") {
+      actionItems.push({
+        id: "retry",
+        label: "重试",
+        description: "使用同一目标重新执行",
+        icon: RefreshCw,
+        disabled: busy,
+        onSelect: () => void run(() => api.retryTask(task.id)),
+      });
+    }
+    if (onOpenVmConsole) {
+      actionItems.push({
+        id: "console",
+        label: "打开实时控制台",
+        description: "查看或人工接管虚拟机桌面",
+        icon: Monitor,
+        onSelect: () => onOpenVmConsole?.(task.vmId),
+      });
+    }
+    if (task.assignedWorkerId && onOpenWorker) {
+      actionItems.push({
+        id: "worker",
+        label: "打开 Worker 会话",
+        description: "查看执行者的完整会话",
+        icon: UserRound,
+        onSelect: () => onOpenWorker?.(task.projectId, task.assignedWorkerId as string),
+      });
+    }
+    actionItems.push({
+      id: "conversation",
+      label: "打开项目会话",
+      description: "回到任务来源会话",
+      icon: MessageSquare,
+      onSelect: () => onOpenConversation(task.projectId, task.originConversationId),
+    });
+    if (isActiveStatus(task.status)) {
+      actionItems.push({
+        id: "cancel",
+        label: "取消任务",
+        description: "中止当前桌面操作并标记为已取消",
+        icon: Ban,
+        danger: true,
+        disabled: busy,
+        onSelect: () => setCancelTarget(task),
+      });
+    }
   }
 
   return (
-    <section className="task-workspace" aria-labelledby="task-board-title">
-      <div className="section-heading">
-        <div>
-          <h2 id="task-board-title">任务列表</h2>
-          <span className="muted small">每台 VM 串行执行，不同 VM 可以并行</span>
-        </div>
-        <span className="muted small">
-          {tasks.length} / {board?.tasks.length ?? 0} 个任务
-        </span>
-      </div>
-      {error && <div className="notice">{error}</div>}
+    <Page className="tasks-page">
+      <PageHead
+        title="任务"
+        sub="每台虚拟机串行执行，不同虚拟机可以并行"
+        actions={
+          <button
+            type="button"
+            className="primary"
+            disabled={!canCreate || busy}
+            title={canCreate ? undefined : "先选择一个未归档且已绑定虚拟机的项目"}
+            onClick={openCreateTask}
+          >
+            <Plus aria-hidden="true" />
+            新建任务
+          </button>
+        }
+      />
 
-      {hasTasks && board?.resources && (
-        <div className={`resource-banner pressure-${board.resources.pressure}`} role="status">
-          <span>
-            资源预算 {formatBytes(board.resources.allocatedMemoryBytes)} /{" "}
-            {formatBytes(board.resources.effectiveBudgetBytes)} · 等待资源{" "}
-            {board.resources.waitingResourceTaskCount} · 等待 VM{" "}
-            {board.resources.waitingVmTaskCount} · 排队 {board.resources.queuedTaskCount}
-          </span>
-          {board.resources.blockedAutoStarts.map((blocked) => (
-            <span key={blocked.vmId} className="warning-line small">
-              「{blocked.vmName}」自动启动受阻：{blocked.reason}
-            </span>
-          ))}
-        </div>
-      )}
-
-      {selectedProject && !selectedProject.project.archivedAt && (
-        <details className="create-box task-create-box" ref={createTaskRef}>
-          <summary>在「{selectedProject.project.name}」中新建任务</summary>
-          <form className="stack compact-form" onSubmit={(event) => void createTask(event)}>
-            <label className="field">
-              <span>任务目标</span>
-              <textarea
-                ref={objectiveRef}
-                value={objective}
-                required
-                maxLength={4000}
-                placeholder="描述希望 Worker 在受控 Linux 桌面中完成的任务"
-                onChange={(event) => setObjective(event.target.value)}
-              />
-            </label>
-            <div className="form-grid four-columns">
-              <label className="field">
-                <span>目标 VM</span>
-                <Select
-                  value={selectedVmId}
-                  onChange={(event) => setVmId(event.target.value)}
-                  required
-                >
-                  {selectedProject.bindings.map((item) => (
-                    <option key={item.vm.id} value={item.vm.id}>
-                      {item.vm.name} · {VM_POWER_STATE_LABELS[item.vm.powerState]}
-                    </option>
-                  ))}
-                </Select>
-              </label>
-              <label className="field">
-                <span>来源会话</span>
-                <Select
-                  value={selectedConversationId}
-                  onChange={(event) => setConversationId(event.target.value)}
-                >
-                  <option value="">自动使用项目会话</option>
-                  {selectedProject.conversations.map((conversation) => (
-                    <option key={conversation.id} value={conversation.id}>
-                      {conversation.title}
-                    </option>
-                  ))}
-                </Select>
-              </label>
-              <label className="field">
-                <span>优先级（-100～100）</span>
-                <input
-                  type="number"
-                  min={-100}
-                  max={100}
-                  value={priority}
-                  onChange={(event) => setPriority(Number(event.target.value))}
-                />
-              </label>
-              <label className="field">
-                <span>依赖任务（可选）</span>
-                <Select
-                  value={dependencyId}
-                  onChange={(event) => setDependencyId(event.target.value)}
-                >
-                  <option value="">无依赖</option>
-                  {(board?.tasks ?? [])
-                    .filter((task) => task.projectId === selectedProject.project.id)
-                    .map((task) => (
-                      <option key={task.id} value={task.id}>
-                        {task.objective.slice(0, 48)} · {TASK_STATUS_LABELS[task.status]}
-                      </option>
-                    ))}
-                </Select>
-              </label>
-            </div>
-            <p className="muted small">
-              停止 VM 上的任务会进入“等待 VM”；资源预算不足且启用自动启动时进入“等待资源”；
-              依赖未完成时保持“已创建”。任务仍由服务端队列和 Worker 认领执行。
-            </p>
-            <button
-              type="submit"
-              className="primary"
-              disabled={busy || !selectedVmId || !objective.trim()}
-            >
-              创建并入队
-            </button>
-          </form>
-        </details>
-      )}
-
-      {hasTasks && (
-        <div className="task-filters" aria-label="任务筛选">
-          <label className="field">
-            <span>项目</span>
+      {hasTasks ? (
+        <div className="toolbar tasks-toolbar">
+          <div className="seg" role="group" aria-label="按状态筛选">
+            {TASK_SCOPES.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                aria-pressed={scope === item.id}
+                onClick={() => setScope(item.id)}
+              >
+                {item.label}
+                <span className="count">{counts[item.id]}</span>
+              </button>
+            ))}
+          </div>
+          <div className="toolbar-right">
             <Select
               value={projectFilter}
               onChange={(event) => setProjectFilter(event.target.value)}
+              aria-label="按项目筛选"
             >
               <option value="">全部项目</option>
-              {board?.projects.map((project) => (
+              {(board?.projects ?? []).map((project) => (
                 <option key={project.id} value={project.id}>
                   {project.name}
                 </option>
               ))}
             </Select>
-          </label>
-          <label className="field">
-            <span>VM</span>
-            <Select value={vmFilter} onChange={(event) => setVmFilter(event.target.value)}>
-              <option value="">全部 VM</option>
-              {board?.vms.map((vm) => (
+            <Select
+              value={vmFilter}
+              onChange={(event) => setVmFilter(event.target.value)}
+              aria-label="按虚拟机筛选"
+            >
+              <option value="">全部虚拟机</option>
+              {(board?.vms ?? []).map((vm) => (
                 <option key={vm.id} value={vm.id}>
                   {vm.name}
                 </option>
               ))}
             </Select>
-          </label>
-          <label className="field">
-            <span>Worker</span>
-            <Select value={workerFilter} onChange={(event) => setWorkerFilter(event.target.value)}>
+            <Select
+              value={workerFilter}
+              onChange={(event) => setWorkerFilter(event.target.value)}
+              aria-label="按 Worker 筛选"
+            >
               <option value="">全部 Worker</option>
-              {board?.workers.map((worker) => (
+              {(board?.workers ?? []).map((worker) => (
                 <option key={worker.id} value={worker.id}>
-                  {worker.id.slice(0, 8)} · {worker.engineType}
+                  {workerLabels.get(worker.id) ?? "Worker"}
                 </option>
               ))}
             </Select>
-          </label>
-          <label className="field">
-            <span>状态</span>
-            <Select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
-              <option value="">全部状态</option>
-              {TASK_STATUSES.map((status) => (
-                <option key={status} value={status}>
-                  {TASK_STATUS_LABELS[status]}
-                </option>
-              ))}
-            </Select>
-          </label>
-          <button type="button" className="secondary filter-reset" onClick={resetFilters}>
-            清除筛选
-          </button>
+            <div className="search">
+              <Search aria-hidden="true" />
+              <input
+                className="input"
+                type="search"
+                value={search}
+                placeholder="搜索任务目标"
+                aria-label="搜索任务目标"
+                onChange={(event) => setSearch(event.target.value)}
+              />
+            </div>
+            {filtersActive ? (
+              <button type="button" className="ghost sm" onClick={resetFilters}>
+                清除筛选
+              </button>
+            ) : null}
+          </div>
         </div>
-      )}
+      ) : null}
 
-      {tasks.length > 0 && (
-        <div className="task-table-wrap">
-          <table className="task-table">
-            <caption className="sr-only">任务数据库快照，可按项目、VM、Worker 和状态筛选</caption>
-            <thead>
-              <tr>
-                <th scope="col">任务</th>
-                <th scope="col">状态</th>
-                <th scope="col">项目 / VM</th>
-                <th scope="col">Worker</th>
-                <th scope="col">队列 / 优先级</th>
-                <th scope="col">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {tasks.map((task) => (
-                <TaskRow
-                  key={task.id}
-                  task={task}
-                  projectName={projects.get(task.projectId)?.name ?? task.projectId}
-                  vmName={vms.get(task.vmId)?.name ?? task.vmId}
-                  workerName={
-                    task.assignedWorkerId
-                      ? (workers.get(task.assignedWorkerId)?.engineType ??
-                        task.assignedWorkerId.slice(0, 8))
-                      : "未分配"
+      {hasTasks && resources ? (
+        <div className="tasks-resbar" role="status">
+          <span className="rb-item">
+            <span
+              className={"dot " + resourcePressureTone(resources.pressure)}
+              aria-hidden="true"
+            />
+            资源预算 <strong>{formatBytes(resources.allocatedMemoryBytes)}</strong> /{" "}
+            {formatBytes(resources.effectiveBudgetBytes)}
+          </span>
+          <span className="rb-sep" aria-hidden="true" />
+          <span className="rb-item">
+            等待资源 <strong>{resources.waitingResourceTaskCount}</strong>
+          </span>
+          <span className="rb-item">
+            等待虚拟机 <strong>{resources.waitingVmTaskCount}</strong>
+          </span>
+          <span className="rb-item">
+            排队 <strong>{resources.queuedTaskCount}</strong>
+          </span>
+          {resources.blockedAutoStarts.map((blocked) => (
+            <span key={blocked.vmId} className="rb-warn">
+              「{blocked.vmName}」自动启动受阻：{blocked.reason}
+            </span>
+          ))}
+        </div>
+      ) : null}
+
+      {error && !createOpen ? <ErrorState message={error} /> : null}
+
+      {board === null ? (
+        <PageBody className="tasks-loading">
+          <LoadingState label="正在读取任务看板…" />
+        </PageBody>
+      ) : board.tasks.length === 0 ? (
+        <PageBody className="tasks-empty-body">
+          <div className="card">
+            <EmptyState
+              title="还没有任务"
+              description={
+                canCreate
+                  ? "从主会话描述目标，或点击右上角「新建任务」为项目创建第一个任务。"
+                  : "先在项目页创建项目并绑定虚拟机，再回到这里新建任务。"
+              }
+            />
+          </div>
+        </PageBody>
+      ) : (
+        <PageBody className="split mid tasks-split">
+          <ScrollArea
+            className="col scroll tasks-list"
+            tabIndex={0}
+            role="region"
+            aria-label="任务列表"
+          >
+            {tasks.length > 0 ? (
+              <div className="card tbl-wrap">
+                <table className="tbl tasks-tbl">
+                  <caption className="sr-only">
+                    任务看板，可按状态、项目、虚拟机和 Worker 筛选
+                  </caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">状态</th>
+                      <th scope="col">任务</th>
+                      <th scope="col">项目 · 虚拟机</th>
+                      <th scope="col">Worker</th>
+                      <th scope="col">更新</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {tasks.map((task) => (
+                      <TaskRow
+                        key={task.id}
+                        task={task}
+                        projectName={projects.get(task.projectId)?.name ?? "未知项目"}
+                        vmName={vms.get(task.vmId)?.name ?? "未知虚拟机"}
+                        workerName={
+                          task.assignedWorkerId
+                            ? (workerLabels.get(task.assignedWorkerId) ?? "未知 Worker")
+                            : "未分配"
+                        }
+                        selected={task.id === selectedTaskId}
+                        onSelect={() => onSelectTask(task.id)}
+                      />
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="card">
+                <EmptyState
+                  title="没有符合条件的任务"
+                  description="调整状态分段、筛选条件或搜索关键词后再试。"
+                  action={
+                    <button type="button" className="secondary" onClick={resetFilters}>
+                      清除筛选
+                    </button>
                   }
-                  busy={busy}
-                  onDetails={() => onSelectTask(task.id)}
-                  onProject={() => jumpToProject(task.projectId)}
-                  onAction={run}
                 />
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+              </div>
+            )}
+          </ScrollArea>
 
-      {!hasTasks && (
-        <div className="task-empty">
-          <h3>还没有任务</h3>
-          <p className="muted">从一件具体的事开始，或回到主会话直接描述目标。</p>
-          {selectedProject && !selectedProject.project.archivedAt && (
-            <button type="button" className="primary" onClick={openCreateTask}>
-              新建任务
-            </button>
-          )}
-        </div>
-      )}
-      {hasTasks && tasks.length === 0 && (
-        <div className="task-empty">
-          <h3>没有符合筛选条件的任务</h3>
-          <button type="button" className="secondary" onClick={resetFilters}>
-            清除筛选
-          </button>
-        </div>
-      )}
-
-      {selectedTaskId && (
-        <aside className="task-detail" aria-label="任务详情">
-          {!detail ? (
-            <p className="muted">正在读取任务详情…</p>
+          {!selectedTaskId ? (
+            <aside className="card detail col fixed" aria-label="任务详情">
+              <ScrollArea className="detail-body">
+                <EmptyState
+                  title="选择一个任务"
+                  description="点选左侧任务，查看概览、执行轨迹、截图和产物。"
+                />
+              </ScrollArea>
+            </aside>
+          ) : !detail ? (
+            <aside className="card detail col fixed" aria-label="任务详情">
+              <div className="detail-head">
+                <div className="d-top">
+                  <span className="spacer" />
+                  <button
+                    type="button"
+                    className="ibtn"
+                    aria-label="关闭详情"
+                    onClick={() => onSelectTask(null)}
+                  >
+                    <X aria-hidden="true" />
+                  </button>
+                </div>
+                <h2>正在读取任务详情…</h2>
+              </div>
+              <ScrollArea className="detail-body">
+                <LoadingState label="正在读取任务详情…" />
+              </ScrollArea>
+            </aside>
           ) : (
-            <>
-              <div className="section-heading">
-                <div>
-                  <h3>{detail.task.objective}</h3>
+            <aside className="card detail col fixed" aria-label="任务详情">
+              <div className="detail-head">
+                <div className="d-top">
+                  <TaskStatusPill status={detail.task.status} />
+                  {detail.task.queuePosition ? (
+                    <span className="pill">队列第 {detail.task.queuePosition} 位</span>
+                  ) : null}
+                  <span className="spacer" />
+                  <MoreMenu items={actionItems} label="任务操作" />
+                  <button
+                    type="button"
+                    className="ibtn"
+                    aria-label="关闭详情"
+                    onClick={() => onSelectTask(null)}
+                  >
+                    <X aria-hidden="true" />
+                  </button>
                 </div>
-                <button type="button" className="secondary" onClick={() => onSelectTask(null)}>
-                  关闭
-                </button>
+                <h2 title={detail.task.objective}>{detail.task.objective}</h2>
               </div>
-              <div className="task-detail-badges">
-                <TaskStatusBadge status={detail.task.status} />
-                <span className="pill">尝试 {detail.task.attemptCount} 次</span>
-                {detail.task.queuePosition && (
-                  <span className="pill">队列第 {detail.task.queuePosition} 位</span>
-                )}
+
+              <div
+                className="tabs"
+                role="tablist"
+                aria-label="任务详情"
+                onKeyDown={handleTabKeyDown}
+              >
+                {DETAIL_TABS.map((tab) => {
+                  const active = detailTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      id={tabsId + "-tab-" + tab.id}
+                      className="tab"
+                      aria-selected={active}
+                      tabIndex={active ? 0 : -1}
+                      onClick={() => setDetailTab(tab.id)}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
               </div>
-              <dl className="detail-facts">
-                <div>
-                  <dt>项目</dt>
-                  <dd>
-                    <button
-                      type="button"
-                      className="link-button"
-                      onClick={() => jumpToProject(detail.task.projectId)}
-                    >
-                      {projects.get(detail.task.projectId)?.name ?? detail.task.projectId}
-                    </button>
-                  </dd>
-                </div>
-                <div>
-                  <dt>目标 VM</dt>
-                  <dd>
-                    <span>{vms.get(detail.task.vmId)?.name ?? detail.task.vmId}</span>
-                    {" · "}
-                    <button
-                      type="button"
-                      className="link-button"
-                      onClick={() => onOpenVmConsole?.(detail.task.vmId)}
-                    >
-                      打开实时控制台
-                    </button>
-                  </dd>
-                </div>
-                <div>
-                  <dt>来源会话</dt>
-                  <dd>
-                    <button
-                      type="button"
-                      className="link-button"
-                      onClick={() =>
-                        onOpenConversation(detail.task.projectId, detail.task.originConversationId)
-                      }
-                    >
-                      打开项目会话
-                    </button>
-                    {detail.task.assignedWorkerId && (
-                      <>
-                        {" · "}
-                        <button
-                          type="button"
-                          className="link-button"
-                          onClick={() =>
-                            onOpenWorker?.(detail.task.projectId, detail.task.assignedWorkerId!)
-                          }
-                        >
-                          打开 Worker 会话
-                        </button>
-                      </>
-                    )}
-                  </dd>
-                </div>
-                <div>
-                  <dt>创建 / 更新</dt>
-                  <dd>
-                    {formatDate(detail.task.createdAt)} / {formatDate(detail.task.updatedAt)}
-                  </dd>
-                </div>
-                <div>
-                  <dt>开始 / 结束</dt>
-                  <dd>
-                    {detail.task.startedAt ? formatDate(detail.task.startedAt) : "—"} /{" "}
-                    {detail.task.completedAt ? formatDate(detail.task.completedAt) : "—"}
-                  </dd>
-                </div>
-              </dl>
-              {detail.task.latestSummary && (
-                <p className="result-box">{detail.task.latestSummary}</p>
-              )}
-              {detail.task.errorMessage && detail.task.status !== "waiting_human" && (
-                <p className="notice">
-                  {detail.task.errorCode}: {detail.task.errorMessage}
-                </p>
-              )}
-              {detail.task.status === "waiting_human" && trace && (
-                <HumanVerificationPanel
-                  taskId={detail.task.id}
-                  verification={trace.humanVerifications.find((item) => item.status === "pending")}
-                  busy={busy}
-                  onOpenVmConsole={() => onOpenVmConsole?.(detail.task.vmId)}
-                  onResolve={(verificationId) =>
-                    run(() => api.resolveHumanVerification(verificationId, "界面确认人工处理完成"))
-                  }
-                />
-              )}
-              {detail.task.result !== null && (
-                <pre className="json-view">{JSON.stringify(detail.task.result, null, 2)}</pre>
-              )}
-              {detail.dependencies.length > 0 && (
-                <section className="subsection">
-                  <h4>依赖任务</h4>
-                  <ul className="plain-list">
-                    {detail.dependencies.map((dependency) => (
-                      <li key={dependency.id}>
-                        <button
-                          type="button"
-                          className="link-button"
-                          onClick={() => onSelectTask(dependency.id)}
-                        >
-                          {dependency.objective}
-                        </button>
-                        <TaskStatusBadge status={dependency.status} />
-                      </li>
-                    ))}
-                  </ul>
-                </section>
-              )}
-              {detail.artifacts.length > 0 && (
-                <section className="subsection">
-                  <h4>完成产物</h4>
-                  <ul className="plain-list artifact-list">
-                    {detail.artifacts.map((artifact) => (
-                      <li key={artifact.id}>
-                        <div>
-                          <code>{artifact.relativePath}</code>
-                          <span className="muted small">
-                            {artifact.mediaType} · {artifact.sizeBytes} B · SHA-256{" "}
-                            {artifact.sha256.slice(0, 12)}…
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          className="secondary"
-                          disabled={busy}
-                          onClick={() =>
-                            void run(() => api.verifyTaskArtifact(detail.task.id, artifact.id))
-                          }
-                        >
-                          {artifact.verifiedAt ? "重新校验" : "校验产物"}
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                </section>
-              )}
-              {trace && (
-                <section className="subsection">
-                  <h4>Computer Use Trace</h4>
-                  {trace.execution && (
-                    <dl className="detail-facts">
-                      <div>
-                        <dt>步数 / 动作</dt>
-                        <dd>
-                          {trace.execution.stepCount} / {trace.execution.actionCount}
-                          （上限见项目策略）
-                        </dd>
-                      </div>
-                      <div>
-                        <dt>执行窗口</dt>
-                        <dd>
-                          {formatDate(trace.execution.startedAt)} →{" "}
-                          {formatDate(trace.execution.deadlineAt)}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt>无进展 / 重复</dt>
-                        <dd>
-                          {trace.execution.noProgressStreak} / {trace.execution.duplicateStreak}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt>完成验证</dt>
-                        <dd>
-                          {trace.execution.completionAttempts} 次尝试 ·{" "}
-                          {trace.execution.outcome ?? "进行中"}
-                        </dd>
-                      </div>
-                    </dl>
-                  )}
-                  {trace.approvals.length > 0 && (
-                    <ul className="plain-list">
-                      {trace.approvals.map((approval) => (
-                        <li key={approval.id}>
-                          <div>
-                            <strong>{approval.actionType}</strong>{" "}
-                            <span className="muted small">{approval.status}</span>
-                            <p>{approval.contextSummary}</p>
-                          </div>
-                          {approval.status === "pending" && (
-                            <div className="button-row">
-                              <button
-                                type="button"
-                                className="primary"
-                                disabled={busy}
-                                onClick={() =>
-                                  void run(() => api.approveApproval(approval.id, "界面批准"))
-                                }
-                              >
-                                批准
-                              </button>
-                              <button
-                                type="button"
-                                className="secondary"
-                                disabled={busy}
-                                onClick={() =>
-                                  void run(() => api.rejectApproval(approval.id, "界面拒绝"))
-                                }
-                              >
-                                拒绝
-                              </button>
-                            </div>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                  {trace.humanVerifications.length > 0 && (
-                    <ul className="plain-list">
-                      {trace.humanVerifications.map((verification) => (
-                        <li key={verification.id}>
-                          <div>
-                            <strong>人工处理</strong>{" "}
-                            <span className="muted small">{verification.status}</span>
-                            <p>{verification.reason}</p>
-                          </div>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                  {trace.screenshots.length > 0 && (
-                    <div className="trace-screenshots">
-                      {trace.screenshots.slice(-4).map((shot) => (
-                        <a
-                          key={shot.id}
-                          href={`/api/v1/tasks/${encodeURIComponent(detail.task.id)}/screenshots/${encodeURIComponent(shot.id)}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          title={`${shot.kind} ${shot.width}x${shot.height} ${formatDate(shot.capturedAt)}`}
-                        >
-                          <img
-                            src={`/api/v1/tasks/${encodeURIComponent(detail.task.id)}/screenshots/${encodeURIComponent(shot.id)}`}
-                            alt={`${shot.kind} screenshot`}
-                            loading="lazy"
-                          />
-                        </a>
-                      ))}
-                    </div>
-                  )}
-                  {trace.actions.length > 0 && (
-                    <ol className="timeline">
-                      {trace.actions.map((action) => (
-                        <li key={action.id}>
-                          <span className="timeline-id">{action.type}</span>
-                          <div>
-                            <strong>{action.status}</strong>
-                            {action.errorCode && (
-                              <span className="muted small">
-                                {" "}
-                                {action.errorCode}: {action.errorMessage}
-                              </span>
-                            )}
-                            <span className="muted small">
-                              {" "}
-                              · {formatDate(action.createdAt)}
-                              {action.durationMs !== null ? ` · ${action.durationMs}ms` : ""}
-                            </span>
-                          </div>
-                        </li>
-                      ))}
-                    </ol>
-                  )}
-                </section>
-              )}
-              <section className="subsection">
-                <h4>任务时间线</h4>
-                <ol className="timeline">
-                  {detail.events.map((event) => (
-                    <li key={event.id}>
-                      <span className="timeline-id">#{event.id}</span>
-                      <div>
-                        <strong>{event.type}</strong>
-                        <span className="muted small">{formatDate(event.createdAt)}</span>
-                      </div>
-                    </li>
-                  ))}
-                </ol>
-              </section>
-            </>
+
+              {detailTab === "overview" ? (
+                <ScrollArea
+                  className="detail-body"
+                  role="tabpanel"
+                  aria-labelledby={tabsId + "-tab-overview"}
+                  tabIndex={0}
+                >
+                  <OverviewTab
+                    detail={detail}
+                    trace={trace}
+                    traceLoading={traceLoading}
+                    projectName={projects.get(detail.task.projectId)?.name ?? "未知项目"}
+                    vmName={vms.get(detail.task.vmId)?.name ?? "未知虚拟机"}
+                    workerName={
+                      detail.task.assignedWorkerId
+                        ? (workerLabels.get(detail.task.assignedWorkerId) ?? "未知 Worker")
+                        : "等待认领"
+                    }
+                    hasWorker={Boolean(detail.task.assignedWorkerId)}
+                    busy={busy}
+                    onProject={() => jumpToProject(detail.task.projectId)}
+                    onOpenVmConsole={() => onOpenVmConsole?.(detail.task.vmId)}
+                    onOpenWorker={() => {
+                      const workerId = detail.task.assignedWorkerId;
+                      if (workerId) onOpenWorker?.(detail.task.projectId, workerId);
+                    }}
+                    onOpenConversation={() =>
+                      onOpenConversation(detail.task.projectId, detail.task.originConversationId)
+                    }
+                    onSelectTask={onSelectTask}
+                    onApprove={(approvalId) => {
+                      void run(() => api.approveApproval(approvalId, "界面批准"));
+                    }}
+                    onReject={(approvalId, summary) => setRejectTarget({ id: approvalId, summary })}
+                    onResolveHuman={(verificationId) => {
+                      void run(() =>
+                        api.resolveHumanVerification(verificationId, "界面确认人工处理完成"),
+                      );
+                    }}
+                    onShowScreenshots={showScreenshots}
+                    onAction={run}
+                  />
+                </ScrollArea>
+              ) : null}
+
+              {detailTab === "trace" ? (
+                <ScrollArea
+                  className="detail-body"
+                  role="tabpanel"
+                  aria-labelledby={tabsId + "-tab-trace"}
+                  tabIndex={0}
+                >
+                  <TraceTab trace={trace} traceLoading={traceLoading} />
+                </ScrollArea>
+              ) : null}
+
+              {detailTab === "shots" ? (
+                <ScrollArea
+                  className="detail-body"
+                  role="tabpanel"
+                  aria-labelledby={tabsId + "-tab-shots"}
+                  tabIndex={0}
+                >
+                  <ScreenshotsTab
+                    taskId={detail.task.id}
+                    trace={trace}
+                    traceLoading={traceLoading}
+                  />
+                </ScrollArea>
+              ) : null}
+
+              {detailTab === "artifacts" ? (
+                <ScrollArea
+                  className="detail-body"
+                  role="tabpanel"
+                  aria-labelledby={tabsId + "-tab-artifacts"}
+                  tabIndex={0}
+                >
+                  <ArtifactsTab detail={detail} busy={busy} onAction={run} />
+                </ScrollArea>
+              ) : null}
+
+              {detailTab === "events" ? (
+                <ScrollArea
+                  className="detail-body"
+                  role="tabpanel"
+                  aria-labelledby={tabsId + "-tab-events"}
+                  tabIndex={0}
+                >
+                  <EventsTab events={detail.events} />
+                </ScrollArea>
+              ) : null}
+            </aside>
           )}
-        </aside>
+        </PageBody>
       )}
-    </section>
+
+      {createOpen ? (
+        <div
+          className="dlg-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) closeCreate();
+          }}
+        >
+          <form
+            className="dlg task-create-dlg"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="task-create-title"
+            ref={createPanelRef}
+            onSubmit={(event) => void createTask(event)}
+          >
+            <div className="dlg-head">
+              <h2 id="task-create-title">新建任务</h2>
+              <p>任务会进入所选虚拟机的串行队列，同一虚拟机上的任务按优先级执行。</p>
+            </div>
+            <div className="dlg-body">
+              {error ? <ErrorState message={error} /> : null}
+              <label className="field">
+                <span>项目</span>
+                <Select
+                  value={selectedProject?.project.id ?? ""}
+                  onChange={(event) => changeCreateProject(event.target.value)}
+                  required
+                >
+                  {!selectedProject ? <option value="">选择项目</option> : null}
+                  {(board?.projects ?? [])
+                    .filter((project) => project.archivedAt === null)
+                    .map((project) => (
+                      <option key={project.id} value={project.id}>
+                        {project.name}
+                      </option>
+                    ))}
+                </Select>
+              </label>
+              <div className="cols-2">
+                <label className="field">
+                  <span>目标虚拟机</span>
+                  <Select
+                    value={selectedVmId}
+                    onChange={(event) => setVmId(event.target.value)}
+                    required
+                  >
+                    {(selectedProject?.bindings ?? []).map((item) => (
+                      <option key={item.vm.id} value={item.vm.id}>
+                        {item.vm.name} · {VM_POWER_STATE_LABELS[item.vm.powerState]}
+                      </option>
+                    ))}
+                  </Select>
+                </label>
+                <label className="field">
+                  <span>来源会话</span>
+                  <Select
+                    value={selectedConversationId}
+                    onChange={(event) => setConversationId(event.target.value)}
+                  >
+                    <option value="">自动使用项目会话</option>
+                    {(selectedProject?.conversations ?? []).map((conversation) => (
+                      <option key={conversation.id} value={conversation.id}>
+                        {conversation.title}
+                      </option>
+                    ))}
+                  </Select>
+                </label>
+              </div>
+              {selectedProject && selectedProject.bindings.length === 0 ? (
+                <p className="field-help">这个项目还没有绑定虚拟机，请先在项目设置中绑定。</p>
+              ) : null}
+              <label className="field">
+                <span>任务目标</span>
+                <textarea
+                  value={objective}
+                  required
+                  maxLength={4000}
+                  placeholder="描述希望 Worker 在受控 Linux 桌面中完成的任务"
+                  onChange={(event) => setObjective(event.target.value)}
+                />
+              </label>
+              <div className="cols-2">
+                <label className="field">
+                  <span>优先级（-100～100）</span>
+                  <input
+                    type="number"
+                    min={-100}
+                    max={100}
+                    value={priority}
+                    onChange={(event) => setPriority(Number(event.target.value))}
+                  />
+                </label>
+                <label className="field">
+                  <span>依赖任务（可选）</span>
+                  <Select
+                    value={dependencyId}
+                    onChange={(event) => setDependencyId(event.target.value)}
+                  >
+                    <option value="">无依赖</option>
+                    {(board?.tasks ?? [])
+                      .filter((task) => task.projectId === selectedProject?.project.id)
+                      .map((task) => (
+                        <option key={task.id} value={task.id}>
+                          {task.objective.slice(0, 48)} · {TASK_STATUS_LABELS[task.status]}
+                        </option>
+                      ))}
+                  </Select>
+                </label>
+              </div>
+              <p className="field-help">
+                停止虚拟机上的任务会进入「等待虚拟机」；资源预算不足时进入「等待资源」；
+                依赖未完成时保持「已创建」。任务仍由服务端队列和 Worker 认领执行。
+              </p>
+            </div>
+            <div className="dlg-foot">
+              <button type="button" className="secondary" onClick={closeCreate}>
+                取消
+              </button>
+              <button
+                type="submit"
+                className="primary"
+                disabled={busy || !canCreate || !selectedVmId || !objective.trim()}
+              >
+                创建并入队
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
+
+      <ConfirmDialog
+        open={cancelTarget !== null}
+        title="取消这个任务？"
+        description="当前桌面操作会被中止，任务将标记为已取消。"
+        confirmLabel="取消任务"
+        cancelLabel="保留任务"
+        danger
+        busy={busy}
+        onCancel={() => setCancelTarget(null)}
+        onConfirm={() => void confirmCancel()}
+      >
+        {cancelTarget ? <p className="tasks-confirm-target">「{cancelTarget.objective}」</p> : null}
+        {error ? <ErrorState message={error} /> : null}
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        open={rejectTarget !== null}
+        title="拒绝这次操作？"
+        description="拒绝后 Worker 会停止这次操作。"
+        confirmLabel="拒绝操作"
+        cancelLabel="再想想"
+        danger
+        busy={busy}
+        onCancel={() => setRejectTarget(null)}
+        onConfirm={() => void confirmReject()}
+      >
+        {rejectTarget ? <p className="tasks-confirm-target">{rejectTarget.summary}</p> : null}
+        {error ? <ErrorState message={error} /> : null}
+      </ConfirmDialog>
+    </Page>
   );
 }
 
@@ -710,104 +1037,573 @@ function TaskRow({
   projectName,
   vmName,
   workerName,
-  busy,
-  onDetails,
-  onProject,
-  onAction,
+  selected,
+  onSelect,
 }: {
   task: TaskBoardItem;
   projectName: string;
   vmName: string;
   workerName: string;
-  busy: boolean;
-  onDetails(): void;
-  onProject(): void;
-  onAction<T>(action: () => Promise<T>): Promise<T | null>;
+  selected: boolean;
+  onSelect(): void;
 }): React.JSX.Element {
-  const active = (ACTIVE_TASK_STATUSES as readonly TaskStatus[]).includes(task.status);
   return (
-    <tr>
+    <tr className={selected ? "selected" : undefined} onClick={onSelect}>
       <td>
-        <button type="button" className="task-objective" onClick={onDetails}>
+        <TaskStatusPill status={task.status} />
+      </td>
+      <td>
+        <button
+          type="button"
+          className="task-title"
+          aria-current={selected ? "true" : undefined}
+          title={task.objective}
+          onClick={(event) => {
+            event.stopPropagation();
+            onSelect();
+          }}
+        >
           {task.objective}
         </button>
-        <span className="muted small">创建于 {formatDate(task.createdAt)}</span>
+        <div className="t-meta task-hint">{taskHint(task)}</div>
       </td>
       <td>
-        <TaskStatusBadge status={task.status} />
-        {task.dependencyIds.length > 0 && (
-          <span className="muted small">{task.dependencyIds.length} 个依赖</span>
-        )}
-      </td>
-      <td>
-        <button type="button" className="link-button" onClick={onProject}>
-          {projectName}
-        </button>
-        <span className="muted small">
-          {vmName} · {task.vmOsFamily === "windows" ? "Windows" : "Linux"} ·{" "}
-          {VM_POWER_STATE_LABELS[task.vmPowerState]}
-        </span>
-        {task.status === "waiting_resources" && (
-          <span className="pill warn small">等待宿主资源</span>
-        )}
-        {task.status === "waiting_vm" && <span className="pill small">等待 VM 启动</span>}
-      </td>
-      <td>{workerName}</td>
-      <td>
-        {task.queuePosition ? (
-          <span className="queue-position">#{task.queuePosition}</span>
-        ) : (
-          <span className="muted">—</span>
-        )}
-        <PriorityEditor
-          key={`${task.id}:${task.priority}`}
-          task={task}
-          busy={busy}
-          onAction={onAction}
-        />
-      </td>
-      <td>
-        <div className="row-actions">
-          <button type="button" className="secondary" onClick={onDetails}>
-            详情
-          </button>
-          {active && (
-            <button
-              type="button"
-              className="secondary"
-              disabled={busy}
-              onClick={() => {
-                if (window.confirm("取消这个正在运行的任务？当前桌面操作会被中止。")) {
-                  void onAction(() => api.cancelTask(task.id, "用户从看板取消"));
-                }
-              }}
-            >
-              取消
-            </button>
-          )}
-          {task.status === "blocked" && (
-            <button
-              type="button"
-              className="secondary"
-              disabled={busy}
-              onClick={() => void onAction(() => api.requeueTask(task.id))}
-            >
-              重新排队
-            </button>
-          )}
-          {task.status === "failed" && (
-            <button
-              type="button"
-              className="secondary"
-              disabled={busy}
-              onClick={() => void onAction(() => api.retryTask(task.id))}
-            >
-              重试
-            </button>
-          )}
+        <div className="t-main">{projectName}</div>
+        <div className="t-meta">
+          {vmName} · {task.vmOsFamily === "windows" ? "Windows" : "Linux"}
         </div>
       </td>
+      <td>{workerName}</td>
+      <td className="t-time" title={formatDate(task.updatedAt)}>
+        {formatRelativeTime(task.updatedAt)}
+      </td>
     </tr>
+  );
+}
+
+function OverviewTab({
+  detail,
+  trace,
+  traceLoading,
+  projectName,
+  vmName,
+  workerName,
+  hasWorker,
+  busy,
+  onProject,
+  onOpenVmConsole,
+  onOpenWorker,
+  onOpenConversation,
+  onSelectTask,
+  onApprove,
+  onReject,
+  onResolveHuman,
+  onShowScreenshots,
+  onAction,
+}: {
+  detail: TaskDetail;
+  trace: TaskTraceView | null;
+  traceLoading: boolean;
+  projectName: string;
+  vmName: string;
+  workerName: string;
+  hasWorker: boolean;
+  busy: boolean;
+  onProject(): void;
+  onOpenVmConsole(): void;
+  onOpenWorker(): void;
+  onOpenConversation(): void;
+  onSelectTask(taskId: string): void;
+  onApprove(approvalId: string): void;
+  onReject(approvalId: string, summary: string): void;
+  onResolveHuman(verificationId: string): void;
+  onShowScreenshots(): void;
+  onAction: RunAction;
+}): React.JSX.Element {
+  const task = detail.task;
+  const approval = trace?.approvals.find((item) => item.status === "pending") ?? null;
+  const verification = trace?.humanVerifications.find((item) => item.status === "pending") ?? null;
+  const execution = trace?.execution ?? null;
+
+  return (
+    <>
+      {approval ? (
+        <div className="approve">
+          <strong>Worker 请求执行敏感操作</strong>
+          <p>{approval.contextSummary}</p>
+          <div className="flex wrap">
+            <span className="pill warn">{ACTION_TYPE_LABELS[approval.actionType]}</span>
+            <span className="spacer" />
+            <button
+              type="button"
+              className="primary sm"
+              disabled={busy}
+              onClick={() => onApprove(approval.id)}
+            >
+              批准
+            </button>
+            <button
+              type="button"
+              className="danger sm"
+              disabled={busy}
+              onClick={() => onReject(approval.id, approval.contextSummary)}
+            >
+              拒绝
+            </button>
+            <button type="button" className="ghost sm" onClick={onShowScreenshots}>
+              查看截图
+            </button>
+          </div>
+          <span className="xs muted">有效期至 {formatDate(approval.expiresAt)}</span>
+        </div>
+      ) : null}
+
+      {task.status === "waiting_approval" && !approval ? (
+        traceLoading ? (
+          <LoadingState label="正在读取审批请求…" />
+        ) : (
+          <div className="callout warn">
+            <span className="c-ic" aria-hidden="true">
+              <Clock />
+            </span>
+            <div>
+              <strong>等待审批</strong>
+              <p>审批请求正在同步，稍后会自动刷新。</p>
+            </div>
+          </div>
+        )
+      ) : null}
+
+      {task.status === "waiting_human" ? (
+        verification ? (
+          <div className="approve">
+            <strong>需要你完成人工步骤</strong>
+            <p>{verification.reason}</p>
+            <a
+              href={screenshotUrl(task.id, verification.screenshotId)}
+              target="_blank"
+              rel="noreferrer"
+              title="打开验证截图"
+            >
+              <img
+                className="verify-shot"
+                src={screenshotUrl(task.id, verification.screenshotId)}
+                alt="等待人工处理的虚拟机截图"
+              />
+            </a>
+            <p className="small muted">
+              二维码请用手机扫描截图；需要输入验证码或操作桌面时，请先打开实时控制台并「人工接管」。
+            </p>
+            <div className="flex wrap">
+              <button type="button" className="secondary sm" onClick={onOpenVmConsole}>
+                打开实时控制台
+              </button>
+              <button
+                type="button"
+                className="primary sm"
+                disabled={busy}
+                onClick={() => onResolveHuman(verification.id)}
+              >
+                人工已处理，恢复任务
+              </button>
+            </div>
+          </div>
+        ) : traceLoading ? (
+          <LoadingState label="正在读取人工处理请求…" />
+        ) : (
+          <div className="callout warn">
+            <span className="c-ic" aria-hidden="true">
+              <Clock />
+            </span>
+            <div>
+              <strong>等待人工处理</strong>
+              <p>请求详情正在同步，可以先打开实时控制台完成人工步骤。</p>
+            </div>
+            <button type="button" className="secondary sm" onClick={onOpenVmConsole}>
+              打开控制台
+            </button>
+          </div>
+        )
+      ) : null}
+
+      {task.latestSummary ? <p className="tasks-summary">{task.latestSummary}</p> : null}
+
+      {task.errorMessage && task.status !== "waiting_human" ? (
+        <div className="callout bad">
+          <span className="c-ic" aria-hidden="true">
+            <AlertTriangle />
+          </span>
+          <div>
+            <strong>任务没有完成</strong>
+            <p>{task.errorMessage}</p>
+          </div>
+        </div>
+      ) : null}
+
+      <dl className="kv">
+        <dt>目标</dt>
+        <dd>{task.objective}</dd>
+        <dt>项目</dt>
+        <dd>
+          <button type="button" className="link-button" onClick={onProject}>
+            {projectName}
+          </button>
+        </dd>
+        <dt>虚拟机</dt>
+        <dd>
+          {vmName} ·{" "}
+          <button type="button" className="link-button" onClick={onOpenVmConsole}>
+            打开实时控制台
+          </button>
+        </dd>
+        <dt>Worker</dt>
+        <dd>
+          {hasWorker ? (
+            <>
+              {workerName} ·{" "}
+              <button type="button" className="link-button" onClick={onOpenWorker}>
+                打开 Worker 会话
+              </button>
+            </>
+          ) : (
+            "等待认领"
+          )}
+        </dd>
+        <dt>来源会话</dt>
+        <dd>
+          <button type="button" className="link-button" onClick={onOpenConversation}>
+            打开项目会话
+          </button>
+        </dd>
+        <dt>创建 / 更新</dt>
+        <dd>
+          {formatDate(task.createdAt)} / {formatDate(task.updatedAt)}
+        </dd>
+        <dt>开始 / 结束</dt>
+        <dd>
+          {task.startedAt ? formatDate(task.startedAt) : "—"} /{" "}
+          {task.completedAt ? formatDate(task.completedAt) : "—"}
+        </dd>
+        <dt>优先级</dt>
+        <dd>
+          <PriorityEditor
+            key={task.id + ":" + task.priority}
+            task={task}
+            busy={busy}
+            onAction={onAction}
+          />
+        </dd>
+        <dt>尝试次数</dt>
+        <dd>
+          {task.attemptCount} 次
+          {task.queuePosition ? " · 队列第 " + task.queuePosition + " 位" : ""}
+        </dd>
+        {execution ? (
+          <>
+            <dt>执行步数</dt>
+            <dd>
+              {execution.stepCount} 步 · {execution.actionCount} 个动作
+            </dd>
+          </>
+        ) : null}
+      </dl>
+
+      {detail.dependencies.length > 0 ? (
+        <section className="tasks-subsection">
+          <h3>依赖任务</h3>
+          <ul className="tasks-dep-list">
+            {detail.dependencies.map((dependency) => (
+              <li key={dependency.id}>
+                <button
+                  type="button"
+                  className="link-button"
+                  onClick={() => onSelectTask(dependency.id)}
+                >
+                  {dependency.objective}
+                </button>
+                <TaskStatusPill status={dependency.status} />
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
+      {task.result !== null ? (
+        <section className="tasks-subsection">
+          <h3>任务结果</h3>
+          <pre className="tasks-json">{JSON.stringify(task.result, null, 2) ?? "—"}</pre>
+        </section>
+      ) : null}
+    </>
+  );
+}
+
+function TraceTab({
+  trace,
+  traceLoading,
+}: {
+  trace: TaskTraceView | null;
+  traceLoading: boolean;
+}): React.JSX.Element {
+  if (!trace) {
+    return traceLoading ? (
+      <LoadingState label="正在读取执行轨迹…" />
+    ) : (
+      <EmptyState
+        title="还没有执行轨迹"
+        description="任务被 Worker 认领后，执行动作会记录在这里。"
+      />
+    );
+  }
+
+  const execution = trace.execution;
+
+  return (
+    <>
+      {execution ? (
+        <dl className="kv">
+          <dt>执行窗口</dt>
+          <dd>
+            {formatDate(execution.startedAt)} → {formatDate(execution.deadlineAt)}
+          </dd>
+          <dt>步数 / 动作</dt>
+          <dd>
+            {execution.stepCount} / {execution.actionCount}
+          </dd>
+          <dt>无进展 / 重复</dt>
+          <dd>
+            {execution.noProgressStreak} / {execution.duplicateStreak}
+          </dd>
+          <dt>完成验证</dt>
+          <dd>
+            {execution.completionAttempts} 次尝试 ·{" "}
+            {execution.outcome ? EXECUTION_OUTCOME_LABELS[execution.outcome] : "进行中"}
+          </dd>
+        </dl>
+      ) : null}
+
+      <section className="tasks-subsection">
+        <h3>执行动作</h3>
+        {trace.actions.length > 0 ? (
+          <ol className="tl">
+            {trace.actions.map((action) => {
+              const stateClass = actionTimelineState(action.status);
+              return (
+                <li key={action.id} className={stateClass}>
+                  <span className="t-dot" aria-hidden="true">
+                    {action.status === "executed" ? (
+                      <Check />
+                    ) : action.status === "pending_approval" ? (
+                      <Clock />
+                    ) : (
+                      <X />
+                    )}
+                  </span>
+                  <div className="t-body">
+                    <strong>{ACTION_TYPE_LABELS[action.type]}</strong>
+                    <span>
+                      {ACTION_STATUS_LABELS[action.status]}
+                      {action.errorMessage ? " · " + action.errorMessage : ""}
+                    </span>
+                  </div>
+                  <span className="t-time">{formatFeedTime(action.createdAt)}</span>
+                </li>
+              );
+            })}
+          </ol>
+        ) : (
+          <p className="muted small">还没有执行动作。</p>
+        )}
+      </section>
+
+      {trace.approvals.length > 0 ? (
+        <section className="tasks-subsection">
+          <h3>审批记录</h3>
+          <ul className="tasks-history">
+            {trace.approvals.map((approval) => (
+              <li key={approval.id}>
+                <div>
+                  <strong>{ACTION_TYPE_LABELS[approval.actionType]}</strong>
+                  <span className="muted small">{approval.contextSummary}</span>
+                  <span className="xs muted">{formatDate(approval.requestedAt)}</span>
+                </div>
+                <span className={pillClass(APPROVAL_TONES[approval.status])}>
+                  {APPROVAL_STATUS_LABELS[approval.status]}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
+      {trace.humanVerifications.length > 0 ? (
+        <section className="tasks-subsection">
+          <h3>人工处理记录</h3>
+          <ul className="tasks-history">
+            {trace.humanVerifications.map((verification) => (
+              <li key={verification.id}>
+                <div>
+                  <strong>人工处理</strong>
+                  <span className="muted small">{verification.reason}</span>
+                  <span className="xs muted">{formatDate(verification.requestedAt)}</span>
+                </div>
+                <span className={verification.status === "pending" ? "pill warn" : "pill"}>
+                  {HUMAN_VERIFICATION_STATUS_LABELS[verification.status]}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+    </>
+  );
+}
+
+function ScreenshotsTab({
+  taskId,
+  trace,
+  traceLoading,
+}: {
+  taskId: string;
+  trace: TaskTraceView | null;
+  traceLoading: boolean;
+}): React.JSX.Element {
+  if (!trace) {
+    return traceLoading ? (
+      <LoadingState label="正在读取截图…" />
+    ) : (
+      <EmptyState
+        title="还没有截图"
+        description="Worker 开始观察桌面后，截图会出现在这里。"
+        icon={<ImageIcon aria-hidden="true" />}
+      />
+    );
+  }
+
+  if (trace.screenshots.length === 0) {
+    return (
+      <EmptyState
+        title="还没有截图"
+        description="Worker 开始观察桌面后，截图会出现在这里。"
+        icon={<ImageIcon aria-hidden="true" />}
+      />
+    );
+  }
+
+  return (
+    <>
+      <div className="shots">
+        {trace.screenshots
+          .slice()
+          .reverse()
+          .map((shot) => (
+            <a
+              key={shot.id}
+              className="shot"
+              href={screenshotUrl(taskId, shot.id)}
+              target="_blank"
+              rel="noreferrer"
+              title={
+                SCREENSHOT_KIND_LABELS[shot.kind] +
+                " · " +
+                shot.width +
+                "×" +
+                shot.height +
+                " · " +
+                formatDate(shot.capturedAt)
+              }
+            >
+              <img
+                src={screenshotUrl(taskId, shot.id)}
+                alt={SCREENSHOT_KIND_LABELS[shot.kind] + "截图"}
+                loading="lazy"
+              />
+              <span>
+                <b>{SCREENSHOT_KIND_LABELS[shot.kind]}</b>
+                {formatFeedTime(shot.capturedAt)}
+              </span>
+            </a>
+          ))}
+      </div>
+      <p className="xs muted">共 {trace.screenshots.length} 张截图，点击可在新窗口查看原图。</p>
+    </>
+  );
+}
+
+function ArtifactsTab({
+  detail,
+  busy,
+  onAction,
+}: {
+  detail: TaskDetail;
+  busy: boolean;
+  onAction: RunAction;
+}): React.JSX.Element {
+  if (detail.artifacts.length === 0) {
+    return (
+      <EmptyState
+        title="还没有产物"
+        description="任务完成并通过证据校验后，产物会出现在这里。"
+        icon={<FileText aria-hidden="true" />}
+      />
+    );
+  }
+
+  return (
+    <ul className="tasks-files">
+      {detail.artifacts.map((artifact) => (
+        <li key={artifact.id}>
+          <div className="f-main">
+            <strong>{artifact.name}</strong>
+            <code className="inline">{artifact.relativePath}</code>
+            <span className="xs muted">
+              {formatBytes(artifact.sizeBytes)} · SHA-256 {artifact.sha256.slice(0, 12)}…
+            </span>
+          </div>
+          <div className="f-ctl">
+            <span className={artifact.verifiedAt ? "pill ok" : "pill"}>
+              {artifact.verifiedAt ? "已校验" : "待校验"}
+            </span>
+            <button
+              type="button"
+              className="secondary sm"
+              disabled={busy}
+              onClick={() =>
+                void onAction(() => api.verifyTaskArtifact(detail.task.id, artifact.id))
+              }
+            >
+              {artifact.verifiedAt ? "重新校验" : "校验产物"}
+            </button>
+          </div>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function EventsTab({ events }: { events: TaskEventRecord[] }): React.JSX.Element {
+  if (events.length === 0) {
+    return <EmptyState title="还没有事件" description="任务状态变化会记录在这里。" />;
+  }
+
+  return (
+    <ul className="tasks-feed">
+      {events.map((event) => {
+        const description = describeTaskEvent(event);
+        return (
+          <li key={event.id}>
+            <span className="f-time" title={formatDate(event.createdAt)}>
+              {formatFeedTime(event.createdAt)}
+            </span>
+            <span className="f-text">
+              <strong>{TASK_EVENT_LABELS[event.type] ?? "任务事件"}</strong>
+              {description ? <span>{description}</span> : null}
+            </span>
+            <span className="pill">{taskEventCategory(event.type)}</span>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
@@ -818,17 +1614,19 @@ function PriorityEditor({
 }: {
   task: TaskBoardItem;
   busy: boolean;
-  onAction<T>(action: () => Promise<T>): Promise<T | null>;
+  onAction: RunAction;
 }): React.JSX.Element {
   const [value, setValue] = useState(task.priority);
   const editable = ["created", "waiting_resources", "waiting_vm", "queued", "blocked"].includes(
     task.status,
   );
-  if (!editable) return <span className="muted small">优先级 {task.priority}</span>;
+  if (!editable) {
+    return <span className="muted small">{task.priority}（仅排队时可调整）</span>;
+  }
   return (
     <span className="priority-editor">
       <label>
-        <span className="sr-only">任务 {task.objective} 的优先级</span>
+        <span className="sr-only">任务优先级</span>
         <input
           type="number"
           min={-100}
@@ -849,81 +1647,136 @@ function PriorityEditor({
   );
 }
 
-function HumanVerificationPanel({
-  taskId,
-  verification,
-  busy,
-  onOpenVmConsole,
-  onResolve,
-}: {
-  taskId: string;
-  verification: TaskTraceView["humanVerifications"][number] | undefined;
-  busy: boolean;
-  onOpenVmConsole(): void;
-  onResolve(verificationId: string): void;
-}): React.JSX.Element {
+function TaskStatusPill({ status }: { status: TaskStatus }): React.JSX.Element {
+  return <span className={pillClass(STATUS_TONES[status])}>{TASK_STATUS_LABELS[status]}</span>;
+}
+
+function pillClass(tone: string): string {
+  return tone ? "pill " + tone : "pill";
+}
+
+function isActiveStatus(status: TaskStatus): boolean {
+  return (ACTIVE_TASK_STATUSES as readonly TaskStatus[]).includes(status);
+}
+
+function taskInScope(status: TaskStatus, scope: TaskScope): boolean {
+  if (scope === "all") return true;
+  return TASK_SCOPE_STATUSES[scope].includes(status);
+}
+
+function taskHint(task: TaskBoardItem): string {
+  switch (task.status) {
+    case "created":
+      return task.dependencyIds.length > 0
+        ? task.dependencyIds.length + " 个依赖任务未完成"
+        : "等待入队";
+    case "waiting_resources":
+      return "等待宿主资源释放";
+    case "waiting_vm":
+      return "等待虚拟机启动";
+    case "queued":
+      return task.queuePosition ? "队列第 " + task.queuePosition + " 位" : "等待 Worker 认领";
+    case "running":
+      return task.latestSummary ?? "Worker 正在执行";
+    case "waiting_approval":
+      return "需要你确认后继续";
+    case "waiting_human":
+      return "等待你在虚拟机中完成人工步骤";
+    case "blocked":
+      return task.errorMessage ?? "执行受阻，可以重新排队";
+    case "completed":
+      return task.latestSummary ?? "任务已完成";
+    case "failed":
+      return task.errorMessage ?? "执行失败，可以重试";
+    case "cancelled":
+      return "任务已取消";
+  }
+}
+
+function actionTimelineState(status: CuaActionStatus): string {
+  if (status === "executed") return "done";
+  if (status === "pending_approval") return "now";
+  return "bad";
+}
+
+function resourcePressureTone(pressure: ResourcePressure): string {
+  if (pressure === "ok") return "ok";
+  if (pressure === "warning") return "warn";
+  return "bad";
+}
+
+function screenshotUrl(taskId: string, screenshotId: string): string {
   return (
-    <section className="subsection human-verification-panel">
-      <h4>需要人工处理</h4>
-      {verification ? (
-        <>
-          <p className="result-box">{verification.reason}</p>
-          <a
-            href={`/api/v1/tasks/${encodeURIComponent(taskId)}/screenshots/${encodeURIComponent(verification.screenshotId)}`}
-            target="_blank"
-            rel="noreferrer"
-            title="打开 Worker 看到的验证截图"
-          >
-            <img
-              className="human-verification-screenshot"
-              src={`/api/v1/tasks/${encodeURIComponent(taskId)}/screenshots/${encodeURIComponent(verification.screenshotId)}`}
-              alt="等待人工处理的 VM 截图"
-            />
-          </a>
-          <p className="muted small">
-            二维码请用手机扫描截图或打开观察栏查看实时画面。需要输入验证码或操作桌面时，请先连接实时控制台并「人工接管」。
-          </p>
-          <div className="button-row">
-            <button type="button" className="secondary" onClick={onOpenVmConsole}>
-              打开实时控制台
-            </button>
-            <button
-              type="button"
-              className="primary"
-              disabled={busy}
-              onClick={() => onResolve(verification.id)}
-            >
-              人工已处理，恢复任务
-            </button>
-          </div>
-        </>
-      ) : (
-        <p className="muted small">人工处理请求正在加载…</p>
-      )}
-    </section>
+    "/api/v1/tasks/" +
+    encodeURIComponent(taskId) +
+    "/screenshots/" +
+    encodeURIComponent(screenshotId)
   );
 }
 
-function TaskStatusBadge({ status }: { status: TaskStatus }): React.JSX.Element {
-  const icons: Record<TaskStatus, string> = {
-    created: "○",
-    waiting_resources: "◷",
-    waiting_vm: "◷",
-    queued: "→",
-    running: "▶",
-    waiting_approval: "!",
-    waiting_human: "手",
-    blocked: "!",
-    completed: "✓",
-    failed: "×",
-    cancelled: "—",
-  };
-  return (
-    <span className={`task-status ${status}`}>
-      <span aria-hidden="true">{icons[status]}</span>
-      {TASK_STATUS_LABELS[status]}
-    </span>
-  );
+function formatRelativeTime(value: string): string {
+  const time = new Date(value).getTime();
+  if (Number.isNaN(time)) return formatDate(value);
+  const delta = Date.now() - time;
+  if (delta < 45_000) return "刚刚";
+  const minutes = Math.round(delta / 60_000);
+  if (minutes < 60) return minutes + " 分钟前";
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return hours + " 小时前";
+  const days = Math.round(hours / 24);
+  if (days < 7) return days + " 天前";
+  return new Date(value).toLocaleDateString("zh-CN");
+}
+
+function formatFeedTime(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return formatDate(value);
+  return date.toLocaleString("zh-CN", {
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function isTaskStatus(value: unknown): value is TaskStatus {
+  return typeof value === "string" && (TASK_STATUSES as readonly string[]).includes(value);
+}
+
+function describeTaskEvent(event: TaskEventRecord): string {
+  const payload = event.payload;
+  if (!isRecord(payload)) return "";
+  if (event.type === "task.status_changed") {
+    const from = payload.from;
+    const to = payload.to;
+    if (isTaskStatus(from) && isTaskStatus(to)) {
+      return TASK_STATUS_LABELS[from] + " → " + TASK_STATUS_LABELS[to];
+    }
+  }
+  if (event.type === "task.priority_changed") {
+    const from = payload.from;
+    const to = payload.to;
+    if (typeof from === "number" && typeof to === "number") {
+      return "优先级 " + from + " → " + to;
+    }
+  }
+  if (event.type === "task.human_verification_requested") {
+    const reason = payload.reason;
+    if (typeof reason === "string") return reason;
+  }
+  return "";
+}
+
+function taskEventCategory(type: string): string {
+  if (type.includes("approval") || type.includes("human_verification")) return "审批";
+  if (type.includes("claim") || type.includes("worker")) return "Worker";
+  if (type.includes("artifact")) return "产物";
+  return "任务";
 }
 
 function errorMessage(error: unknown): string {

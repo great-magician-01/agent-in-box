@@ -1,0 +1,334 @@
+/* 设置：左侧分组导航 + 右侧独立滚动的分区内容。只作用在 .settings-page 内。 */
+
+body .settings-page {
+  container-type: inline-size;
+  container-name: settings;
+}
+
+/* 外层 page-body 不滚动，左右两列各自滚动。 */
+body .settings-page .page-body.set-split {
+  grid-template-columns: 200px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: 24px;
+  align-content: stretch;
+  overflow: hidden;
+  padding-bottom: 0;
+}
+
+/* ---------- 左侧导航 ---------- */
+body .settings-page .set-nav {
+  display: grid;
+  gap: 14px;
+  align-content: start;
+  min-height: 0;
+  padding: 2px 4px 16px 0;
+  overflow-y: auto;
+}
+
+body .settings-page .set-nav .group {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+body .settings-page .set-nav button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--text-2);
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+
+body .settings-page .set-nav button:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+body .settings-page .set-nav button[aria-current="page"] {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+body .settings-page .set-nav button svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--muted);
+}
+
+body .settings-page .set-nav button[aria-current="page"] svg {
+  color: var(--accent);
+}
+
+/* ---------- 右侧内容 ---------- */
+body .settings-page .set-body {
+  display: grid;
+  gap: 20px;
+  align-content: start;
+  min-width: 0;
+  min-height: 0;
+  padding: 0 4px 8px 0;
+  overflow: auto;
+}
+
+body .settings-page .set-panel {
+  display: grid;
+  gap: 20px;
+  align-content: start;
+  min-width: 0;
+}
+
+body .settings-page .set-panel > h2 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+/* 只重置本文件直接渲染的卡片；子面板内部的卡片保持自己的内边距。 */
+body .settings-page .set-panel > .card {
+  padding: 0;
+}
+
+body .settings-page .card-h {
+  flex-wrap: wrap;
+}
+
+body .settings-page .card-b.tight > .notice {
+  margin: 10px 0;
+}
+
+body .settings-page .card-b.tight > p.muted {
+  margin: 8px 0;
+}
+
+/* ---------- 设置行 ---------- */
+body .settings-page .row {
+  align-items: center;
+}
+
+body .settings-page .row-main span {
+  line-height: 1.55;
+}
+
+body .settings-page .row-ctl {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: 58%;
+}
+
+body .settings-page .row-ctl .select-control {
+  width: auto;
+  min-width: 180px;
+}
+
+body .settings-page .row-ctl .set-num {
+  width: 96px;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+body .settings-page .set-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 2px;
+  padding-top: 14px;
+}
+
+body .settings-page .set-note {
+  margin: 0;
+}
+
+/* 存储分类名比总览的「内存 / 磁盘」长，单独放宽标签列。 */
+body .settings-page .bar-row {
+  grid-template-columns: 84px minmax(0, 1fr) max-content;
+}
+
+body .settings-page .set-path {
+  min-width: 0;
+}
+
+body .settings-page .set-path code,
+body .settings-page .row-ctl code {
+  word-break: break-all;
+}
+
+/* ---------- 存储：迁移 ---------- */
+body .settings-page .set-migration {
+  display: grid;
+  gap: 12px;
+  margin-top: 12px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+body .settings-page .set-migration .input-row {
+  align-items: center;
+}
+
+body .settings-page .set-migration .input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+body .settings-page .validation-box {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  font-size: 13px;
+}
+
+body .settings-page .validation-box.ok {
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
+}
+
+body .settings-page .validation-box.bad {
+  border-color: var(--bad-border);
+  background: var(--bad-soft);
+}
+
+body .settings-page .validation-box span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+body .settings-page .set-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.55;
+  cursor: pointer;
+}
+
+body .settings-page .set-check input {
+  margin-top: 3px;
+  accent-color: var(--accent);
+}
+
+/* ---------- 更新 ---------- */
+body .settings-page .update-progress {
+  margin: 12px 0 4px;
+}
+
+body .settings-page .update-note {
+  margin: 0;
+}
+
+/* ---------- 诊断运行信息 ---------- */
+body .settings-page .set-kv {
+  margin: 0;
+}
+
+body .settings-page .set-kv dd {
+  min-width: 0;
+}
+
+body .settings-page .set-kv code {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin-bottom: 2px;
+  word-break: break-all;
+}
+
+body .settings-page .set-kv-note {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+/* ---------- 危险操作 ---------- */
+body .settings-page .danger-zone {
+  border-color: var(--bad-border);
+}
+
+body .settings-page .danger-zone .card-h h2,
+body .settings-page .danger-zone .card-h svg {
+  color: var(--bad);
+}
+
+/* ---------- 窄屏：导航横向、内容交给 page-body 滚动 ---------- */
+@container settings (max-width: 860px) {
+  body .settings-page .page-body.set-split {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    align-content: start;
+    overflow: auto;
+  }
+
+  body .settings-page .set-nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 0 0 4px;
+    overflow: visible;
+  }
+
+  body .settings-page .set-nav .group {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px;
+    align-items: center;
+  }
+
+  body .settings-page .set-nav .group + .group {
+    margin-left: 6px;
+    padding-left: 6px;
+    border-left: 1px solid var(--border);
+  }
+
+  body .settings-page .set-nav .side-label {
+    display: none;
+  }
+
+  body .settings-page .set-nav button {
+    width: auto;
+    height: 32px;
+  }
+
+  body .settings-page .set-body {
+    overflow: visible;
+    padding-right: 0;
+  }
+}
+
+@container settings (max-width: 560px) {
+  body .settings-page .row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  body .settings-page .row-ctl {
+    max-width: none;
+    justify-content: flex-start;
+  }
+
+  body .settings-page .row-ctl .select-control {
+    width: 100%;
+  }
+}

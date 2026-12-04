@@ -1,0 +1,704 @@
+/* 任务视图：列表 + 右侧详情。只作用在 .tasks-page 内，覆盖旧规则时提高特异性。 */
+
+/* 以页面自身宽度为准判断分栏是否放得下（观察栏打开时主区会变窄）。 */
+body .tasks-page {
+  container-type: inline-size;
+  container-name: tasks-page;
+}
+
+/* ---------- 工具条 ---------- */
+body .tasks-page .tasks-toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+body .tasks-page .toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+body .tasks-page .toolbar-right .select-control {
+  width: auto;
+  min-width: 148px;
+}
+
+body .tasks-page .toolbar-right .select-trigger {
+  height: 34px;
+  min-height: 34px;
+  padding: 0 9px 0 11px;
+  background: var(--surface);
+  font-size: 13px;
+}
+
+body .tasks-page .search {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+body .tasks-page .search > svg {
+  position: absolute;
+  left: 10px;
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+body .tasks-page .search .input {
+  width: 210px;
+  height: 34px;
+  padding-left: 32px;
+  background: var(--surface);
+  font-size: 13px;
+}
+
+/* ---------- 资源条 ---------- */
+body .tasks-page .tasks-resbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 13px;
+}
+
+body .tasks-page .tasks-resbar strong {
+  color: var(--text-2);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+body .tasks-page .tasks-resbar .rb-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+body .tasks-page .tasks-resbar .rb-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border);
+}
+
+body .tasks-page .tasks-resbar .rb-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-basis: 100%;
+  color: var(--warn);
+}
+
+/* ---------- 分栏：列表滚动，详情固定 ---------- */
+body .tasks-page .page-body.split.mid {
+  grid-template-columns: minmax(0, 1fr) 360px;
+  grid-template-rows: minmax(0, 1fr);
+  align-content: stretch;
+  overflow: hidden;
+  padding-bottom: 0;
+}
+
+body .tasks-page .tasks-list {
+  border-radius: var(--r-lg);
+}
+
+body .tasks-page .page-body.tasks-loading {
+  align-content: center;
+  justify-items: center;
+}
+
+body .tasks-page .page-body.tasks-empty-body {
+  align-content: center;
+}
+
+body .tasks-page .tasks-empty-body .card {
+  width: 100%;
+}
+
+/* ---------- 任务表 ---------- */
+body .tasks-page .tbl-wrap.card {
+  padding: 0;
+  overflow: auto;
+}
+
+body .tasks-page .tasks-tbl {
+  width: 100%;
+  min-width: 520px;
+}
+
+body .tasks-page .tasks-tbl thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 10px 14px;
+  background: var(--surface);
+}
+
+body .tasks-page .tasks-tbl th:first-child {
+  width: 90px;
+}
+
+body .tasks-page .tasks-tbl th:nth-child(3) {
+  width: 152px;
+}
+
+body .tasks-page .tasks-tbl th:nth-child(4) {
+  width: 104px;
+}
+
+body .tasks-page .tasks-tbl th:nth-child(5) {
+  width: 92px;
+}
+
+body .tasks-page .tasks-tbl td {
+  padding: 12px 14px;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+body .tasks-page .tasks-tbl td:first-child,
+body .tasks-page .tasks-tbl td:nth-child(4),
+body .tasks-page .tasks-tbl td:nth-child(5) {
+  white-space: nowrap;
+}
+
+body .tasks-page .tasks-tbl tbody tr.selected:hover {
+  background: var(--accent-soft);
+}
+
+body .tasks-page .task-title {
+  display: -webkit-box;
+  width: 100%;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  line-height: 1.45;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+body .tasks-page .task-title:hover {
+  color: var(--accent-text);
+}
+
+body .tasks-page .tasks-tbl .task-hint {
+  display: -webkit-box;
+  margin-top: 3px;
+  overflow: hidden;
+  font-size: 12.5px;
+  line-height: 1.45;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+body .tasks-page .tasks-tbl .t-meta {
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+body .tasks-page .tasks-no-match {
+  margin-top: 12px;
+}
+
+/* ---------- 详情卡片 ---------- */
+body .tasks-page .detail.card {
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}
+
+body .tasks-page .detail-head {
+  display: grid;
+  gap: 10px;
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+
+body .tasks-page .detail-head .d-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+body .tasks-page .detail-head h2 {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+body .tasks-page .detail .tabs {
+  flex: none;
+  padding: 0 10px;
+}
+
+body .tasks-page .detail .tabs .tab {
+  height: 36px;
+  padding: 0 9px;
+  font-size: 13px;
+}
+
+body .tasks-page .detail-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: grid;
+  gap: 14px;
+  align-content: start;
+  padding: 14px 18px 18px;
+}
+
+/* ---------- 审批 / 人工处理 ---------- */
+body .tasks-page .approve {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--warn-border);
+  border-radius: 12px;
+  background: var(--warn-soft);
+}
+
+body .tasks-page .approve strong {
+  display: block;
+  font-weight: 650;
+  color: var(--text);
+}
+
+body .tasks-page .approve p {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+body .tasks-page .approve .flex {
+  gap: 6px;
+}
+
+body .tasks-page .approve .spacer {
+  min-width: 4px;
+}
+
+body .tasks-page .verify-shot {
+  display: block;
+  width: 100%;
+  max-height: 220px;
+  object-fit: contain;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+body .tasks-page .detail-body .callout p {
+  margin: 2px 0 0;
+}
+
+/* ---------- 键值 / 摘要 / 代码 ---------- */
+body .tasks-page .detail-body .kv {
+  margin: 0;
+  gap: 8px 16px;
+  font-size: 13px;
+}
+
+body .tasks-page .detail-body .kv dt {
+  color: var(--muted);
+}
+
+body .tasks-page .detail-body .kv dd {
+  color: var(--text-2);
+}
+
+body .tasks-page .tasks-summary {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+body .tasks-page .tasks-json {
+  margin: 0;
+  max-height: 260px;
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+body .tasks-page .tasks-subsection {
+  display: grid;
+  gap: 8px;
+}
+
+body .tasks-page .tasks-subsection h3 {
+  margin: 2px 0 0;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+/* ---------- 优先级 ---------- */
+body .tasks-page .priority-editor {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+body .tasks-page .priority-editor input {
+  width: 5.4rem;
+  height: 30px;
+  padding: 0 8px;
+  font-size: 13px;
+}
+
+/* ---------- 依赖 / 文件 / 事件 / 截图 ---------- */
+body .tasks-page .tasks-dep-list {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+body .tasks-page .tasks-dep-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+body .tasks-page .tasks-dep-list li:last-child {
+  border-bottom: 0;
+}
+
+body .tasks-page .tasks-dep-list .link-button {
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+body .tasks-page .detail-body .tl li.bad .t-dot {
+  background: var(--bad-soft);
+  border-color: var(--bad-border);
+  color: var(--bad);
+}
+
+body .tasks-page .detail-body .tl li.bad .t-dot svg {
+  width: 12px;
+  height: 12px;
+  stroke-width: 2.6;
+}
+
+body .tasks-page .detail-body .tl .t-body span {
+  display: block;
+  margin-top: 1px;
+  overflow-wrap: anywhere;
+}
+
+body .tasks-page .tasks-history {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+body .tasks-page .tasks-history li {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+body .tasks-page .tasks-history li:last-child {
+  border-bottom: 0;
+}
+
+body .tasks-page .tasks-history li > div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+body .tasks-page .tasks-history strong {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+body .tasks-page .shots {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+body .tasks-page .shot {
+  position: relative;
+  display: block;
+  aspect-ratio: 16 / 10;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+
+body .tasks-page .shot img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+body .tasks-page .shot span {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.65));
+  color: #fff;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+body .tasks-page .shot span b {
+  font-weight: 600;
+}
+
+body .tasks-page .tasks-files {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+body .tasks-page .tasks-files li {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+body .tasks-page .tasks-files li:last-child {
+  border-bottom: 0;
+}
+
+body .tasks-page .tasks-files .f-main {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+body .tasks-page .tasks-files .f-main strong {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+body .tasks-page .tasks-files .f-main code {
+  justify-self: start;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+body .tasks-page .tasks-files .f-ctl {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+body .tasks-page .tasks-feed {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+body .tasks-page .tasks-feed li {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: start;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+
+body .tasks-page .tasks-feed li:last-child {
+  border-bottom: 0;
+}
+
+body .tasks-page .tasks-feed .f-time {
+  padding-top: 1px;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+body .tasks-page .tasks-feed .f-text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+body .tasks-page .tasks-feed .f-text strong {
+  font-weight: 600;
+}
+
+body .tasks-page .tasks-feed .f-text span {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- 新建任务对话框 ---------- */
+body .tasks-page .task-create-dlg {
+  width: min(600px, 100%);
+}
+
+body .tasks-page .task-create-dlg .dlg-body {
+  gap: 12px;
+}
+
+body .tasks-page .task-create-dlg textarea {
+  min-height: 96px;
+}
+
+body .tasks-page .field-help {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.55;
+}
+
+body .tasks-page .tasks-confirm-target {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+}
+
+/* ---------- 窄屏：上下排列，页面内滚动 ---------- */
+@container tasks-page (max-width: 920px) {
+  body .tasks-page .page-body.split.mid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+    align-content: start;
+    overflow: auto;
+    padding-bottom: 8px;
+  }
+
+  body .tasks-page .tasks-list {
+    overflow: visible;
+  }
+
+  body .tasks-page .detail.card {
+    min-height: 420px;
+  }
+}
+
+@media (max-width: 1120px) {
+  body .tasks-page .page-body.split.mid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+    align-content: start;
+    overflow: auto;
+    padding-bottom: 8px;
+  }
+
+  body .tasks-page .tasks-list {
+    overflow: visible;
+  }
+
+  body .tasks-page .detail.card {
+    min-height: 420px;
+  }
+}
+
+@media (max-width: 720px) {
+  body .tasks-page .tbl-wrap.card {
+    overflow-x: auto;
+  }
+
+  body .tasks-page .tasks-tbl {
+    min-width: 560px;
+  }
+
+  body .tasks-page .toolbar-right {
+    width: 100%;
+  }
+
+  body .tasks-page .toolbar-right .select-control {
+    flex: 1 1 140px;
+    min-width: 0;
+  }
+
+  body .tasks-page .search {
+    flex: 1 1 180px;
+  }
+
+  body .tasks-page .search .input {
+    width: 100%;
+  }
+
+  body .tasks-page .shots {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  body .tasks-page .task-create-dlg .cols-2 {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+}

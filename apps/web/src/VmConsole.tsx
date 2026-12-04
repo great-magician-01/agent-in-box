@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import RFB from "@novnc/novnc/lib/rfb.js";
 import type { VmConsoleSession } from "@agent-in-box/protocol";
+import { Keyboard, Monitor, RefreshCw, X } from "lucide-react";
 import { api, ApiRequestError } from "./api";
 
 interface VmConsoleProps {
@@ -119,46 +120,79 @@ export function VmConsole({ session, vmName, onClose, onReconnect }: VmConsolePr
     onClose();
   }
 
+  const stateLabel =
+    state === "connected"
+      ? viewOnly
+        ? "只读观察中"
+        : "人工控制中"
+      : state === "connecting"
+        ? "连接中"
+        : state === "error"
+          ? "连接已保护性断开"
+          : "已断开";
+  const stateTone =
+    state === "connected"
+      ? "ok"
+      : state === "error"
+        ? "bad"
+        : state === "disconnected"
+          ? ""
+          : "warn";
+  const stateDot =
+    state === "connected"
+      ? "ok"
+      : state === "error"
+        ? "bad"
+        : state === "disconnected"
+          ? ""
+          : "warn";
+
   return (
-    <div className="novnc-console" aria-label={`${vmName} 实时控制台`}>
-      <div className="console-toolbar">
-        <div>
-          <strong>{desktopName || `${vmName} · noVNC`}</strong>
-          <span className={`console-state ${state}`} role="status">
-            {state === "connected"
-              ? viewOnly
-                ? "只读观察中"
-                : "人工控制中"
-              : state === "connecting"
-                ? "连接中"
-                : state === "error"
-                  ? "连接已保护性断开"
-                  : "已断开"}
+    <div className="novnc-console vm-console" aria-label={`${vmName} 实时控制台`}>
+      <div className="console-toolbar vm-console-toolbar">
+        <div className="vm-console-title">
+          <span className="vm-console-ic" aria-hidden="true">
+            <Monitor />
           </span>
+          <div>
+            <strong>{desktopName || `${vmName} · noVNC`}</strong>
+            <span
+              className={
+                stateTone ? `pill ${stateTone} vm-console-status` : "pill vm-console-status"
+              }
+              role="status"
+            >
+              <span className={stateDot ? `dot ${stateDot}` : "dot"} aria-hidden="true" />
+              {stateLabel}
+            </span>
+          </div>
         </div>
-        <div className="action-row">
+        <div className="action-row vm-console-actions">
           {!viewOnly && (
             <button
               type="button"
-              className="secondary"
+              className="secondary sm"
               onClick={() => rfbRef.current?.sendCtrlAltDel()}
               disabled={state !== "connected"}
             >
+              <Keyboard aria-hidden="true" />
               Ctrl+Alt+Del
             </button>
           )}
           {state !== "connected" && state !== "connecting" && (
-            <button type="button" className="secondary" onClick={onReconnect}>
+            <button type="button" className="secondary sm" onClick={onReconnect}>
+              <RefreshCw aria-hidden="true" />
               重新连接
             </button>
           )}
-          <button type="button" className="secondary" onClick={() => void close()}>
+          <button type="button" className="secondary sm" onClick={() => void close()}>
+            <X aria-hidden="true" />
             {viewOnly ? "关闭观察" : "关闭并释放 Lease"}
           </button>
         </div>
       </div>
-      <p className="muted small console-message">{message}</p>
-      <div className="novnc-screen" ref={screenRef} tabIndex={-1} />
+      <p className="muted small console-message vm-console-message">{message}</p>
+      <div className="novnc-screen vm-console-screen" ref={screenRef} tabIndex={-1} />
     </div>
   );
 }

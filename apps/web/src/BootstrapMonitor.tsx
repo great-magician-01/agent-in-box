@@ -160,6 +160,9 @@ export function BootstrapMonitor({
       : typeof state.progress.message === "string"
         ? state.progress.message
         : null;
+  // On the session view the welcome checklist owns the page's single primary
+  // action, so the banner stays a status surface with secondary actions.
+  const actionClass = showNotStarted ? "secondary" : "primary";
   const message = localError ?? state.error?.message;
   const currentStep = needsVirtualization
     ? 0
@@ -275,19 +278,29 @@ export function BootstrapMonitor({
       <div className="bootstrap-footer">
         <div className="bootstrap-actions">
           {state.status === "not_started" && (
-            <button type="button" className="primary" onClick={() => void start()} disabled={busy}>
+            <button
+              type="button"
+              className={actionClass}
+              onClick={() => void start()}
+              disabled={busy}
+            >
               {busy ? "正在启动…" : "一键准备默认 VM"}
             </button>
           )}
           {canRetry && !needsModel && (
-            <button type="button" className="primary" onClick={() => void start()} disabled={busy}>
+            <button
+              type="button"
+              className={actionClass}
+              onClick={() => void start()}
+              disabled={busy}
+            >
               {busy ? "正在处理…" : needsVirtualization ? "我已处理，重新检查" : "从此步骤重试"}
             </button>
           )}
           {needsModel && (
             <button
               type="button"
-              className="primary"
+              className={actionClass}
               onClick={() => {
                 window.location.hash = "#/settings/models";
               }}

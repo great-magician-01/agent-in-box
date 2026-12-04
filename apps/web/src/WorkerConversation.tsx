@@ -1,10 +1,18 @@
 /* eslint-disable react-hooks/set-state-in-effect -- worker snapshots refresh from server events */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowDown, Send, Square } from "lucide-react";
+import { ArrowDown, MessageSquare, PlugZap, Send, Square } from "lucide-react";
 import type { ConversationMessageRecord, WorkerView } from "@agent-in-box/protocol";
 import { api, subscribeTaskEvents } from "./api";
 import { MarkdownContent } from "./MarkdownContent";
 import { useConversationScroll } from "./useConversationScroll";
+import {
+  ConfirmDialog,
+  EmptyState,
+  ErrorState,
+  LoadingState,
+  MoreMenu,
+  type MoreMenuItem,
+} from "./ui";
 
 interface WorkerConversationProps {
   workerId: string | null;
@@ -24,6 +32,7 @@ export function WorkerConversation({
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmAbort, setConfirmAbort] = useState(false);
   const contextEpoch = useRef(0);
   const loadRequest = useRef(0);
   const operationEpoch = useRef(0);
@@ -64,6 +73,7 @@ export function WorkerConversation({
     setText("");
     setBusy(false);
     setError(null);
+    setConfirmAbort(false);
     return () => {
       if (contextEpoch.current !== epoch) return;
       contextEpoch.current += 1;
@@ -141,6 +151,8 @@ export function WorkerConversation({
 
   const running = worker?.worker.status === "running";
   const connected = worker?.runtime.connected === true;
+  const loading = worker === null && error === null;
+  const loadFailed = worker === null && error !== null;
   const lastMessage = messages.at(-1);
   const {
     scrollRef: conversationRef,
@@ -152,12 +164,40 @@ export function WorkerConversation({
     workerId,
   );
 
+  const abortItems: MoreMenuItem[] = [
+    {
+      id: "abort",
+      label: "停止当前执行",
+      description: "Worker 会停在当前任务",
+      icon: Square,
+      danger: true,
+      disabled: busy,
+      onSelect: () => setConfirmAbort(true),
+    },
+  ];
+
   if (!workerId) {
-    return <p className="muted small">选择一个会话查看执行详情。</p>;
+    return (
+      <div className="conv worker-conversation">
+        <div className="chat">
+          <div className="chat-scroll">
+            <div className="chat-col">
+              <div className="chat-state">
+                <EmptyState
+                  icon={<MessageSquare />}
+                  title="还没有选择会话"
+                  description="从左侧选择一个会话查看执行详情。"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   const composer = (
-    <div className="chat-composer">
+    <div className={connected ? "composer" : "composer disabled"}>
       <textarea
         aria-label="消息"
         rows={compact ? 2 : 3}
@@ -170,85 +210,139 @@ export function WorkerConversation({
             if (!busy && connected && text.trim()) void submit();
           }
         }}
-        placeholder={running ? "补充要求，发送后立即指导当前任务" : "描述要在 VM 桌面完成的任务"}
+        placeholder={
+          !connected
+            ? "执行环境连接后即可发送消息"
+            : running
+              ? "补充要求，发送后立即指导当前任务"
+              : "描述要在 VM 桌面完成的任务"
+        }
         disabled={busy || !connected}
       />
-      <div className="composer-toolbar">
+      <div className="composer-bar">
+        <span className="spacer" />
         <span className="composer-hint">Enter 发送 · Shift + Enter 换行</span>
-        <div className="composer-actions">
-          {running && (
-            <button
-              type="button"
-              className="secondary"
-              disabled={busy}
-              onClick={() => void abort()}
-            >
-              <Square aria-hidden="true" />
-              停止
-            </button>
-          )}
-          <button
-            type="button"
-            className="primary composer-send"
-            disabled={busy || !connected || !text.trim()}
-            onClick={() => void submit()}
-          >
-            <Send aria-hidden="true" />
-            发送
-          </button>
-        </div>
+        {running ? <MoreMenu items={abortItems} label="执行操作" /> : null}
+        <button
+          type="button"
+          className="send"
+          aria-label="发送"
+          title="发送"
+          disabled={busy || !connected || !text.trim()}
+          onClick={() => void submit()}
+        >
+          <Send aria-hidden="true" />
+        </button>
       </div>
     </div>
   );
 
   return (
-    <div className={`conversation-page worker-conversation${compact ? " compact" : ""}`}>
-      <div className="conversation-body">
-        <div className="conversation-scroll" ref={conversationRef} onScroll={onScroll}>
-          <div className="conversation-column">
-            {running && (
-              <p className="conversation-running" role="status">
-                <span className="workspace-dot running" aria-hidden="true" />
-                正在执行任务
-              </p>
-            )}
-            {!connected && worker && <p className="muted">执行环境尚未连接，暂时无法发送消息。</p>}
-            {error && (
-              <div className="notice" role="alert">
-                {error}
-              </div>
-            )}
-            <div className="worker-messages">
-              {messages.length === 0 ? (
-                <div className="worker-empty">
-                  <h2>准备开始</h2>
-                  <p className="muted">在下方描述任务，Agent 会在项目绑定的虚拟机中执行。</p>
+    <div className={`conv worker-conversation${compact ? " compact" : ""}`}>
+      <div className="chat">
+        <div className="chat-body">
+          <div className="chat-scroll" ref={conversationRef} onScroll={onScroll} data-scroll>
+            <div className="chat-col">
+              {loading ? (
+                <div className="chat-state">
+                  <LoadingState label="正在读取会话…" />
+                </div>
+              ) : loadFailed ? (
+                <div className="chat-state">
+                  <ErrorState message={error ?? ""} onRetry={() => void load()} />
                 </div>
               ) : (
-                messages.map((message) => (
-                  <article
-                    key={message.id}
-                    className={`chat-message ${message.role}`}
-                    aria-label={message.role === "user" ? "你的消息" : "Agent 的回答"}
-                  >
-                    {message.role !== "user" && <span className="chat-role">Agent</span>}
-                    <MarkdownContent content={message.content} />
-                  </article>
-                ))
+                <>
+                  {running ? (
+                    <p className="conv-status" role="status">
+                      <span className="dot run" aria-hidden="true" />
+                      正在执行任务
+                    </p>
+                  ) : null}
+                  {!connected ? (
+                    <div className="callout warn">
+                      <span className="c-ic" aria-hidden="true">
+                        <PlugZap />
+                      </span>
+                      <div>
+                        <strong>执行环境尚未连接</strong>
+                        <p>暂时无法发送消息，正在等待 Worker 接入。</p>
+                      </div>
+                    </div>
+                  ) : null}
+                  {messages.length === 0 ? (
+                    connected ? (
+                      <div className="chat-state">
+                        <EmptyState
+                          icon={<MessageSquare />}
+                          title="准备开始"
+                          description="在下方描述任务，Agent 会在项目绑定的虚拟机中执行。"
+                        />
+                      </div>
+                    ) : null
+                  ) : (
+                    messages.map((message) => {
+                      const fromWorker = message.role === "assistant";
+                      return (
+                        <article
+                          key={message.id}
+                          className={fromWorker ? "msg assistant" : "msg user"}
+                          aria-label={fromWorker ? "Agent 的回答" : "你的消息"}
+                        >
+                          <span className="who">
+                            {fromWorker ? "Agent" : "你"} · {formatClock(message.createdAt)}
+                          </span>
+                          <div className="bubble">
+                            <MarkdownContent content={message.content} />
+                          </div>
+                        </article>
+                      );
+                    })
+                  )}
+                </>
               )}
             </div>
           </div>
+          {showJump ? (
+            <button type="button" className="jump-latest" onClick={jumpToLatest}>
+              <ArrowDown aria-hidden="true" />
+              回到最新
+            </button>
+          ) : null}
         </div>
-        {showJump && (
-          <button type="button" className="jump-latest" onClick={jumpToLatest}>
-            <ArrowDown aria-hidden="true" />
-            回到最新
-          </button>
-        )}
+        {error && worker ? (
+          <div className="notice chat-notice" role="alert">
+            {error}
+          </div>
+        ) : null}
+        <div className="composer-wrap">
+          {composer}
+          {!connected && worker ? (
+            <p className="composer-note">执行环境连接后即可发送消息。</p>
+          ) : null}
+        </div>
       </div>
-      <div className="conversation-composer">{composer}</div>
+      <ConfirmDialog
+        open={confirmAbort}
+        title="停止当前执行？"
+        description="Worker 会停在当前任务，已产生的消息与产物会保留。"
+        confirmLabel="停止执行"
+        danger
+        busy={busy}
+        onConfirm={() => {
+          setConfirmAbort(false);
+          void abort();
+        }}
+        onCancel={() => setConfirmAbort(false)}
+      />
     </div>
   );
+}
+
+function formatClock(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
 function errorMessage(error: unknown): string {

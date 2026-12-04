@@ -1,4 +1,5 @@
 import type { HostCheck, HostInspectionReport } from "@agent-in-box/protocol";
+import { AlertTriangle } from "lucide-react";
 
 export function VmSetupGuidance({
   host,
@@ -11,22 +12,29 @@ export function VmSetupGuidance({
   const needsVirtualization = virtualizationCheck?.status === "error";
 
   return (
-    <div className="vm-action-guide">
-      <div>
-        <strong>按顺序处理后，再点击“重新检查”</strong>
-        <p className="muted small">
-          虚拟机依赖电脑的系统能力。需要管理员授权或重启时，应用无法替你跳过这些系统步骤。
-        </p>
+    <div className="vm-guide">
+      <div className="vm-guide-head">
+        <span className="vm-guide-ic" aria-hidden="true">
+          <AlertTriangle />
+        </span>
+        <div>
+          <strong>按顺序处理后，再点击“重新检查”</strong>
+          <p className="muted small">
+            虚拟机依赖电脑的系统能力。需要管理员授权或重启时，应用无法替你跳过这些系统步骤。
+          </p>
+        </div>
       </div>
       {!host ? (
         <p className="muted small">正在读取这台电脑的具体检查结果…</p>
       ) : (
         <>
           {failingChecks.length > 0 && (
-            <ul className="vm-host-issues">
+            <ul className="vm-guide-issues">
               {failingChecks.map((check) => (
                 <li key={check.id}>
-                  <span aria-hidden="true">!</span>
+                  <span className="vm-guide-issue-ic" aria-hidden="true">
+                    !
+                  </span>
                   <div>
                     <strong>{CHECK_LABELS[check.id] ?? "运行条件"}</strong>
                     <p>{check.message}</p>
@@ -37,12 +45,12 @@ export function VmSetupGuidance({
             </ul>
           )}
           {isWsl ? (
-            <div className="vm-system-note">
+            <div className="vm-guide-note">
               当前服务运行在 WSL2 中，这里的检测结果不能替代 Windows 宿主机检查。请启动 Windows
               桌面版 Agent-in-Box，再执行自动准备。
             </div>
           ) : needsVirtualization && host.platform === "win32" ? (
-            <ol className="vm-recovery-steps">
+            <ol className="vm-guide-steps">
               <li>
                 <span>1</span>
                 <div>
@@ -71,7 +79,7 @@ export function VmSetupGuidance({
               </li>
             </ol>
           ) : needsVirtualization && host.platform === "linux" ? (
-            <ol className="vm-recovery-steps">
+            <ol className="vm-guide-steps">
               <li>
                 <span>1</span>
                 <div>

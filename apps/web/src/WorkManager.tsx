@@ -8,12 +8,9 @@ import type {
   TaskStreamState,
 } from "@agent-in-box/protocol";
 import { api, subscribeTaskEvents } from "./api";
-import { FileInboxPanel } from "./FileInboxPanel";
-import { ProjectBackupPanel } from "./ProjectBackupPanel";
-import { ProjectManager } from "./ProjectManager";
+import { ProjectManager, type ProjectTab } from "./ProjectManager";
 import { RouterPanel } from "./RouterPanel";
 import { TaskBoard } from "./TaskBoard";
-import { WorkerPanel } from "./WorkerPanel";
 import { WorkerRegistryPanel } from "./WorkerRegistryPanel";
 
 export type WorkView = "session" | "projects" | "tasks" | "archive";
@@ -28,13 +25,6 @@ interface WorkManagerProps {
   onProjectSelected(projectId: string): void;
   onNavigate?(view: "tasks" | "archive" | "settings"): void;
 }
-
-const VIEW_TITLES: Record<WorkView, string> = {
-  session: "主会话",
-  projects: "项目",
-  tasks: "任务看板",
-  archive: "归档",
-};
 
 export function WorkManager({
   view,
@@ -58,7 +48,9 @@ export function WorkManager({
   const [revision, setRevision] = useState(0);
   const [focusedConversationId, setFocusedConversationId] = useState<string | null>(null);
   const [focusedWorkerId, setFocusedWorkerId] = useState<string | null>(null);
+  const [projectTab, setProjectTab] = useState<ProjectTab>("overview");
   const selectedProjectRef = useRef<string | null>(null);
+  const handledWorkerFocusRef = useRef<string | null>(null);
   const inFlightRef = useRef(false);
   const queuedRefreshRef = useRef(false);
 
@@ -109,6 +101,7 @@ export function WorkManager({
     selectedProjectRef.current = focusProjectId;
     setSelectedProjectId(focusProjectId);
     setProjectDetail(null);
+    setProjectTab("overview");
   }, [focusProjectId, projects]);
 
   useEffect(() => {
@@ -180,12 +173,19 @@ export function WorkManager({
 
   const selectedDetail = projectDetail?.project.id === selectedProjectId ? projectDetail : null;
 
+  // Opening a conversation or a Worker switches the project detail to the
+  // tab that owns it before scrolling, so the anchor always exists.
   useEffect(() => {
-    if (!selectedDetail || !focusedConversationId) return;
+    if (view !== "projects" || !selectedDetail || !focusedConversationId) return;
+    if (projectTab !== "sessions") {
+      setProjectTab("sessions");
+      return;
+    }
     document
-      .getElementById(`conversation-${focusedConversationId}`)
+      .getElementById("conversation-" + focusedConversationId)
       ?.scrollIntoView({ behavior: "smooth", block: "center" });
-  }, [selectedDetail, focusedConversationId]);
+    setFocusedConversationId(null);
+  }, [view, selectedDetail, focusedConversationId, projectTab]);
 
   const openConversation = useCallback((projectId: string, conversationId: string) => {
     const changed = selectedProjectRef.current !== projectId;
@@ -205,15 +205,28 @@ export function WorkManager({
       selectedProjectRef.current = projectId;
       setSelectedProjectId(projectId);
       if (changed) setProjectDetail(null);
+      handledWorkerFocusRef.current = null;
       setFocusedWorkerId(workerId);
     },
     [onOpenWorker],
   );
 
+  const clearWorkerFocus = useCallback(() => setFocusedWorkerId(null), []);
+
   useEffect(() => {
-    if (!focusedWorkerId || !selectedDetail) return;
-    document.getElementById("worker-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
-  }, [focusedWorkerId, selectedDetail]);
+    if (view !== "projects" || !focusedWorkerId || !selectedDetail) return;
+    if (handledWorkerFocusRef.current === focusedWorkerId) return;
+    if (projectTab !== "sessions") {
+      setProjectTab("sessions");
+      return;
+    }
+    const panel = document.getElementById("worker-panel");
+    panel?.scrollIntoView({ behavior: "smooth", block: "start" });
+    handledWorkerFocusRef.current = focusedWorkerId;
+    // An archived project has no Worker panel; clear the request instead of
+    // leaving it pending forever.
+    if (!panel) clearWorkerFocus();
+  }, [view, focusedWorkerId, selectedDetail, projectTab, clearWorkerFocus]);
 
   if (view === "session") {
     return (
@@ -225,33 +238,23 @@ export function WorkManager({
     );
   }
 
-  const title = VIEW_TITLES[view];
+  const showStreamChrome = view !== "projects";
+  const streamNotice =
+    streamState !== "live" ? (
+      <p className="muted small work-stream" aria-live="polite">
+        正在更新连接…
+      </p>
+    ) : null;
+
   return (
-    <section className="panel work-manager" aria-label={title}>
-      {(streamState !== "live" || (onNavigate && (view === "tasks" || view === "archive"))) && (
-        <div className="panel-heading work-manager-toolbar">
-          <span className="muted small">{streamState !== "live" ? "正在更新连接" : ""}</span>
-          <div className="panel-heading-actions">
-            {onNavigate && (view === "tasks" || view === "archive") && (
-              <button
-                type="button"
-                className="secondary"
-                onClick={() => onNavigate(view === "tasks" ? "archive" : "tasks")}
-              >
-                {view === "tasks" ? "已归档" : "返回任务"}
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-      {error && (
-        <div className="notice" role="alert">
+    <div className="work-manager">
+      {showStreamChrome ? streamNotice : null}
+      {showStreamChrome && error ? (
+        <div className="notice work-error" role="alert">
           {error}
         </div>
-      )}
-      {loading && !board ? (
-        <p className="muted">正在读取项目与任务快照…</p>
-      ) : view === "archive" ? (
+      ) : null}
+      {view === "archive" ? (
         <WorkerRegistryPanel revision={revision} onChanged={() => load(true)} />
       ) : view === "tasks" ? (
         <TaskBoard
@@ -268,34 +271,28 @@ export function WorkManager({
           onChanged={() => load(true)}
         />
       ) : (
-        <>
-          <ProjectManager
-            projects={projects}
-            vms={board?.vms ?? []}
-            detail={selectedDetail}
-            selectedProjectId={selectedProjectId}
-            onSelect={selectProjectDetail}
-            onChanged={() => load(true)}
-          />
-          {selectedDetail && selectedDetail.project.archivedAt === null && (
-            <>
-              <FileInboxPanel projectId={selectedDetail.project.id} revision={revision} />
-              <ProjectBackupPanel
-                project={selectedDetail}
-                revision={revision}
-                onChanged={() => load(true)}
-              />
-              <WorkerPanel
-                project={selectedDetail}
-                revision={revision}
-                focusWorkerId={focusedWorkerId}
-                onChanged={() => load(true)}
-              />
-            </>
-          )}
-        </>
+        <ProjectManager
+          projects={projects}
+          vms={board?.vms ?? []}
+          tasks={board?.tasks ?? []}
+          detail={selectedDetail}
+          selectedProjectId={selectedProjectId}
+          selectedTab={projectTab}
+          loading={loading}
+          updating={streamState !== "live"}
+          error={error}
+          revision={revision}
+          onSelect={selectProjectDetail}
+          onSelectTab={setProjectTab}
+          onChanged={() => load(true)}
+          onRetry={() => void load(true)}
+          onOpenTask={(taskId) => selectTask(taskId)}
+          {...(onOpenVmConsole ? { onOpenVmConsole } : {})}
+          onWorkerFocusApplied={clearWorkerFocus}
+          focusWorkerId={focusedWorkerId}
+        />
       )}
-    </section>
+    </div>
   );
 }
 

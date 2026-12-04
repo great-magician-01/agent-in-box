@@ -1,0 +1,535 @@
+/* ============================================================
+   登录 / 首次引导
+   ============================================================ */
+
+/* ---------- 登录 ---------- */
+body .auth {
+  display: grid;
+  gap: 18px;
+  width: min(420px, 100%);
+}
+
+body .card.auth-card {
+  display: grid;
+  gap: 18px;
+  padding: 28px;
+}
+
+body .auth .auth-brand,
+body .onb .auth-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 650;
+}
+
+body .auth .auth-brand .auth-logo,
+body .onb .auth-brand .auth-logo {
+  width: 28px;
+  height: 28px;
+  flex: none;
+}
+
+body .auth-card h1 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+body .card.auth-card > p.auth-sub {
+  margin: -10px 0 0;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+body .auth-card .notice {
+  margin-bottom: 0;
+}
+
+body .auth-form {
+  display: grid;
+  gap: 14px;
+}
+
+body .auth-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: -6px;
+  color: var(--bad);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+body .auth-error svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin-top: 2px;
+}
+
+body .auth-hint {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+body .auth-hint > div {
+  min-width: 0;
+}
+
+body .auth-hint .hint-ic {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  color: var(--muted);
+}
+
+body .auth-hint p {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+body .auth-hint .auth-path {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  flex-wrap: wrap;
+}
+
+body .auth-hint .auth-path code {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+body .auth-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  font-size: 13px;
+}
+
+body .auth-copy svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+body .auth-foot {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+/* ---------- 首次引导 ---------- */
+body .onb {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 20px;
+  width: min(980px, 100%);
+  height: calc(100dvh - 48px);
+  max-height: calc(100dvh - 48px);
+  min-height: 0;
+}
+
+body .onb-top {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  flex: none;
+}
+
+body .onb .stepper {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+body .onb .step {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: auto;
+  min-height: 0;
+  padding: 4px 12px 4px 4px;
+  border: 1px solid transparent;
+  border-radius: var(--r-full);
+  background: none;
+  box-shadow: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+body .onb button.step:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+
+body .onb .step:disabled {
+  opacity: 1;
+  cursor: default;
+}
+
+body .onb .step.done {
+  color: var(--text-2);
+}
+
+body .onb .step.now {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+
+body .onb .step.auto {
+  padding-right: 4px;
+  color: var(--muted);
+  cursor: default;
+}
+
+body .onb .step-dot {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--surface-3);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+  flex: none;
+}
+
+body .onb .step-dot svg {
+  width: 13px;
+  height: 13px;
+  stroke-width: 2.6;
+}
+
+body .onb .step.done .step-dot {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+body .onb .step.now .step-dot {
+  background: var(--accent);
+  color: #fff;
+}
+
+body .onb .step.auto .step-dot {
+  border: 1px dashed var(--border-strong);
+  background: var(--surface-2);
+}
+
+body .onb .step-line {
+  flex: 1;
+  min-width: 16px;
+  height: 1px;
+  background: var(--border-strong);
+}
+
+body .onb-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  align-items: start;
+  gap: 20px;
+  min-height: 0;
+  overflow: auto;
+}
+
+body .card.onb-main {
+  display: grid;
+  gap: 18px;
+  align-content: start;
+  min-width: 0;
+  padding: 24px;
+}
+
+body .onb-main h1 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+body .onb-step {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  align-content: start;
+}
+
+body .onb-step > p.onb-sub {
+  margin: -8px 0 0;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+body .onb .dir-pick {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: end;
+}
+
+body .onb .dir-pick > .field {
+  min-width: 0;
+}
+
+body .onb .dir-pick > .btn {
+  height: 38px;
+  min-height: 38px;
+}
+
+body .onb .field-help {
+  margin: -8px 0 0;
+}
+
+body .onb .dir-ok,
+body .onb .onb-ok {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--ok-border);
+  border-radius: 10px;
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-size: 13px;
+}
+
+body .onb .dir-ok svg,
+body .onb .onb-ok svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+body .onb .dir-ok b {
+  font-weight: 650;
+}
+
+body .onb .onb-ok {
+  align-items: flex-start;
+}
+
+body .onb .onb-ok strong {
+  display: block;
+  font-weight: 650;
+}
+
+body .onb .onb-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  color: var(--warn);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+body .onb .onb-warn svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  margin-top: 2px;
+}
+
+body .onb .state-loading {
+  justify-content: flex-start;
+  padding: 8px 0;
+}
+
+body .onb .state-error {
+  padding: 12px 14px;
+}
+
+body .onb .providers {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+body .onb .provider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  height: auto;
+  min-height: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+body .onb .provider:hover {
+  background: var(--surface-2);
+}
+
+body .onb .provider[aria-pressed="true"] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+body .onb .provider .p-ic {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  flex: none;
+}
+
+body .onb .provider .p-ic svg {
+  width: 17px;
+  height: 17px;
+}
+
+body .onb .provider[aria-pressed="true"] .p-ic {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+body .onb .provider .p-body {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+body .onb .provider .p-body strong {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+body .onb .provider .p-body > span {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+body .card.onb-side {
+  display: grid;
+  gap: 12px;
+  align-content: start;
+  padding: 18px;
+}
+
+body .onb-side h2 {
+  font-size: 14px;
+  font-weight: 650;
+}
+
+body .onb-side .tl {
+  margin: 0;
+}
+
+body .onb-side .tl li {
+  padding: 6px 0;
+}
+
+body .onb-side .side-note {
+  display: block;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+body .onb-foot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+}
+
+body .onb-foot .pos {
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+/* ---------- 窄屏 ---------- */
+@media (max-width: 1000px) {
+  body .onb-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 760px) {
+  body .card.auth-card {
+    padding: 22px;
+  }
+
+  body .card.onb-main {
+    padding: 18px;
+  }
+
+  body .onb .providers {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  body .onb-foot {
+    flex-wrap: wrap;
+  }
+
+  body .onb-foot .pos {
+    order: 2;
+  }
+}
+
+@media (max-width: 520px) {
+  body .card.onb-main {
+    padding: 16px;
+  }
+
+  body .onb .dir-pick {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
+  }
+
+  body .onb .dir-pick > .btn {
+    width: 100%;
+  }
+}

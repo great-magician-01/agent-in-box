@@ -4,14 +4,43 @@ import type {
   BotAccountView,
   BotChatRecord,
   BotIdentityRecord,
+  BotIngressState,
   BotOverview,
   BotPlatform,
   BotRuntimeState,
+  BotTurnStatus,
   DesktopBridge,
 } from "@agent-in-box/protocol";
+import {
+  Activity,
+  Bot,
+  Eye,
+  EyeOff,
+  KeyRound,
+  ListChecks,
+  MessageSquare,
+  Monitor,
+  Plus,
+  Power,
+  RefreshCw,
+  Send,
+  ShieldCheck,
+  Trash2,
+  Unplug,
+  Users,
+  X,
+} from "lucide-react";
 import { api, ApiRequestError, subscribeTaskEvents } from "./api";
 import { formatDate } from "./format";
 import { Select } from "./Select";
+import {
+  ConfirmDialog,
+  EmptyState,
+  ErrorState,
+  LoadingState,
+  MoreMenu,
+  type MoreMenuItem,
+} from "./ui";
 
 const STATE_LABELS: Record<BotRuntimeState, string> = {
   disabled: "已停用",
@@ -20,6 +49,31 @@ const STATE_LABELS: Record<BotRuntimeState, string> = {
   connected: "已连接",
   degraded: "重连中",
 };
+
+const INGRESS_LABELS: Record<BotIngressState, string> = {
+  pending: "待处理",
+  processing: "处理中",
+  processed: "已处理",
+  failed: "失败",
+};
+
+const TURN_LABELS: Record<BotTurnStatus, string> = {
+  running: "进行中",
+  completed: "已完成",
+  failed: "失败",
+};
+
+const CAPABILITIES: Array<{
+  key: "longConnection" | "textTasks" | "progress" | "approvals" | "groupChat" | "attachments";
+  label: string;
+}> = [
+  { key: "longConnection", label: "长连接" },
+  { key: "textTasks", label: "文本任务" },
+  { key: "progress", label: "进度通知" },
+  { key: "approvals", label: "审批确认" },
+  { key: "groupChat", label: "群聊" },
+  { key: "attachments", label: "附件" },
+];
 
 interface BotManagerProps {
   bridge: DesktopBridge | null;
@@ -85,6 +139,21 @@ const EMPTY_CHAT: ChatForm = {
   allowed: true,
 };
 
+type PendingConfirm =
+  | { kind: "delete-account"; account: BotAccountView }
+  | { kind: "disconnect-account"; account: BotAccountView }
+  | { kind: "unbind-device" }
+  | { kind: "remove-identity"; identity: BotIdentityRecord }
+  | { kind: "remove-chat"; chat: BotChatRecord }
+  | { kind: "test-message"; account: BotAccountView };
+
+interface DialogCopy {
+  title: string;
+  description: string;
+  confirmLabel: string;
+  danger: boolean;
+}
+
 export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
   const [overview, setOverview] = useState<BotOverview | null>(null);
   const [loading, setLoading] = useState(true);
@@ -92,11 +161,13 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [showAccountForm, setShowAccountForm] = useState(false);
+  const [secretVisible, setSecretVisible] = useState(false);
   const [form, setForm] = useState<AccountForm>(EMPTY_FORM);
   const [identityForm, setIdentityForm] = useState<IdentityForm>(EMPTY_IDENTITY);
   const [chatForm, setChatForm] = useState<ChatForm>(EMPTY_CHAT);
   const [accessCode, setAccessCode] = useState<{ code: string; expiresAt: string } | null>(null);
   const [testMessages, setTestMessages] = useState<Record<string, string>>({});
+  const [pending, setPending] = useState<PendingConfirm | null>(null);
 
   const reload = useCallback(async (silent = false): Promise<void> => {
     if (!silent) setLoading(true);
@@ -167,6 +238,7 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
         enabled: form.enabled,
       });
       setForm(EMPTY_FORM);
+      setSecretVisible(false);
       setShowAccountForm(false);
       setMessage(
         bridge
@@ -201,36 +273,29 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
     });
   }
 
+  async function disconnectAccount(account: BotAccountView): Promise<void> {
+    await run(async () => {
+      await api.disconnectBotAccount(account.id);
+    });
+  }
+
   async function deleteAccount(account: BotAccountView): Promise<void> {
     const sharedCredential = (overview?.accounts ?? []).some(
       (candidate) =>
         candidate.id !== account.id &&
         candidate.credentialProviderId === account.credentialProviderId,
     );
-    const cleanup =
-      !sharedCredential && bridge
-        ? `，并从本机安全存储删除凭据 ${account.credentialProviderId}`
-        : sharedCredential
-          ? "。该凭据仍被其他机器人使用，不会删除"
-          : "";
-    if (
-      !window.confirm(
-        `删除机器人 ${account.name}？其事件、会话映射和待发送消息也会删除${cleanup}。`,
-      )
-    ) {
-      return;
-    }
     await run(async () => {
       await api.deleteBotAccount(account.id);
       if (!sharedCredential && bridge) {
         try {
           await bridge.credentials.remove("bot", account.credentialProviderId);
-        } catch (error) {
+        } catch (cause) {
           // The account is already gone; surface the leftover secret instead of
           // pretending the credential was removed.
           setMessage(
             `机器人已删除，但安全存储中的凭据清理失败：${
-              error instanceof Error ? error.message : String(error)
+              cause instanceof Error ? cause.message : String(cause)
             }`,
           );
         }
@@ -238,13 +303,9 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
     });
   }
 
-  async function toggleDevice(): Promise<void> {
-    if (!overview) return;
-    if (overview.thisDeviceActive) {
-      if (!window.confirm("解除本机的活跃执行电脑绑定？机器人将停止收发消息。")) return;
-    }
+  async function setDeviceActive(active: boolean): Promise<void> {
     await run(async () => {
-      await api.setBotDevice({ active: !overview.thisDeviceActive });
+      await api.setBotDevice({ active });
     });
   }
 
@@ -267,7 +328,6 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
   }
 
   async function removeIdentity(identity: BotIdentityRecord): Promise<void> {
-    if (!window.confirm(`移除平台用户 ${identity.platformUserId} 的绑定？`)) return;
     await run(async () => {
       await api.deleteBotIdentity(identity.platform, identity.platformUserId);
     });
@@ -304,7 +364,6 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
   }
 
   async function removeChat(chat: BotChatRecord): Promise<void> {
-    if (!window.confirm(`删除会话白名单 ${chat.conversationId}？`)) return;
     await run(async () => {
       await api.deleteBotChat(chat.platform, chat.conversationId);
     });
@@ -334,219 +393,576 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
     });
   }
 
+  function accountMenu(account: BotAccountView): MoreMenuItem[] {
+    const items: MoreMenuItem[] = [
+      {
+        id: "test-message",
+        label: "发送测试消息…",
+        description: "向指定会话发送一条消息",
+        icon: Send,
+        onSelect: () => setPending({ kind: "test-message", account }),
+      },
+    ];
+    if (account.state === "connected") {
+      items.push({
+        id: "disconnect",
+        label: "断开连接",
+        description: "机器人将停止收发消息",
+        icon: Unplug,
+        danger: true,
+        onSelect: () => setPending({ kind: "disconnect-account", account }),
+      });
+    } else {
+      items.push({
+        id: "reconnect",
+        label: "重新连接",
+        icon: RefreshCw,
+        disabled: busy || !account.enabled || overview?.thisDeviceActive !== true,
+        onSelect: () => {
+          void run(async () => {
+            await api.reconnectBotAccount(account.id);
+          });
+        },
+      });
+    }
+    items.push({
+      id: "toggle",
+      label: account.enabled ? "停用机器人" : "启用机器人",
+      icon: Power,
+      onSelect: () => void toggleAccount(account),
+    });
+    items.push({
+      id: "delete",
+      label: "删除机器人",
+      description: "同时清理事件与待发送消息",
+      icon: Trash2,
+      danger: true,
+      onSelect: () => setPending({ kind: "delete-account", account }),
+    });
+    return items;
+  }
+
+  function deleteAccountDescription(account: BotAccountView): string {
+    const sharedCredential = (overview?.accounts ?? []).some(
+      (candidate) =>
+        candidate.id !== account.id &&
+        candidate.credentialProviderId === account.credentialProviderId,
+    );
+    const cleanup = sharedCredential
+      ? "；该凭据仍被其他机器人使用，不会删除"
+      : bridge
+        ? "，并从系统安全存储删除这条机器人凭据"
+        : "";
+    return `其事件、会话映射和待发送消息也会删除${cleanup}。`;
+  }
+
+  function dialogCopy(current: PendingConfirm): DialogCopy {
+    switch (current.kind) {
+      case "delete-account":
+        return {
+          title: `删除机器人 ${current.account.name || platformLabel(current.account.platform)}？`,
+          description: deleteAccountDescription(current.account),
+          confirmLabel: "删除机器人",
+          danger: true,
+        };
+      case "disconnect-account":
+        return {
+          title: "断开机器人连接？",
+          description: `${current.account.name || platformLabel(current.account.platform)} 将停止收发消息；账号配置与队列会保留，可以稍后重新连接。`,
+          confirmLabel: "断开连接",
+          danger: true,
+        };
+      case "unbind-device":
+        return {
+          title: "解除本机绑定？",
+          description: "机器人将停止收发消息，其他电脑可以接管。已排队的事件会保留。",
+          confirmLabel: "解除绑定",
+          danger: true,
+        };
+      case "remove-identity":
+        return {
+          title: "移除平台用户绑定？",
+          description: `${current.identity.displayName || current.identity.platformUserId} 将不能再通过机器人发起管理操作。`,
+          confirmLabel: "移除绑定",
+          danger: true,
+        };
+      case "remove-chat":
+        return {
+          title: "删除会话白名单？",
+          description: `${current.chat.title || current.chat.conversationId} 将不再被机器人响应。`,
+          confirmLabel: "删除白名单",
+          danger: true,
+        };
+      case "test-message":
+        return {
+          title: "发送测试消息",
+          description: "向指定会话发送一条测试消息；若连接未就绪，会在连接后重试。",
+          confirmLabel: "发送",
+          danger: false,
+        };
+    }
+  }
+
+  function confirmPending(): void {
+    const current = pending;
+    if (!current) return;
+    setPending(null);
+    switch (current.kind) {
+      case "delete-account":
+        void deleteAccount(current.account);
+        break;
+      case "disconnect-account":
+        void disconnectAccount(current.account);
+        break;
+      case "unbind-device":
+        void setDeviceActive(false);
+        break;
+      case "remove-identity":
+        void removeIdentity(current.identity);
+        break;
+      case "remove-chat":
+        void removeChat(current.chat);
+        break;
+      case "test-message":
+        void sendTest(current.account);
+        break;
+    }
+  }
+
   return (
-    <section className="panel bot-manager" aria-labelledby="bot-manager-title">
-      <div className="panel-heading">
-        <div>
-          <h2 id="bot-manager-title">飞书与 QQ 机器人</h2>
-        </div>
-        <div className="action-row">
-          <button
-            type="button"
-            className="secondary"
-            onClick={() => void api.reconcileBots().then(() => reload(true))}
-            disabled={busy}
-          >
-            立即处理队列
-          </button>
-          <button type="button" className="primary" onClick={() => void reload()}>
-            刷新
-          </button>
-        </div>
-      </div>
-      <p className="muted small">
-        机器人通过与平台的本机出站长连接收发消息，不需要公网 IP。Secret
-        只保存在系统安全存储中，不会进入 VM 或普通日志；AI 任务仍由本机 Router
-        和任务看板统一管理，机器人不是独立任务事实源。
-      </p>
-      {error && <div className="notice">{error}</div>}
-      {message && <div className="notice small">{message}</div>}
+    <div className="stack lg bot-manager">
+      {error && <ErrorState message={error} onRetry={() => void reload()} />}
+      {message && <div className="notice ok">{message}</div>}
+
       {loading && !overview ? (
-        <p className="muted">正在读取机器人状态…</p>
+        <section className="card">
+          <LoadingState label="正在读取机器人状态…" />
+        </section>
       ) : overview ? (
         <>
-          <div className="bot-overview-grid">
-            <article className="card">
-              <div className="card-title">
-                <h3>执行电脑</h3>
-                <span className={`pill ${overview.thisDeviceActive ? "ok" : "warn"}`}>
-                  {overview.thisDeviceActive ? "本机已绑定" : "未绑定本机"}
-                </span>
+          <section className="card" aria-labelledby="bot-device-title">
+            <div className="card-h">
+              <Monitor aria-hidden="true" />
+              <h2 id="bot-device-title">执行电脑</h2>
+              <span className="spacer" />
+              <span className={`pill ${overview.thisDeviceActive ? "ok" : "warn"}`}>
+                {overview.thisDeviceActive ? "本机已绑定" : "未绑定本机"}
+              </span>
+            </div>
+            <div className="card-b tight">
+              <div className="row">
+                <div className="row-main">
+                  <strong>{overview.deviceName}</strong>
+                  <span>
+                    {overview.computerOnline ? "控制平面在线" : "控制平面离线"} · 启动于{" "}
+                    {formatDate(overview.startedAt)}
+                  </span>
+                </div>
+                <div className="row-ctl">
+                  {overview.thisDeviceActive ? (
+                    <MoreMenu
+                      label="执行电脑操作"
+                      items={[
+                        {
+                          id: "unbind-device",
+                          label: "解除本机绑定",
+                          description: "机器人将停止收发消息",
+                          icon: Unplug,
+                          danger: true,
+                          onSelect: () => setPending({ kind: "unbind-device" }),
+                        },
+                      ]}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn secondary sm"
+                      disabled={busy}
+                      onClick={() => void setDeviceActive(true)}
+                    >
+                      绑定此电脑
+                    </button>
+                  )}
+                </div>
               </div>
-              <dl>
-                <div>
-                  <dt>设备名称</dt>
-                  <dd>{overview.deviceName}</dd>
+              <div className="row">
+                <div className="row-main">
+                  <strong>消息队列</strong>
+                  <span>
+                    入站 {overview.pendingIngress} · 入站失败 {overview.failedIngress} · 出站{" "}
+                    {overview.pendingOutbound} · 出站失败 {overview.failedOutbound}
+                  </span>
                 </div>
-                <div>
-                  <dt>设备 ID</dt>
-                  <dd>
-                    <code>{overview.deviceId}</code>
-                  </dd>
+                <div className="row-ctl">
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    disabled={busy}
+                    onClick={() => void api.reconcileBots().then(() => reload(true))}
+                  >
+                    <RefreshCw aria-hidden="true" />
+                    立即处理队列
+                  </button>
                 </div>
-                <div>
-                  <dt>控制平面</dt>
-                  <dd>{overview.computerOnline ? "在线" : "离线"}</dd>
-                </div>
-                <div>
-                  <dt>启动时间</dt>
-                  <dd>{formatDate(overview.startedAt)}</dd>
-                </div>
-                <div>
-                  <dt>队列</dt>
-                  <dd>
-                    入站 {overview.pendingIngress} · 失败 {overview.failedIngress} · 出站{" "}
-                    {overview.pendingOutbound} · 发送失败 {overview.failedOutbound}
-                  </dd>
-                </div>
-              </dl>
-              <button
-                type="button"
-                className="secondary"
-                onClick={() => void toggleDevice()}
-                disabled={busy}
-              >
-                {overview.thisDeviceActive ? "解除本机绑定" : "绑定此电脑并启用机器人"}
-              </button>
-              <p className="muted small">
+              </div>
+              <p className="muted small sp-note">
                 同一机器人只应有一台活跃执行电脑，避免多实例随机消费平台事件。
               </p>
-            </article>
+            </div>
+          </section>
 
-            <article className="card">
-              <div className="card-title">
-                <h3>身份绑定</h3>
+          <section className="card" aria-labelledby="bot-accounts-title">
+            <div className="card-h">
+              <MessageSquare aria-hidden="true" />
+              <h2 id="bot-accounts-title">机器人账号</h2>
+              <span className="spacer" />
+              <span className="muted small">{overview.accounts.length} 个账号</span>
+              {showAccountForm ? (
                 <button
                   type="button"
-                  className="secondary"
-                  onClick={() => void generateCode()}
-                  disabled={busy}
+                  className="btn ghost sm"
+                  onClick={() => setShowAccountForm(false)}
                 >
-                  生成一次性绑定码
+                  <X aria-hidden="true" />
+                  收起
                 </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn primary sm"
+                  onClick={() => setShowAccountForm(true)}
+                >
+                  <Plus aria-hidden="true" />
+                  添加机器人
+                </button>
+              )}
+            </div>
+            <div className="card-b tight">
+              {overview.accounts.length === 0 ? (
+                <EmptyState
+                  icon={<Bot aria-hidden="true" />}
+                  title="还没有机器人账号"
+                  description="添加飞书或 QQ 机器人后，就可以在聊天里与主会话对话并接收任务通知。"
+                  action={
+                    !showAccountForm ? (
+                      <button
+                        type="button"
+                        className="btn secondary sm"
+                        onClick={() => setShowAccountForm(true)}
+                      >
+                        添加机器人
+                      </button>
+                    ) : undefined
+                  }
+                />
+              ) : (
+                overview.accounts.map((account) => (
+                  <div className="row" key={account.id}>
+                    <div className="row-main">
+                      <strong>
+                        {account.name || `${platformLabel(account.platform)}机器人`}
+                        <span className="tagchip">{platformLabel(account.platform)}</span>
+                      </strong>
+                      <span>
+                        {STATE_LABELS[account.state]} · 最近连接{" "}
+                        {account.lastConnectedAt ? formatDate(account.lastConnectedAt) : "—"} ·
+                        最近事件 {account.lastEventAt ? formatDate(account.lastEventAt) : "—"}
+                      </span>
+                      <span>
+                        队列 入站 {account.ingressPending} · 出站 {account.outboundPending} · 失败{" "}
+                        {account.outboundFailed}
+                      </span>
+                      {account.lastError && (
+                        <span className="error-line small">最近错误：{account.lastError}</span>
+                      )}
+                    </div>
+                    <div className="row-ctl">
+                      <span className={`pill ${stateClass(account.state)}`}>
+                        {STATE_LABELS[account.state]}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn secondary sm"
+                        disabled={busy}
+                        onClick={() => void testAccount(account)}
+                      >
+                        测试连接
+                      </button>
+                      <MoreMenu
+                        label={`${account.name || platformLabel(account.platform)} 的更多操作`}
+                        items={accountMenu(account)}
+                      />
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+
+            {showAccountForm && (
+              <div className="card-b sp-account-form">
+                <h3 className="sp-subhead">添加机器人</h3>
+                <p className="muted small">
+                  飞书使用官方 WebSocket；QQ 使用 Bot API v2
+                  Intents。首次接入请先在平台创建应用并开通消息事件与发送消息权限。
+                </p>
+                <div className="sp-form-grid">
+                  <label className="field">
+                    <span>平台</span>
+                    <Select
+                      value={form.platform}
+                      aria-label="机器人平台"
+                      onChange={(event) =>
+                        setForm((current) => ({
+                          ...current,
+                          platform: event.target.value as BotPlatform,
+                        }))
+                      }
+                    >
+                      <option value="feishu">飞书</option>
+                      <option value="qq">QQ</option>
+                    </Select>
+                  </label>
+                  <label className="field">
+                    <span>名称</span>
+                    <input
+                      className="input"
+                      value={form.name}
+                      onChange={(event) =>
+                        setForm((current) => ({ ...current, name: event.target.value }))
+                      }
+                      placeholder="例如 工作助手"
+                    />
+                  </label>
+                  <label className="field">
+                    <span>App ID</span>
+                    <input
+                      className="input"
+                      value={form.appId}
+                      onChange={(event) =>
+                        setForm((current) => ({ ...current, appId: event.target.value }))
+                      }
+                      placeholder={form.platform === "feishu" ? "cli_0123456789abcdef" : "QQ AppID"}
+                      spellCheck={false}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>凭据标识（系统安全存储）</span>
+                    <input
+                      className="input"
+                      value={form.credentialProviderId}
+                      onChange={(event) =>
+                        setForm((current) => ({
+                          ...current,
+                          credentialProviderId: event.target.value,
+                        }))
+                      }
+                      placeholder={defaultCredentialId(form.platform, form.appId || "app")}
+                      spellCheck={false}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>{form.platform === "feishu" ? "App Secret" : "Client Secret"}</span>
+                    <div className="input-affix">
+                      <input
+                        className="input"
+                        type={secretVisible ? "text" : "password"}
+                        value={form.secret}
+                        onChange={(event) =>
+                          setForm((current) => ({ ...current, secret: event.target.value }))
+                        }
+                        placeholder={bridge ? "写入系统安全存储" : "需开发凭据文件"}
+                        autoComplete="off"
+                      />
+                      <button
+                        type="button"
+                        className="ibtn"
+                        aria-label={secretVisible ? "隐藏密钥" : "显示密钥"}
+                        title={secretVisible ? "隐藏密钥" : "显示密钥"}
+                        onClick={() => setSecretVisible((current) => !current)}
+                      >
+                        {secretVisible ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
+                      </button>
+                    </div>
+                  </label>
+                  {form.platform === "feishu" ? (
+                    <>
+                      <label className="field">
+                        <span>API 域名（可选）</span>
+                        <input
+                          className="input"
+                          value={form.domain}
+                          onChange={(event) =>
+                            setForm((current) => ({ ...current, domain: event.target.value }))
+                          }
+                          placeholder="https://open.feishu.cn"
+                          spellCheck={false}
+                        />
+                      </label>
+                      <label className="field">
+                        <span>机器人 Open ID（群聊 @ 校验）</span>
+                        <input
+                          className="input"
+                          value={form.botUserId}
+                          onChange={(event) =>
+                            setForm((current) => ({ ...current, botUserId: event.target.value }))
+                          }
+                          placeholder="ou_xxx，建议填写"
+                          spellCheck={false}
+                        />
+                      </label>
+                    </>
+                  ) : (
+                    <>
+                      <label className="field">
+                        <span>API Base（可选）</span>
+                        <input
+                          className="input"
+                          value={form.apiBase}
+                          onChange={(event) =>
+                            setForm((current) => ({ ...current, apiBase: event.target.value }))
+                          }
+                          placeholder="https://api.bot.qq.com"
+                          spellCheck={false}
+                        />
+                      </label>
+                      <label className="field">
+                        <span>Token Base（可选）</span>
+                        <input
+                          className="input"
+                          value={form.tokenBaseUrl}
+                          onChange={(event) =>
+                            setForm((current) => ({
+                              ...current,
+                              tokenBaseUrl: event.target.value,
+                            }))
+                          }
+                          placeholder="https://bots.qq.com"
+                          spellCheck={false}
+                        />
+                      </label>
+                      <label className="field">
+                        <span>Intents（可选）</span>
+                        <input
+                          className="input"
+                          value={form.intents}
+                          onChange={(event) =>
+                            setForm((current) => ({ ...current, intents: event.target.value }))
+                          }
+                          placeholder="默认群聊与单聊事件"
+                          inputMode="numeric"
+                        />
+                      </label>
+                    </>
+                  )}
+                </div>
+                <div className="sp-actions">
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() => void saveAccount()}
+                    disabled={busy}
+                  >
+                    {busy ? "保存中…" : "保存机器人"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost"
+                    onClick={() => setShowAccountForm(false)}
+                  >
+                    取消
+                  </button>
+                  {!bridge && (
+                    <span className="muted small">
+                      本地 Web 无法写入系统安全存储；请设置 AGENT_IN_BOX_BOT_CREDENTIALS_FILE
+                      或从桌面应用配置。
+                    </span>
+                  )}
+                </div>
               </div>
+            )}
+          </section>
+
+          <section className="card" aria-labelledby="bot-identity-title">
+            <div className="card-h">
+              <Users aria-hidden="true" />
+              <h2 id="bot-identity-title">身份绑定</h2>
+              <span className="spacer" />
+              <button
+                type="button"
+                className="btn secondary sm"
+                onClick={() => void generateCode()}
+                disabled={busy}
+              >
+                <KeyRound aria-hidden="true" />
+                生成一次性绑定码
+              </button>
+            </div>
+            <div className="card-b tight">
               {accessCode ? (
-                <div className="access-code">
-                  <code>{accessCode.code}</code>
+                <div className="sp-code-box">
+                  <div>
+                    <strong>一次性绑定码</strong>
+                    <code className="inline">{accessCode.code}</code>
+                  </div>
                   <span className="muted small">
-                    有效期至 {formatDate(accessCode.expiresAt)}。请在与机器人的单聊中发送 /bind
+                    有效期至 {formatDate(accessCode.expiresAt)}。在与机器人的单聊中发送 /bind
                     &lt;绑定码&gt;。
                   </span>
                 </div>
               ) : (
-                <p className="muted small">
+                <p className="muted small sp-note">
                   生成绑定码后在单聊中发送
                   /bind，即可把平台身份绑定到本机管理员；平台用户仍必须通过白名单或绑定码授权。
                 </p>
               )}
-              <div className="bot-inline-form">
-                <Select
-                  value={identityForm.platform}
-                  onChange={(event) =>
-                    setIdentityForm((current) => ({
-                      ...current,
-                      platform: event.target.value as BotPlatform,
-                    }))
-                  }
-                >
-                  <option value="feishu">飞书</option>
-                  <option value="qq">QQ</option>
-                </Select>
-                <input
-                  value={identityForm.platformUserId}
-                  onChange={(event) =>
-                    setIdentityForm((current) => ({
-                      ...current,
-                      platformUserId: event.target.value,
-                    }))
-                  }
-                  placeholder="平台用户 ID"
+
+              {overview.identities.length === 0 ? (
+                <EmptyState
+                  icon={<Users aria-hidden="true" />}
+                  title="还没有绑定平台用户"
+                  description="绑定后，平台用户才能通过机器人发起任务或接收通知。"
                 />
-                <input
-                  value={identityForm.displayName}
-                  onChange={(event) =>
-                    setIdentityForm((current) => ({
-                      ...current,
-                      displayName: event.target.value,
-                    }))
-                  }
-                  placeholder="显示名称（可选）"
-                />
-                <Select
-                  value={identityForm.role}
-                  onChange={(event) =>
-                    setIdentityForm((current) => ({
-                      ...current,
-                      role: event.target.value as "admin" | "member",
-                    }))
-                  }
-                >
-                  <option value="admin">管理员</option>
-                  <option value="member">只读成员</option>
-                </Select>
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => void saveIdentity()}
-                  disabled={busy}
-                >
-                  添加用户
-                </button>
-              </div>
-              <ul className="bot-list">
-                {overview.identities.length === 0 && <li className="muted">还没有绑定平台用户</li>}
-                {overview.identities.map((identity) => (
-                  <li key={identity.id}>
-                    <span>
+              ) : (
+                overview.identities.map((identity) => (
+                  <div className="row" key={identity.id}>
+                    <div className="row-main">
                       <strong>{identity.displayName || identity.platformUserId}</strong>
-                      <span className="muted small">
-                        {" "}
-                        · {identity.platform === "feishu" ? "飞书" : "QQ"} ·{" "}
-                        {identity.role === "admin" ? "管理员" : "只读"}
+                      <span>
+                        {platformLabel(identity.platform)} ·{" "}
+                        {identity.role === "admin" ? "管理员" : "只读成员"} · 最近活跃{" "}
+                        {formatDate(identity.lastSeenAt)}
                       </span>
-                    </span>
-                    <span className="bot-row-actions">
+                    </div>
+                    <div className="row-ctl">
                       <span className={`pill ${identity.bound ? "ok" : "warn"}`}>
                         {identity.bound ? "已授权" : "未授权"}
                       </span>
-                      <button
-                        type="button"
-                        className="link-button"
-                        onClick={() => void removeIdentity(identity)}
-                      >
-                        移除
-                      </button>
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </article>
-          </div>
+                      <MoreMenu
+                        label={`${identity.displayName || identity.platformUserId} 的绑定操作`}
+                        items={[
+                          {
+                            id: "remove-identity",
+                            label: "移除绑定",
+                            description: "该用户将不能再发起管理操作",
+                            icon: Trash2,
+                            danger: true,
+                            onSelect: () => setPending({ kind: "remove-identity", identity }),
+                          },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                ))
+              )}
 
-          <div className="panel-heading bot-subheading">
-            <h3>机器人账号</h3>
-            <button
-              type="button"
-              className="primary"
-              onClick={() => setShowAccountForm((value) => !value)}
-            >
-              {showAccountForm ? "收起配置" : "添加机器人"}
-            </button>
-          </div>
-
-          {showAccountForm && (
-            <div className="bot-account-form">
-              <p className="muted small">
-                飞书使用官方 WebSocket；QQ 使用 Bot API v2
-                Intents。首次接入请先在平台创建应用并开通消息事件与发送消息权限。
-              </p>
-              <div className="bot-form-grid">
+              <div className="sp-form-grid sp-form-block">
                 <label className="field">
                   <span>平台</span>
                   <Select
-                    value={form.platform}
+                    value={identityForm.platform}
+                    aria-label="身份所属平台"
                     onChange={(event) =>
-                      setForm((current) => ({
+                      setIdentityForm((current) => ({
                         ...current,
                         platform: event.target.value as BotPlatform,
                       }))
@@ -557,469 +973,354 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
                   </Select>
                 </label>
                 <label className="field">
-                  <span>名称</span>
+                  <span>平台用户 ID</span>
                   <input
-                    value={form.name}
+                    className="input"
+                    value={identityForm.platformUserId}
                     onChange={(event) =>
-                      setForm((current) => ({ ...current, name: event.target.value }))
-                    }
-                    placeholder="例如 工作助手"
-                  />
-                </label>
-                <label className="field">
-                  <span>App ID</span>
-                  <input
-                    value={form.appId}
-                    onChange={(event) =>
-                      setForm((current) => ({ ...current, appId: event.target.value }))
-                    }
-                    placeholder={form.platform === "feishu" ? "cli_0123456789abcdef" : "QQ AppID"}
-                    spellCheck={false}
-                  />
-                </label>
-                <label className="field">
-                  <span>凭据标识（系统安全存储）</span>
-                  <input
-                    value={form.credentialProviderId}
-                    onChange={(event) =>
-                      setForm((current) => ({
+                      setIdentityForm((current) => ({
                         ...current,
-                        credentialProviderId: event.target.value,
+                        platformUserId: event.target.value,
                       }))
                     }
-                    placeholder={defaultCredentialId(form.platform, form.appId || "app")}
-                    spellCheck={false}
+                    placeholder="例如 ou_xxx"
                   />
                 </label>
                 <label className="field">
-                  <span>{form.platform === "feishu" ? "App Secret" : "Client Secret"}</span>
+                  <span>显示名称（可选）</span>
                   <input
-                    type="password"
-                    value={form.secret}
+                    className="input"
+                    value={identityForm.displayName}
                     onChange={(event) =>
-                      setForm((current) => ({ ...current, secret: event.target.value }))
+                      setIdentityForm((current) => ({
+                        ...current,
+                        displayName: event.target.value,
+                      }))
                     }
-                    placeholder={bridge ? "写入系统安全存储" : "需开发凭据文件"}
-                    autoComplete="off"
+                    placeholder="例如 张三"
                   />
                 </label>
-                {form.platform === "feishu" ? (
-                  <>
-                    <label className="field">
-                      <span>API 域名（可选）</span>
-                      <input
-                        value={form.domain}
-                        onChange={(event) =>
-                          setForm((current) => ({ ...current, domain: event.target.value }))
-                        }
-                        placeholder="https://open.feishu.cn"
-                        spellCheck={false}
-                      />
-                    </label>
-                    <label className="field">
-                      <span>机器人 Open ID（群聊 @ 校验）</span>
-                      <input
-                        value={form.botUserId}
-                        onChange={(event) =>
-                          setForm((current) => ({ ...current, botUserId: event.target.value }))
-                        }
-                        placeholder="ou_xxx，建议填写"
-                        spellCheck={false}
-                      />
-                    </label>
-                  </>
-                ) : (
-                  <>
-                    <label className="field">
-                      <span>API Base（可选）</span>
-                      <input
-                        value={form.apiBase}
-                        onChange={(event) =>
-                          setForm((current) => ({ ...current, apiBase: event.target.value }))
-                        }
-                        placeholder="https://api.bot.qq.com"
-                        spellCheck={false}
-                      />
-                    </label>
-                    <label className="field">
-                      <span>Token Base（可选）</span>
-                      <input
-                        value={form.tokenBaseUrl}
-                        onChange={(event) =>
-                          setForm((current) => ({
-                            ...current,
-                            tokenBaseUrl: event.target.value,
-                          }))
-                        }
-                        placeholder="https://bots.qq.com"
-                        spellCheck={false}
-                      />
-                    </label>
-                    <label className="field">
-                      <span>Intents（可选）</span>
-                      <input
-                        value={form.intents}
-                        onChange={(event) =>
-                          setForm((current) => ({ ...current, intents: event.target.value }))
-                        }
-                        placeholder="默认群聊与单聊事件"
-                        inputMode="numeric"
-                      />
-                    </label>
-                  </>
-                )}
-                <label className="toggle policy-toggle">
-                  <input
-                    type="checkbox"
-                    checked={form.enabled}
+                <label className="field">
+                  <span>角色</span>
+                  <Select
+                    value={identityForm.role}
+                    aria-label="平台用户角色"
                     onChange={(event) =>
-                      setForm((current) => ({ ...current, enabled: event.target.checked }))
+                      setIdentityForm((current) => ({
+                        ...current,
+                        role: event.target.value as "admin" | "member",
+                      }))
                     }
-                  />
-                  <span>保存后立即启用连接</span>
+                  >
+                    <option value="admin">管理员</option>
+                    <option value="member">只读成员</option>
+                  </Select>
                 </label>
               </div>
-              <div className="action-row">
+              <div className="sp-actions">
                 <button
                   type="button"
-                  className="primary"
-                  onClick={() => void saveAccount()}
+                  className="btn secondary"
+                  onClick={() => void saveIdentity()}
                   disabled={busy}
                 >
-                  {busy ? "保存中…" : "保存机器人"}
+                  添加用户
                 </button>
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => setShowAccountForm(false)}
-                >
-                  取消
-                </button>
-                {!bridge && (
-                  <span className="muted small">
-                    本地 Web 无法写入系统安全存储；请设置 AGENT_IN_BOX_BOT_CREDENTIALS_FILE
-                    或从桌面应用配置。
-                  </span>
-                )}
               </div>
             </div>
-          )}
+          </section>
 
-          <div className="bot-account-list">
-            {overview.accounts.length === 0 && (
-              <p className="muted">还没有机器人账号。添加后会显示连接状态、队列和最近事件。</p>
-            )}
-            {overview.accounts.map((account) => (
-              <article key={account.id} className="card bot-account-card">
-                <div className="card-title">
-                  <h3>
-                    {account.name}{" "}
-                    <span className="muted small">
-                      · {account.platform === "feishu" ? "飞书" : "QQ"}
-                    </span>
-                  </h3>
-                  <span className={`pill ${stateClass(account.state)}`}>
-                    {STATE_LABELS[account.state]}
-                  </span>
-                </div>
-                <dl>
-                  <div>
-                    <dt>App ID</dt>
-                    <dd>
-                      <code>{account.appId}</code>
-                    </dd>
+          <section className="card" aria-labelledby="bot-chat-title">
+            <div className="card-h">
+              <ListChecks aria-hidden="true" />
+              <h2 id="bot-chat-title">群聊白名单</h2>
+              <span className="spacer" />
+              <span className="muted small">{overview.chats.length} 个会话</span>
+            </div>
+            <div className="card-b tight">
+              <p className="muted small sp-note">
+                单聊由已绑定用户授权；群聊必须显式加入白名单。未授权群消息会被静默忽略，避免机器人在无关群中响应。
+              </p>
+              {overview.chats.length === 0 ? (
+                <EmptyState
+                  icon={<ListChecks aria-hidden="true" />}
+                  title="还没有白名单会话"
+                  description="把需要响应的群聊加入白名单后，机器人才会在这些群里工作。"
+                />
+              ) : (
+                overview.chats.map((chat) => (
+                  <div className="row" key={chat.id}>
+                    <div className="row-main">
+                      <strong>{chat.title || chat.conversationId}</strong>
+                      <span>
+                        {platformLabel(chat.platform)} · {chat.kind === "group" ? "群聊" : "单聊"} ·{" "}
+                        {chat.projectId ? "已绑定默认项目" : "未绑定默认项目"} · 最近活跃{" "}
+                        {formatDate(chat.lastSeenAt)}
+                      </span>
+                    </div>
+                    <div className="row-ctl">
+                      <span className={`pill ${chat.allowed ? "ok" : "warn"}`}>
+                        {chat.kind === "p2p"
+                          ? chat.allowed
+                            ? "身份已授权"
+                            : "等待身份绑定"
+                          : chat.allowed
+                            ? "已允许"
+                            : "已拒绝"}
+                      </span>
+                      {chat.kind === "group" && (
+                        <button
+                          type="button"
+                          className="btn secondary sm"
+                          onClick={() => void toggleChat(chat)}
+                        >
+                          {chat.allowed ? "移出白名单" : "加入白名单"}
+                        </button>
+                      )}
+                      <MoreMenu
+                        label={`${chat.title || chat.conversationId} 的白名单操作`}
+                        items={[
+                          {
+                            id: "remove-chat",
+                            label: "删除白名单",
+                            description: "机器人将不再响应这个会话",
+                            icon: Trash2,
+                            danger: true,
+                            onSelect: () => setPending({ kind: "remove-chat", chat }),
+                          },
+                        ]}
+                      />
+                    </div>
                   </div>
-                  <div>
-                    <dt>凭据标识</dt>
-                    <dd>
-                      <code>{account.credentialProviderId}</code>
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>最近连接</dt>
-                    <dd>{account.lastConnectedAt ? formatDate(account.lastConnectedAt) : "—"}</dd>
-                  </div>
-                  <div>
-                    <dt>最近事件</dt>
-                    <dd>{account.lastEventAt ? formatDate(account.lastEventAt) : "—"}</dd>
-                  </div>
-                  <div>
-                    <dt>队列</dt>
-                    <dd>
-                      入站 {account.ingressPending} · 出站 {account.outboundPending} · 失败{" "}
-                      {account.outboundFailed}
-                    </dd>
-                  </div>
-                </dl>
-                {account.lastError && <div className="notice small">{account.lastError}</div>}
-                <div className="action-row">
-                  <button
-                    type="button"
-                    className="secondary"
-                    onClick={() => void testAccount(account)}
-                    disabled={busy}
-                  >
-                    测试连接
-                  </button>
-                  {account.state === "connected" ? (
-                    <button
-                      type="button"
-                      className="secondary"
-                      onClick={() =>
-                        void run(async () => {
-                          await api.disconnectBotAccount(account.id);
-                        })
-                      }
-                      disabled={busy}
-                    >
-                      断开
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="secondary"
-                      onClick={() =>
-                        void run(async () => {
-                          await api.reconnectBotAccount(account.id);
-                        })
-                      }
-                      disabled={busy || !account.enabled || !overview.thisDeviceActive}
-                    >
-                      重新连接
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="secondary"
-                    onClick={() => void toggleAccount(account)}
-                    disabled={busy}
-                  >
-                    {account.enabled ? "停用" : "启用"}
-                  </button>
-                  <button
-                    type="button"
-                    className="link-button"
-                    onClick={() => void deleteAccount(account)}
-                    disabled={busy}
-                  >
-                    删除
-                  </button>
-                </div>
-                <div className="bot-inline-form">
-                  <input
-                    value={testMessages[account.id] ?? ""}
+                ))
+              )}
+
+              <div className="sp-form-grid sp-form-block">
+                <label className="field">
+                  <span>平台</span>
+                  <Select
+                    value={chatForm.platform}
+                    aria-label="白名单平台"
                     onChange={(event) =>
-                      setTestMessages((current) => ({
+                      setChatForm((current) => ({
                         ...current,
-                        [account.id]: event.target.value,
+                        platform: event.target.value as BotPlatform,
                       }))
                     }
-                    placeholder={
-                      account.platform === "qq"
-                        ? "c2c:<openid> 或 group:<openid>"
-                        : "oc_xxx chat_id"
+                  >
+                    <option value="feishu">飞书</option>
+                    <option value="qq">QQ</option>
+                  </Select>
+                </label>
+                <label className="field">
+                  <span>会话 ID</span>
+                  <input
+                    className="input"
+                    value={chatForm.conversationId}
+                    onChange={(event) =>
+                      setChatForm((current) => ({
+                        ...current,
+                        conversationId: event.target.value,
+                      }))
                     }
+                    placeholder="飞书 chat_id / QQ group_openid"
                   />
-                  <button
-                    type="button"
-                    className="secondary"
-                    onClick={() => void sendTest(account)}
-                    disabled={busy}
+                </label>
+                <label className="field">
+                  <span>会话类型</span>
+                  <Select
+                    value={chatForm.kind}
+                    aria-label="白名单会话类型"
+                    onChange={(event) =>
+                      setChatForm((current) => ({
+                        ...current,
+                        kind: event.target.value as "p2p" | "group",
+                      }))
+                    }
                   >
-                    发送测试消息
-                  </button>
-                </div>
-              </article>
-            ))}
-          </div>
-
-          <div className="panel-heading bot-subheading">
-            <h3>群聊白名单</h3>
-          </div>
-          <p className="muted small">
-            单聊由已绑定用户授权；群聊必须显式加入白名单。未授权群消息会被静默忽略，避免机器人在无关群中响应。
-          </p>
-          <div className="bot-inline-form">
-            <Select
-              value={chatForm.platform}
-              onChange={(event) =>
-                setChatForm((current) => ({
-                  ...current,
-                  platform: event.target.value as BotPlatform,
-                }))
-              }
-            >
-              <option value="feishu">飞书</option>
-              <option value="qq">QQ</option>
-            </Select>
-            <input
-              value={chatForm.conversationId}
-              onChange={(event) =>
-                setChatForm((current) => ({ ...current, conversationId: event.target.value }))
-              }
-              placeholder="会话 ID（飞书 chat_id / QQ group_openid）"
-            />
-            <Select
-              value={chatForm.kind}
-              onChange={(event) =>
-                setChatForm((current) => ({
-                  ...current,
-                  kind: event.target.value as "p2p" | "group",
-                }))
-              }
-            >
-              <option value="group">群聊</option>
-              <option value="p2p">单聊</option>
-            </Select>
-            <input
-              value={chatForm.title}
-              onChange={(event) =>
-                setChatForm((current) => ({ ...current, title: event.target.value }))
-              }
-              placeholder="标题（可选）"
-            />
-            <input
-              value={chatForm.projectId}
-              onChange={(event) =>
-                setChatForm((current) => ({ ...current, projectId: event.target.value }))
-              }
-              placeholder="默认项目 ID（可选）"
-            />
-            <button
-              type="button"
-              className="secondary"
-              onClick={() => void saveChat()}
-              disabled={busy}
-            >
-              保存白名单
-            </button>
-          </div>
-          <ul className="bot-list">
-            {overview.chats.map((chat) => (
-              <li key={chat.id}>
-                <span>
-                  <strong>{chat.title || chat.conversationId}</strong>
-                  <span className="muted small">
-                    {" "}
-                    · {chat.platform === "feishu" ? "飞书" : "QQ"} ·{" "}
-                    {chat.kind === "group" ? "群聊" : "单聊"}
-                    {chat.projectId ? ` · 默认项目 ${chat.projectId}` : ""}
-                  </span>
-                </span>
-                <span className="bot-row-actions">
-                  <span className={`pill ${chat.allowed ? "ok" : "warn"}`}>
-                    {chat.kind === "p2p"
-                      ? chat.allowed
-                        ? "身份已授权"
-                        : "等待身份绑定"
-                      : chat.allowed
-                        ? "已允许"
-                        : "已拒绝"}
-                  </span>
-                  {chat.kind === "group" && (
-                    <button
-                      type="button"
-                      className="link-button"
-                      onClick={() => void toggleChat(chat)}
-                    >
-                      {chat.allowed ? "移出白名单" : "加入白名单"}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="link-button"
-                    onClick={() => void removeChat(chat)}
-                  >
-                    删除
-                  </button>
-                </span>
-              </li>
-            ))}
-          </ul>
-
-          <div className="bot-capability-grid">
-            {overview.platforms.map((platform) => (
-              <article key={platform.platform} className="card">
-                <h3>{platform.label}能力</h3>
-                <ul className="mini-checks">
-                  <li className={platform.longConnection ? "ok" : "error"}>
-                    <span>{platform.longConnection ? "支持" : "不支持"}</span>本机长连接
-                  </li>
-                  <li className={platform.textTasks ? "ok" : "error"}>
-                    <span>{platform.textTasks ? "支持" : "不支持"}</span>文本任务
-                  </li>
-                  <li className={platform.groupChat ? "ok" : "error"}>
-                    <span>{platform.groupChat ? "支持" : "不支持"}</span>群聊
-                  </li>
-                  <li className={platform.approvals ? "ok" : "error"}>
-                    <span>{platform.approvals ? "支持" : "不支持"}</span>审批通知与确认
-                  </li>
-                  <li className={platform.attachments ? "ok" : "warning"}>
-                    <span>{platform.attachments ? "支持" : "不支持"}</span>附件
-                  </li>
-                </ul>
-                <ul className="bot-notes">
-                  {platform.notes.map((note) => (
-                    <li key={note}>{note}</li>
-                  ))}
-                </ul>
-              </article>
-            ))}
-          </div>
-
-          <details className="bot-diagnostics">
-            <summary>最近事件与 Router 回合</summary>
-            <div className="bot-diagnostics-grid">
-              <div>
-                <h4>最近入站事件</h4>
-                <ul className="bot-list compact">
-                  {overview.recentEvents.length === 0 && <li className="muted">无</li>}
-                  {overview.recentEvents.map((event) => (
-                    <li key={event.dedupKey}>
-                      <span>
-                        <strong>{event.platform === "feishu" ? "飞书" : "QQ"}</strong>{" "}
-                        <span className="muted small">
-                          {event.state} · 尝试 {event.attempts}
-                        </span>
-                        <br />
-                        <span className="muted small">{event.text.slice(0, 120)}</span>
-                        {event.lastError && (
-                          <span className="error-line small">{event.lastError.slice(0, 200)}</span>
-                        )}
-                      </span>
-                      <span className="muted small">{formatDate(event.receivedAt)}</span>
-                    </li>
-                  ))}
-                </ul>
+                    <option value="group">群聊</option>
+                    <option value="p2p">单聊</option>
+                  </Select>
+                </label>
+                <label className="field">
+                  <span>标题（可选）</span>
+                  <input
+                    className="input"
+                    value={chatForm.title}
+                    onChange={(event) =>
+                      setChatForm((current) => ({ ...current, title: event.target.value }))
+                    }
+                    placeholder="方便识别的名称"
+                  />
+                </label>
+                <label className="field">
+                  <span>默认项目 ID（可选）</span>
+                  <input
+                    className="input"
+                    value={chatForm.projectId}
+                    onChange={(event) =>
+                      setChatForm((current) => ({ ...current, projectId: event.target.value }))
+                    }
+                    placeholder="不填则在主会话中处理"
+                  />
+                </label>
               </div>
-              <div>
-                <h4>最近 Router 回合</h4>
-                <ul className="bot-list compact">
-                  {overview.recentTurns.length === 0 && <li className="muted">无</li>}
-                  {overview.recentTurns.map((turn) => (
-                    <li key={turn.id}>
-                      <span>
-                        <strong>{turn.status}</strong>{" "}
-                        <span className="muted small">{turn.userText.slice(0, 120)}</span>
-                        {turn.errorMessage && (
-                          <span className="error-line small">
-                            {turn.errorMessage.slice(0, 200)}
-                          </span>
-                        )}
-                      </span>
-                      <span className="muted small">{formatDate(turn.createdAt)}</span>
-                    </li>
-                  ))}
-                </ul>
+              <div className="sp-actions">
+                <button
+                  type="button"
+                  className="btn secondary"
+                  onClick={() => void saveChat()}
+                  disabled={busy}
+                >
+                  保存白名单
+                </button>
               </div>
             </div>
-          </details>
+          </section>
+
+          <section className="card" aria-labelledby="bot-capability-title">
+            <div className="card-h">
+              <ShieldCheck aria-hidden="true" />
+              <h2 id="bot-capability-title">平台能力</h2>
+            </div>
+            <div className="card-b tight">
+              {overview.platforms.map((platform) => (
+                <div className="row" key={platform.platform}>
+                  <div className="row-main">
+                    <strong>{platformLabel(platform.platform)}</strong>
+                    <span>{platform.notes.join("；")}</span>
+                  </div>
+                  <div className="row-ctl sp-caps">
+                    {CAPABILITIES.map((capability) => {
+                      const supported = platform[capability.key];
+                      return (
+                        <span
+                          key={capability.key}
+                          className={`sp-cap ${supported ? "ok" : "off"}`}
+                          title={`${capability.label}：${supported ? "支持" : "不支持"}`}
+                        >
+                          {supported ? "支持" : "不支持"}
+                          {capability.label}
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          <section className="card" aria-labelledby="bot-diagnostics-title">
+            <div className="card-h">
+              <Activity aria-hidden="true" />
+              <h2 id="bot-diagnostics-title">最近活动</h2>
+            </div>
+            <div className="card-b">
+              <div className="sp-diag-grid">
+                <div>
+                  <h3 className="sp-subhead">最近入站事件</h3>
+                  {overview.recentEvents.length === 0 ? (
+                    <p className="muted small">暂无入站事件。</p>
+                  ) : (
+                    <div className="sp-event-list">
+                      {overview.recentEvents.map((event) => (
+                        <div className="sp-event" key={event.dedupKey}>
+                          <div>
+                            <strong>
+                              {platformLabel(event.platform)} · {INGRESS_LABELS[event.state]}
+                            </strong>
+                            <span className="muted xs">尝试 {event.attempts} 次</span>
+                            <p className="muted small">{event.text.slice(0, 120)}</p>
+                            {event.lastError && (
+                              <span className="error-line small">
+                                {event.lastError.slice(0, 200)}
+                              </span>
+                            )}
+                          </div>
+                          <span className="muted xs">{formatDate(event.receivedAt)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <div>
+                  <h3 className="sp-subhead">最近 Router 回合</h3>
+                  {overview.recentTurns.length === 0 ? (
+                    <p className="muted small">暂无 Router 回合。</p>
+                  ) : (
+                    <div className="sp-event-list">
+                      {overview.recentTurns.map((turn) => (
+                        <div className="sp-event" key={turn.id}>
+                          <div>
+                            <strong>{TURN_LABELS[turn.status]}</strong>
+                            <p className="muted small">{turn.userText.slice(0, 120)}</p>
+                            {turn.errorMessage && (
+                              <span className="error-line small">
+                                {turn.errorMessage.slice(0, 200)}
+                              </span>
+                            )}
+                          </div>
+                          <span className="muted xs">{formatDate(turn.createdAt)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </section>
         </>
       ) : (
-        <p className="muted">机器人状态不可用。</p>
+        <section className="card">
+          <EmptyState
+            icon={<Bot aria-hidden="true" />}
+            title="机器人状态不可用"
+            description="重新读取后可以继续配置飞书与 QQ 机器人。"
+            action={
+              <button type="button" className="btn secondary sm" onClick={() => void reload()}>
+                重新读取
+              </button>
+            }
+          />
+        </section>
       )}
-    </section>
+
+      {pending && (
+        <ConfirmDialog
+          open
+          {...dialogCopy(pending)}
+          busy={busy}
+          onConfirm={confirmPending}
+          onCancel={() => setPending(null)}
+        >
+          {pending.kind === "test-message" && (
+            <label className="field">
+              <span>测试会话 ID</span>
+              <input
+                className="input"
+                value={testMessages[pending.account.id] ?? ""}
+                onChange={(event) =>
+                  setTestMessages((current) => ({
+                    ...current,
+                    [pending.account.id]: event.target.value,
+                  }))
+                }
+                placeholder={
+                  pending.account.platform === "qq"
+                    ? "c2c:<openid> 或 group:<openid>"
+                    : "oc_xxx chat_id"
+                }
+              />
+            </label>
+          )}
+        </ConfirmDialog>
+      )}
+    </div>
   );
+}
+
+function platformLabel(platform: BotPlatform): string {
+  return platform === "feishu" ? "飞书" : "QQ";
 }
 
 function defaultCredentialId(platform: BotPlatform, appId: string): string {
@@ -1033,7 +1334,8 @@ function defaultCredentialId(platform: BotPlatform, appId: string): string {
 function stateClass(state: BotRuntimeState): string {
   if (state === "connected") return "ok";
   if (state === "degraded" || state === "connecting") return "warn";
-  return "bad";
+  if (state === "disconnected") return "warn";
+  return "";
 }
 
 function errorMessage(error: unknown): string {

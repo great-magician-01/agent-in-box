@@ -1,0 +1,190 @@
+/* ============================================================
+   通知视图：筛选胶囊 + 按时间分组的通知列表
+   ============================================================ */
+
+body .notification-center {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+}
+
+body .notification-center > .notifications-page {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+body .notif-filters {
+  flex: none;
+}
+
+body .notif-body {
+  gap: 18px;
+  padding-right: 2px;
+}
+
+body .notif-group {
+  display: grid;
+  gap: 8px;
+}
+
+body .notif-group > .section-title {
+  margin: 2px 0 0;
+}
+
+body .ngroup {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+body .nitem {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: start;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+body .nitem.unread {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+body .nitem .n-ic {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+
+body .nitem .n-ic svg {
+  width: 18px;
+  height: 18px;
+}
+
+body .nitem .n-ic.warn {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+body .nitem .n-ic.ok {
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+body .nitem .n-ic.bad {
+  border-color: var(--bad-border);
+  background: var(--bad-soft);
+  color: var(--bad);
+}
+
+body .nitem .n-ic.accent {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+body .nitem.unread .n-ic {
+  background: var(--surface);
+}
+
+body .nitem .n-main {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+body .nitem .n-main h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+body .nitem .n-main h3 > span:last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+body .nitem .n-main h3 .dot {
+  width: 7px;
+  height: 7px;
+}
+
+body .nitem .n-main p {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+body .nitem .n-time {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+body .nitem .n-act {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+body .nitem .n-act .secondary,
+body .nitem .n-act .ghost {
+  white-space: nowrap;
+}
+
+body .nitem .n-act .menu-wrap {
+  flex: none;
+}
+
+body .notif-body > .state-loading {
+  padding-top: 64px;
+}
+
+body .notif-body > .empty {
+  padding-top: 64px;
+}
+
+@media (max-width: 760px) {
+  body .nitem {
+    grid-template-columns: 36px minmax(0, 1fr);
+  }
+
+  body .nitem .n-act {
+    grid-column: 2;
+    justify-content: flex-start;
+  }
+}
+
+@media (max-width: 560px) {
+  body .nitem {
+    padding: 12px;
+  }
+
+  body .notif-filters {
+    gap: 4px;
+  }
+}

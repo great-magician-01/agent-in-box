@@ -2,6 +2,9 @@ export type ThemePreference = "system" | "light" | "dark";
 
 const STORAGE_KEY = "agent-in-box:theme";
 
+/** Fired whenever the preference changes so other views can resync their control. */
+export const THEME_EVENT = "agent-in-box:theme";
+
 export function getThemePreference(): ThemePreference {
   try {
     const value = window.localStorage.getItem(STORAGE_KEY);
@@ -33,6 +36,11 @@ export function saveThemePreference(preference: ThemePreference): void {
     }
   } catch {
     // Storage unavailable; the override still applies for this session.
+  }
+  try {
+    window.dispatchEvent(new CustomEvent<ThemePreference>(THEME_EVENT, { detail: preference }));
+  } catch {
+    // Non-browser environment; listeners are not needed.
   }
 }
 

@@ -1,6 +1,6 @@
 /* eslint-disable react-hooks/set-state-in-effect -- initial data fetch effects intentionally set loading/result state */
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { Bell, Lock, PanelLeft, PanelRight } from "lucide-react";
+import { ChevronRight, PanelLeft, PanelRight } from "lucide-react";
 import type {
   DesktopAppStatus,
   DesktopBridge,
@@ -167,7 +167,7 @@ export function App(): React.JSX.Element {
 
   if (auth.state === "checking") {
     return (
-      <main className="shell" id="main-content">
+      <main className="shell solo-shell" id="main-content">
         <section className="panel loading-panel" aria-live="polite">
           <span className="spinner" aria-hidden="true" />
           <div>
@@ -181,19 +181,19 @@ export function App(): React.JSX.Element {
 
   if (auth.state === "unreachable") {
     return (
-      <main className="shell" id="main-content">
-        <header className="header">
-          <div className="brand">
-            <img className="brand-logo" src="/logo.svg" alt="" width={30} height={30} />
-            <h1>Agent-in-Box</h1>
+      <main className="shell solo-shell" id="main-content">
+        <section className="panel offline-panel" role="alert">
+          <div className="auth-brand">
+            <img className="side-logo" src="/logo.svg" alt="" width={24} height={24} />
+            Agent-in-Box
           </div>
-        </header>
-        <section className="notice offline-panel" role="alert">
-          <strong>无法连接本地控制平面。</strong>
-          <span>{auth.message}</span>
-          <button type="button" className="primary" onClick={() => void checkAuth()}>
-            重试连接
-          </button>
+          <h1>无法连接本地控制平面</h1>
+          <p className="muted">{auth.message}</p>
+          <div className="action-row">
+            <button type="button" className="primary" onClick={() => void checkAuth()}>
+              重试连接
+            </button>
+          </div>
         </section>
       </main>
     );
@@ -201,14 +201,7 @@ export function App(): React.JSX.Element {
 
   if (auth.state === "anonymous") {
     return (
-      <main className="shell login-shell" id="main-content">
-        <header className="header">
-          <div className="brand">
-            <img className="brand-logo" src="/logo.svg" alt="" width={30} height={30} />
-            <h1>Agent-in-Box</h1>
-            <p className="subtitle">本地控制平面已在线，解锁后继续使用。</p>
-          </div>
-        </header>
+      <main className="shell solo-shell" id="main-content">
         <LoginScreen
           info={auth.info}
           bridge={bridge}
@@ -596,6 +589,10 @@ function AuthenticatedApp({
           selectedWorkerId={route.workerId}
           revision={workspaceRevision}
           modal={compactShell}
+          unreadCount={notifications.view?.unreadCount ?? 0}
+          version={online ? `协议 ${online.protocolVersion}` : null}
+          canLock={!bridge}
+          lockBusy={logoutBusy}
           onSelectView={navigate}
           onSelectProject={selectProject}
           onSelectWorker={(workerId, projectId, vmId) => {
@@ -604,6 +601,7 @@ function AuthenticatedApp({
           }}
           onSelectRouter={selectRouter}
           onCollapse={collapseSidebar}
+          onLock={() => void lockUi()}
         />
       )}
       {mobileSidebarOpen && (
@@ -629,28 +627,20 @@ function AuthenticatedApp({
                 <PanelLeft aria-hidden="true" />
               </button>
             )}
-            <div className="app-title-group">
-              <h1>{currentTitle}</h1>
+            <div className="crumb">
+              {view !== "session" && (
+                <>
+                  <span>工作区</span>
+                  <ChevronRight aria-hidden="true" />
+                </>
+              )}
+              <b>{currentTitle}</b>
               {view === "session" && selectedWorkerContext?.projectName && (
                 <span>{selectedWorkerContext.projectName}</span>
               )}
             </div>
           </div>
           <div className="header-actions">
-            {workspaceVisible && (
-              <button
-                type="button"
-                className="header-tool"
-                aria-label={`通知中心，${notifications.view?.unreadCount ?? 0} 条未读`}
-                onClick={() => navigate("notifications")}
-              >
-                <Bell aria-hidden="true" />
-                <span className="header-tool-label">通知</span>
-                {(notifications.view?.unreadCount ?? 0) > 0 && (
-                  <span className="bell-count">{notifications.view?.unreadCount}</span>
-                )}
-              </button>
-            )}
             {workspaceVisible && (
               <button
                 type="button"
@@ -667,18 +657,6 @@ function AuthenticatedApp({
               >
                 <PanelRight aria-hidden="true" />
                 <span className="header-tool-label">观察</span>
-              </button>
-            )}
-            {!bridge && (
-              <button
-                type="button"
-                className="header-tool"
-                aria-label={logoutBusy ? "正在锁定" : "锁定当前会话"}
-                onClick={() => void lockUi()}
-                disabled={logoutBusy}
-              >
-                <Lock aria-hidden="true" />
-                <span className="header-tool-label">{logoutBusy ? "锁定中…" : "锁定"}</span>
               </button>
             )}
           </div>

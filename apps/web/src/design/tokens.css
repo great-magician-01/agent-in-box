@@ -1,0 +1,155 @@
+/* ============================================================
+   设计令牌：黑白基调 + 单一强调蓝
+   覆盖 styles.css 中的同名变量；亮色默认，跟随系统暗色，
+   并支持 <html data-theme="light|dark"> 显式覆盖。
+   ============================================================ */
+
+:root {
+  color-scheme: light;
+  --bg: #f5f5f7;
+  --surface: #ffffff;
+  --surface-2: #f0f0f3;
+  --surface-3: #e6e6ea;
+  --border: #e3e3e8;
+  --border-2: #cfcfd6;
+  --border-strong: #cfcfd6;
+  --control: #8e8e99;
+  --text: #17171b;
+  --text-2: #484850;
+  --muted: #6b6b76;
+  --accent: #2458e6;
+  --accent-hover: #1b47c2;
+  --accent-soft: #e9effd;
+  --accent-border: #c3d2fb;
+  --accent-text: #1d49c9;
+  --on-accent: #ffffff;
+  --ok: #177a47;
+  --ok-soft: #e6f4ec;
+  --ok-border: #b9dfc8;
+  --warn: #9a5b06;
+  --warn-soft: #fdf3df;
+  --warn-border: #f0d9a6;
+  --bad: #b3261e;
+  --bad-soft: #fdecea;
+  --bad-border: #f3c4c0;
+  --ok-bg: var(--ok-soft);
+  --warn-bg: var(--warn-soft);
+  --bad-bg: var(--bad-soft);
+  --danger: var(--bad);
+  --focus: #2458e6;
+  --shadow-sm: 0 1px 2px rgba(16, 16, 24, 0.05);
+  --shadow-md: 0 6px 20px -4px rgba(16, 16, 24, 0.1), 0 2px 6px -1px rgba(16, 16, 24, 0.05);
+  --shadow-lg: 0 24px 60px -12px rgba(16, 16, 24, 0.22), 0 4px 16px -2px rgba(16, 16, 24, 0.08);
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 14px;
+  --r-full: 999px;
+  --font:
+    "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei",
+    system-ui, sans-serif;
+  --mono: "Cascadia Mono", "JetBrains Mono", Consolas, "SF Mono", monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #0e0e10;
+    --surface: #17171a;
+    --surface-2: #1b1b1f;
+    --surface-3: #26262c;
+    --border: #2b2b32;
+    --border-2: #3b3b44;
+    --border-strong: #3b3b44;
+    --control: #6e6e7a;
+    --text: #f3f3f5;
+    --text-2: #c4c4cc;
+    --muted: #9c9ca7;
+    --accent: #3d63f5;
+    --accent-hover: #5575ff;
+    --accent-soft: #1a2244;
+    --accent-border: #2c3f86;
+    --accent-text: #93abff;
+    --on-accent: #ffffff;
+    --ok: #4ade80;
+    --ok-soft: #12261a;
+    --ok-border: #1f4a30;
+    --warn: #fbbf24;
+    --warn-soft: #2a2110;
+    --warn-border: #5a4517;
+    --bad: #f87171;
+    --bad-soft: #2c1615;
+    --bad-border: #5c2623;
+    --focus: #7f9bff;
+    --shadow-sm: none;
+    --shadow-md: none;
+    --shadow-lg: 0 24px 60px -12px rgba(0, 0, 0, 0.6);
+  }
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f5f5f7;
+  --surface: #ffffff;
+  --surface-2: #f0f0f3;
+  --surface-3: #e6e6ea;
+  --border: #e3e3e8;
+  --border-2: #cfcfd6;
+  --border-strong: #cfcfd6;
+  --control: #8e8e99;
+  --text: #17171b;
+  --text-2: #484850;
+  --muted: #6b6b76;
+  --accent: #2458e6;
+  --accent-hover: #1b47c2;
+  --accent-soft: #e9effd;
+  --accent-border: #c3d2fb;
+  --accent-text: #1d49c9;
+  --on-accent: #ffffff;
+  --ok: #177a47;
+  --ok-soft: #e6f4ec;
+  --ok-border: #b9dfc8;
+  --warn: #9a5b06;
+  --warn-soft: #fdf3df;
+  --warn-border: #f0d9a6;
+  --bad: #b3261e;
+  --bad-soft: #fdecea;
+  --bad-border: #f3c4c0;
+  --focus: #2458e6;
+  --shadow-sm: 0 1px 2px rgba(16, 16, 24, 0.05);
+  --shadow-md: 0 6px 20px -4px rgba(16, 16, 24, 0.1), 0 2px 6px -1px rgba(16, 16, 24, 0.05);
+  --shadow-lg: 0 24px 60px -12px rgba(16, 16, 24, 0.22), 0 4px 16px -2px rgba(16, 16, 24, 0.08);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0e0e10;
+  --surface: #17171a;
+  --surface-2: #1b1b1f;
+  --surface-3: #26262c;
+  --border: #2b2b32;
+  --border-2: #3b3b44;
+  --border-strong: #3b3b44;
+  --control: #6e6e7a;
+  --text: #f3f3f5;
+  --text-2: #c4c4cc;
+  --muted: #9c9ca7;
+  --accent: #3d63f5;
+  --accent-hover: #5575ff;
+  --accent-soft: #1a2244;
+  --accent-border: #2c3f86;
+  --accent-text: #93abff;
+  --on-accent: #ffffff;
+  --ok: #4ade80;
+  --ok-soft: #12261a;
+  --ok-border: #1f4a30;
+  --warn: #fbbf24;
+  --warn-soft: #2a2110;
+  --warn-border: #5a4517;
+  --bad: #f87171;
+  --bad-soft: #2c1615;
+  --bad-border: #5c2623;
+  --focus: #7f9bff;
+  --shadow-sm: none;
+  --shadow-md: none;
+  --shadow-lg: 0 24px 60px -12px rgba(0, 0, 0, 0.6);
+}

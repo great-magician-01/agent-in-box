@@ -11,6 +11,7 @@ import type {
 } from "@agent-in-box/protocol";
 import { api } from "./api";
 import { Select } from "./Select";
+import { ConfirmDialog, ScrollArea } from "./ui";
 import { useModalFocus } from "./useModalFocus";
 
 const VmConsole = lazy(() =>
@@ -48,6 +49,7 @@ export function ObserverSidebar({
   const [connecting, setConnecting] = useState(false);
   const [connectNonce, setConnectNonce] = useState(0);
   const [takeoverMode, setTakeoverMode] = useState(false);
+  const [takeoverConfirm, setTakeoverConfirm] = useState(false);
   const [router, setRouter] = useState<RouterView | null>(null);
   const [worker, setWorker] = useState<WorkerView | null>(null);
   const [tools, setTools] = useState<RouterToolDefinition[]>([]);
@@ -165,12 +167,14 @@ export function ObserverSidebar({
     };
   }, [open, tab, selectedVmId, connectNonce, takeoverMode, releaseActiveSession]);
 
-  async function takeover(): Promise<void> {
+  function takeover(): void {
     if (!selectedVmId) return;
-    const confirmed = window.confirm(
-      "人工接管会立即撤销 AI 当前 Lease，后续 AI 桌面动作会被拒绝。确定进入交互控制台吗？",
-    );
-    if (!confirmed) return;
+    setTakeoverConfirm(true);
+  }
+
+  function confirmTakeover(): void {
+    if (!selectedVmId) return;
+    setTakeoverConfirm(false);
     setConnecting(true);
     setError(null);
     setTakeoverMode(true);
@@ -204,7 +208,7 @@ export function ObserverSidebar({
           <X aria-hidden="true" />
         </button>
       </div>
-      <div className="observer-tabs" role="tablist" aria-label="观察内容">
+      <div className="tabs" role="tablist" aria-label="观察内容">
         <button
           type="button"
           role="tab"
@@ -213,7 +217,7 @@ export function ObserverSidebar({
           aria-selected={tab === "activity"}
           tabIndex={tab === "activity" ? 0 : -1}
           onKeyDown={onTabKeyDown}
-          className={tab === "activity" ? "active" : ""}
+          className="tab"
           onClick={() => onTabChange("activity")}
         >
           执行记录
@@ -226,7 +230,7 @@ export function ObserverSidebar({
           aria-selected={tab === "vm"}
           tabIndex={tab === "vm" ? 0 : -1}
           onKeyDown={onTabKeyDown}
-          className={tab === "vm" ? "active" : ""}
+          className="tab"
           onClick={() => onTabChange("vm")}
         >
           VM 画面
@@ -234,7 +238,7 @@ export function ObserverSidebar({
       </div>
 
       {tab === "activity" ? (
-        <div
+        <ScrollArea
           className="observer-body"
           role="tabpanel"
           id="observer-panel-activity"
@@ -301,9 +305,9 @@ export function ObserverSidebar({
               ))}
             </ul>
           </details>
-        </div>
+        </ScrollArea>
       ) : (
-        <div
+        <ScrollArea
           className="observer-body"
           role="tabpanel"
           id="observer-panel-vm"
@@ -334,7 +338,7 @@ export function ObserverSidebar({
                 />
               </Suspense>
               {session.viewOnly && (
-                <button type="button" className="secondary" onClick={() => void takeover()}>
+                <button type="button" className="secondary" onClick={takeover}>
                   人工接管
                 </button>
               )}
@@ -350,8 +354,17 @@ export function ObserverSidebar({
             </button>
           )}
           {!selected && !connecting && <p className="muted small">暂无可用虚拟机。</p>}
-        </div>
+        </ScrollArea>
       )}
+      <ConfirmDialog
+        open={takeoverConfirm}
+        title="人工接管这台虚拟机？"
+        description="接管会立即撤销 AI 当前的 Lease，之后 AI 的桌面动作会被拒绝，直到你交还控制权。"
+        confirmLabel="进入交互控制台"
+        danger
+        onConfirm={confirmTakeover}
+        onCancel={() => setTakeoverConfirm(false)}
+      />
     </aside>
   );
 }

@@ -146,10 +146,13 @@ describe("VmService", () => {
     });
   });
 
+  // Every test file runs in its own worker, so a loaded Windows runner can
+  // push the recursive delete of the SQLite directory past the default hook
+  // budget. Retry the delete and give the hook room instead of flaking.
   afterEach(async () => {
     await app.close();
-    await rm(directory, { recursive: true, force: true });
-  });
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }, 30_000);
 
   async function createVm(
     name = "Linux desktop",

@@ -1130,7 +1130,7 @@ async function bootstrap(): Promise<void> {
     event.preventDefault();
     shutdownStarted = true;
     logger.info("正在停止本地服务并退出");
-    void Promise.allSettled([supervisor.stop(), vmSupervisor.stop()]).then((results) => {
+    void Promise.allSettled([supervisor.stop(), vmSupervisor.stop()]).then(async (results) => {
       for (const result of results) {
         if (result.status === "rejected") {
           logger.error("退出前停止本地服务失败", { error: String(result.reason) });
@@ -1138,6 +1138,7 @@ async function bootstrap(): Promise<void> {
       }
       credentialBridge.stop();
       ipcHandle?.dispose();
+      await logger.flush();
       app.quit();
     });
   });

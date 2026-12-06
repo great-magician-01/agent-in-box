@@ -1,5 +1,4 @@
 import {
-  ACTIVE_TASK_STATUSES,
   type ResourceBlockedStart,
   type ResourcePolicy,
   type ResourcePressure,
@@ -15,8 +14,6 @@ export const SUSPEND_BLOCKING_WORKER_STATUSES = [
   "restoring",
 ] as const;
 
-const ACTIVE_TASK_STATUS_SET = new Set<string>(ACTIVE_TASK_STATUSES);
-
 export interface ResourceVmRow {
   id: string;
   name: string;
@@ -26,14 +23,17 @@ export interface ResourceVmRow {
   last_started_at: string | null;
 }
 
-export interface ResourceTaskRow {
-  vm_id: string;
-  status: string;
+export interface ResourceTaskCounts {
+  vmId: string;
+  activeTaskCount: number;
+  queuedTaskCount: number;
+  waitingVmTaskCount: number;
+  waitingResourceTaskCount: number;
 }
 
-export interface ResourceWorkerRow {
-  vm_id: string;
-  status: string;
+export interface ResourceWorkerCounts {
+  vmId: string;
+  activeWorkerCount: number;
 }
 
 export interface BuildResourceReportInput {
@@ -42,8 +42,8 @@ export interface BuildResourceReportInput {
   freeMemoryBytes: number;
   policy: ResourcePolicy;
   vms: readonly ResourceVmRow[];
-  tasks: readonly ResourceTaskRow[];
-  workers: readonly ResourceWorkerRow[];
+  tasks: readonly ResourceTaskCounts[];
+  workers: readonly ResourceWorkerCounts[];
 }
 
 export function effectiveBudgetBytes(policy: ResourcePolicy, totalMemoryBytes: number): number {
@@ -61,26 +61,21 @@ export function isVmPowerStartable(powerState: string): boolean {
 
 export function buildResourceReport(input: BuildResourceReportInput): ResourceReport {
   const budgetBytes = effectiveBudgetBytes(input.policy, input.totalMemoryBytes);
-  const workerCounts = countByVm(input.workers, (worker) => isWorkerAttached(worker.status));
-  const activeTaskCounts = countByVm(input.tasks, (task) =>
-    ACTIVE_TASK_STATUS_SET.has(task.status),
-  );
-  const queuedTaskCounts = countByVm(input.tasks, (task) => task.status === "queued");
-  const waitingVmCounts = countByVm(input.tasks, (task) => task.status === "waiting_vm");
-  const waitingResourceCounts = countByVm(
-    input.tasks,
-    (task) => task.status === "waiting_resources",
-  );
+  const taskCounts = new Map(input.tasks.map((row) => [row.vmId, row]));
+  const workerCounts = new Map(input.workers.map((row) => [row.vmId, row]));
 
-  const allocations: VmResourceAllocation[] = input.vms.map((vm) => ({
-    vmId: vm.id,
-    vmName: vm.name,
-    powerState: vm.power_state as VmPowerState,
-    memoryBytes: vm.memory_bytes,
-    activeTaskCount: activeTaskCounts.get(vm.id) ?? 0,
-    queuedTaskCount: queuedTaskCounts.get(vm.id) ?? 0,
-    activeWorkerCount: workerCounts.get(vm.id) ?? 0,
-  }));
+  const allocations: VmResourceAllocation[] = input.vms.map((vm) => {
+    const tasks = taskCounts.get(vm.id);
+    return {
+      vmId: vm.id,
+      vmName: vm.name,
+      powerState: vm.power_state as VmPowerState,
+      memoryBytes: vm.memory_bytes,
+      activeTaskCount: tasks?.activeTaskCount ?? 0,
+      queuedTaskCount: tasks?.queuedTaskCount ?? 0,
+      activeWorkerCount: workerCounts.get(vm.id)?.activeWorkerCount ?? 0,
+    };
+  });
 
   const allocatedMemoryBytes = input.vms
     .filter((vm) => vm.power_state === "running" || vm.power_state === "starting")
@@ -91,7 +86,8 @@ export function buildResourceReport(input: BuildResourceReportInput): ResourceRe
   if (input.policy.autoStartPolicy === "when_needed") {
     for (const vm of input.vms) {
       if (!isVmPowerStartable(vm.power_state)) continue;
-      const waiting = (waitingVmCounts.get(vm.id) ?? 0) + (waitingResourceCounts.get(vm.id) ?? 0);
+      const tasks = taskCounts.get(vm.id);
+      const waiting = (tasks?.waitingVmTaskCount ?? 0) + (tasks?.waitingResourceTaskCount ?? 0);
       if (waiting === 0) continue;
       const decision = autoStartDecision({
         requiredBytes: vm.memory_bytes,
@@ -133,10 +129,12 @@ export function buildResourceReport(input: BuildResourceReportInput): ResourceRe
     runningVmCount: input.vms.filter((vm) => vm.power_state === "running").length,
     suspendedVmCount: input.vms.filter((vm) => vm.power_state === "suspended").length,
     totalVmCount: input.vms.length,
-    waitingResourceTaskCount: input.tasks.filter((task) => task.status === "waiting_resources")
-      .length,
-    waitingVmTaskCount: input.tasks.filter((task) => task.status === "waiting_vm").length,
-    queuedTaskCount: input.tasks.filter((task) => task.status === "queued").length,
+    waitingResourceTaskCount: input.tasks.reduce(
+      (total, row) => total + row.waitingResourceTaskCount,
+      0,
+    ),
+    waitingVmTaskCount: input.tasks.reduce((total, row) => total + row.waitingVmTaskCount, 0),
+    queuedTaskCount: input.tasks.reduce((total, row) => total + row.queuedTaskCount, 0),
     blockedAutoStarts,
     autoStartPolicy: input.policy.autoStartPolicy,
     idleSuspendEnabled: input.policy.idleSuspendEnabled,
@@ -239,18 +237,6 @@ export function maxIsoTimestamp(values: readonly (string | null | undefined)[]):
     if (winner === null || value > winner) winner = value;
   }
   return winner;
-}
-
-function countByVm<T extends { vm_id: string; status: string }>(
-  rows: readonly T[],
-  predicate: (row: T) => boolean,
-): Map<string, number> {
-  const counts = new Map<string, number>();
-  for (const row of rows) {
-    if (!predicate(row)) continue;
-    counts.set(row.vm_id, (counts.get(row.vm_id) ?? 0) + 1);
-  }
-  return counts;
 }
 
 function formatBytes(bytes: number): string {

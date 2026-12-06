@@ -12,7 +12,8 @@ const state = vi.hoisted(() => ({
   boardCalls: 0,
   vmCalls: 0,
   settingsCalls: 0,
-  subscribers: new Set<() => void>(),
+  boardGate: null as Promise<void> | null,
+  subscribers: new Map<() => void, readonly string[] | undefined>(),
 }));
 
 const resourcePolicy = {
@@ -36,8 +37,12 @@ const settingsView = {
 
 vi.mock("./api", () => ({
   ApiRequestError: class ApiRequestError extends Error {},
-  subscribeTaskEvents: (callback: () => void) => {
-    state.subscribers.add(callback);
+  subscribeTaskEvents: (
+    callback: () => void,
+    _onState?: unknown,
+    options?: { topics?: readonly string[] },
+  ) => {
+    state.subscribers.set(callback, options?.topics);
     return () => state.subscribers.delete(callback);
   },
   api: {
@@ -53,6 +58,7 @@ vi.mock("./api", () => ({
     },
     taskBoard: async () => {
       state.boardCalls += 1;
+      if (state.boardGate) await state.boardGate;
       return { tasks: [], projects: [], vms: [], workers: [], snapshotAt: "", eventCursor: 0 };
     },
     vms: async () => {
@@ -121,6 +127,7 @@ beforeEach(() => {
   state.boardCalls = 0;
   state.vmCalls = 0;
   state.settingsCalls = 0;
+  state.boardGate = null;
   state.subscribers.clear();
 });
 
@@ -128,18 +135,58 @@ afterEach(() => {
   cleanup();
 });
 
+function fireTopic(topic: string): void {
+  for (const [callback, topics] of [...state.subscribers]) {
+    if (!topics || topics.includes(topic)) callback();
+  }
+}
+
 describe("dashboard overview refresh", () => {
-  it("refreshes board and VM totals when an invalidation arrives", async () => {
+  it("refreshes only board and VM totals for task-family invalidations", async () => {
     const view = renderDashboard("overview");
     await waitFor(() => expect(state.boardCalls).toBe(1));
     expect(state.vmCalls).toBe(1);
-    expect(state.subscribers.size).toBe(1);
+    expect(state.settingsCalls).toBe(1);
+    expect(state.subscribers.size).toBe(2);
 
     await act(async () => {
-      for (const callback of [...state.subscribers]) callback();
+      fireTopic("task");
     });
     await waitFor(() => expect(state.boardCalls).toBe(2));
     expect(state.vmCalls).toBe(2);
+    // Host probing, storage scans and settings were not repeated.
+    expect(state.settingsCalls).toBe(1);
+
+    await act(async () => {
+      fireTopic("resource");
+    });
+    await waitFor(() => expect(state.settingsCalls).toBe(2));
+    expect(state.boardCalls).toBe(3);
+    expect(state.vmCalls).toBe(3);
+    view.unmount();
+  });
+
+  it("coalesces invalidations that arrive while a refresh is in flight", async () => {
+    const view = renderDashboard("overview");
+    await waitFor(() => expect(state.boardCalls).toBe(1));
+
+    let releaseBoard!: () => void;
+    state.boardGate = new Promise<void>((resolve) => {
+      releaseBoard = resolve;
+    });
+    await act(async () => {
+      fireTopic("task");
+      fireTopic("task");
+      fireTopic("task");
+    });
+    await waitFor(() => expect(state.boardCalls).toBe(2));
+
+    await act(async () => {
+      releaseBoard();
+    });
+    state.boardGate = null;
+    await waitFor(() => expect(state.boardCalls).toBe(3));
+    expect(state.vmCalls).toBe(3);
     view.unmount();
   });
 

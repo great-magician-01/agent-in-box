@@ -682,7 +682,6 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     let archived: { archiveRef: string; summary: string };
     try {
       archived = await active.connection.archive(active.sessionId);
-      options.signal?.throwIfAborted();
     } catch (error) {
       await this.workers.updateRuntime(workerId, { status: "idle", currentTaskId: null });
       throw new PersistenceError(
@@ -690,17 +689,23 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
         `Worker 会话归档失败，未修改归档状态：${errorMessage(error)}`,
       );
     }
-    const summary = await this.combineArchiveSummary(worker, archived.summary, restorePoint);
+    // The Guest session is already stopped. Detach this exact generation before
+    // any further await so aborts, slow summaries and SSE EOF cannot leave a
+    // stale active entry or allow an old subscription to affect a later resume.
     active.unsubscribe();
-    this.active.delete(workerId);
-    await Promise.all([
-      this.tokens.revoke(active.tokenId, "worker_archived"),
-      this.cuaTokens.revoke(active.cuaTokenId, "worker_archived"),
-      this.development?.revokeWorker(workerId) ?? Promise.resolve(),
-    ]);
-    if (active.leaseId) await this.leases.release(worker.vmId, active.leaseId);
+    if (this.active.get(workerId) === active) {
+      this.active.delete(workerId);
+      this.lastTouchAt.delete(workerId);
+    }
     let updated: WorkerRecord | undefined;
     try {
+      const summary = await this.combineArchiveSummary(worker, archived.summary, restorePoint);
+      await Promise.all([
+        this.tokens.revoke(active.tokenId, "worker_archived"),
+        this.cuaTokens.revoke(active.cuaTokenId, "worker_archived"),
+        this.development?.revokeWorker(workerId) ?? Promise.resolve(),
+      ]);
+      if (active.leaseId) await this.leases.release(worker.vmId, active.leaseId);
       options.signal?.throwIfAborted();
       const archive = await this.archives.create({
         workerId,
@@ -2156,6 +2161,15 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     this.ticking = true;
     try {
       const workers = await this.workers.listForTick(500);
+      const vmIds = [...new Set(workers.map((worker) => worker.vmId))];
+      const vmRows = vmIds.length
+        ? await this.db
+            .selectFrom("vm_instances")
+            .select(["id", "power_state"])
+            .where("id", "in", vmIds)
+            .execute()
+        : [];
+      const vmPowerById = new Map(vmRows.map((vm) => [vm.id, vm.power_state]));
       // Bounded concurrency instead of a serial loop: one Guest RPC that blocks
       // for 15s no longer delays token/lease renewal for every other Worker.
       // per-worker calls stay serialized through busyWorkers.
@@ -2163,23 +2177,31 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
         const active = this.active.get(worker.id);
         if (!active) return;
         try {
-          await this.withWorkerGuard(worker.id, () => this.reconcileActive(worker, active));
+          await this.withWorkerGuard(worker.id, () =>
+            this.reconcileActive(worker, active, vmPowerById),
+          );
         } catch (error) {
           this.logger.warn(`Worker ${worker.id} reconcile failed: ${errorMessage(error)}`);
         }
       });
-      await forEachWithConcurrency(workers, WORKER_TICK_CONCURRENCY, async (worker) => {
+      const isClaimCandidate = (worker: WorkerRecord): boolean => {
         const active = this.active.get(worker.id);
-        if (
-          worker.status !== "idle" ||
-          active?.taskId ||
-          active?.turnId ||
-          active?.contextInjection
-        ) {
-          return;
-        }
+        return Boolean(
+          worker.status === "idle" &&
+          active &&
+          !active.taskId &&
+          !active.turnId &&
+          !active.contextInjection,
+        );
+      };
+      const claimCandidates = workers.filter(isClaimCandidate);
+      const queuedVmIds = await this.queuedVmIds(claimCandidates.map((worker) => worker.vmId));
+      await forEachWithConcurrency(claimCandidates, WORKER_TICK_CONCURRENCY, async (worker) => {
+        if (!isClaimCandidate(worker)) return;
         try {
-          await this.withWorkerGuard(worker.id, () => this.claimAndRun(worker));
+          await this.withWorkerGuard(worker.id, () =>
+            this.claimAndRun(worker, vmPowerById, queuedVmIds),
+          );
         } catch (error) {
           this.logger.warn(`Worker ${worker.id} claim failed: ${errorMessage(error)}`);
         }
@@ -2225,7 +2247,11 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     await this.workers.touch(workerId, new Date(now).toISOString());
   }
 
-  private async reconcileActive(worker: WorkerRecord, active: ActiveWorker): Promise<void> {
+  private async reconcileActive(
+    worker: WorkerRecord,
+    active: ActiveWorker,
+    vmPowerById?: ReadonlyMap<string, string>,
+  ): Promise<void> {
     const now = Date.now();
     if (active.taskId) {
       const task = await this.tasks.get(active.taskId);
@@ -2276,12 +2302,16 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
         return;
       }
     }
-    const vm = await this.db
-      .selectFrom("vm_instances")
-      .select("power_state")
-      .where("id", "=", worker.vmId)
-      .executeTakeFirst();
-    if (vm?.power_state !== "running") {
+    const vmPowerState = vmPowerById
+      ? vmPowerById.get(worker.vmId)
+      : (
+          await this.db
+            .selectFrom("vm_instances")
+            .select("power_state")
+            .where("id", "=", worker.vmId)
+            .executeTakeFirst()
+        )?.power_state;
+    if (vmPowerState !== "running") {
       await this.failWorker(
         worker.id,
         active,
@@ -2331,17 +2361,29 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async claimAndRun(worker: WorkerRecord): Promise<void> {
+  private async claimAndRun(
+    worker: WorkerRecord,
+    vmPowerById?: ReadonlyMap<string, string>,
+    queuedVmIds?: ReadonlySet<string>,
+  ): Promise<void> {
     if (worker.status !== "idle") return;
-    const vm = await this.db
-      .selectFrom("vm_instances")
-      .select("power_state")
-      .where("id", "=", worker.vmId)
-      .executeTakeFirst();
-    if (vm?.power_state !== "running") return;
+    const vmPowerState = vmPowerById
+      ? vmPowerById.get(worker.vmId)
+      : (
+          await this.db
+            .selectFrom("vm_instances")
+            .select("power_state")
+            .where("id", "=", worker.vmId)
+            .executeTakeFirst()
+        )?.power_state;
+    if (vmPowerState !== "running") return;
     // Read-only queue gate: an idle Worker on an empty queue used to rewrite its
-    // own row (running → idle) every 750ms tick. One EXISTS replaces all of it.
-    if (!(await this.hasQueuedTask(worker.vmId))) return;
+    // own row (running → idle) every 750ms tick. A batch snapshot is only an
+    // advisory gate; claimNext still performs the authoritative transaction.
+    const hasQueuedTask = queuedVmIds
+      ? queuedVmIds.has(worker.vmId)
+      : await this.hasQueuedTask(worker.vmId);
+    if (!hasQueuedTask) return;
     // Claim the Worker row before claiming a task. Archive transitions from
     // idle to archiving with the same precondition, so exactly one wins.
     if (!(await this.workers.claimIdle(worker.id))) return;
@@ -2451,6 +2493,19 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
       .limit(1)
       .executeTakeFirst();
     return Boolean(row);
+  }
+
+  private async queuedVmIds(vmIds: readonly string[]): Promise<ReadonlySet<string>> {
+    const uniqueVmIds = [...new Set(vmIds)];
+    if (uniqueVmIds.length === 0) return new Set<string>();
+    const rows = await this.db
+      .selectFrom("tasks")
+      .select("vm_id")
+      .where("vm_id", "in", uniqueVmIds)
+      .where("status", "=", "queued")
+      .groupBy("vm_id")
+      .execute();
+    return new Set(rows.map((row) => row.vm_id));
   }
 
   /**

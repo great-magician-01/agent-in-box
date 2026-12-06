@@ -353,10 +353,20 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
   }
 
   async purgeExpiredSessions(): Promise<number> {
+    const cutoff = nowIso(this.now());
+    // Collect the ids first so the in-memory throttle map does not retain one
+    // entry per session that the database has already expired and deleted.
+    const expired = await this.db
+      .selectFrom("auth_sessions")
+      .select("id")
+      .where("expires_at", "<=", cutoff)
+      .execute();
+    if (expired.length === 0) return 0;
     const result = await this.db
       .deleteFrom("auth_sessions")
-      .where("expires_at", "<=", nowIso(this.now()))
+      .where("expires_at", "<=", cutoff)
       .executeTakeFirst();
+    for (const session of expired) this.lastSeenWrites.delete(session.id);
     return Number(result.numDeletedRows ?? 0);
   }
 

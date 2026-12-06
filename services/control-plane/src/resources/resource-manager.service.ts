@@ -16,6 +16,7 @@ import type {
   SupervisorVmState,
   VmPowerState,
 } from "@agent-in-box/protocol";
+import { ACTIVE_TASK_STATUSES } from "@agent-in-box/protocol";
 import { nowIso } from "../persistence/time";
 import { KYSELY } from "../persistence/tokens";
 import type { DatabaseSchema } from "../persistence/schema";
@@ -30,12 +31,9 @@ import {
   effectiveBudgetBytes,
   idleSuspendDecision,
   SUSPEND_BLOCKING_WORKER_STATUSES,
-  isSuspendBlockingWorkerStatus,
   isVmPowerStartable,
   maxIsoTimestamp,
-  type ResourceTaskRow,
   type ResourceVmRow,
-  type ResourceWorkerRow,
 } from "./resource-policy";
 
 export const RESOURCE_MANAGER_OPTIONS = Symbol("AGENT_IN_BOX_RESOURCE_MANAGER_OPTIONS");
@@ -65,12 +63,16 @@ function hostFreeMemoryBytes(): number {
   return freemem();
 }
 
-interface IdleTaskRow extends ResourceTaskRow {
-  updated_at: string;
+interface IdleTaskCounts {
+  vm_id: string;
+  active_task_count: number;
+  latest_updated_at: string | null;
 }
 
-interface IdleWorkerRow extends ResourceWorkerRow {
-  last_active_at: string;
+interface IdleWorkerCounts {
+  vm_id: string;
+  blocking_worker_count: number;
+  latest_active_at: string | null;
 }
 
 @Injectable()
@@ -152,10 +154,9 @@ export class ResourceManagerService implements OnModuleInit, OnModuleDestroy {
       await this.suspendIdleVms(policy, now, suspendedVmIds);
     }
 
-    if (
-      startedVmIds.length + resumedVmIds.length + suspendedVmIds.length + waitingTaskIds.length >
-      0
-    ) {
+    const changed =
+      startedVmIds.length + resumedVmIds.length + suspendedVmIds.length + waitingTaskIds.length > 0;
+    if (changed) {
       await this.outbox.append(
         "resource.changed",
         {
@@ -168,7 +169,9 @@ export class ResourceManagerService implements OnModuleInit, OnModuleDestroy {
       );
     }
     return {
-      report: await this.report(),
+      // Reuse the opening snapshot when nothing changed; an action may have
+      // altered power or queue state, so that path re-samples the report.
+      report: changed ? await this.report() : report,
       startedVmIds,
       resumedVmIds,
       suspendedVmIds,
@@ -200,8 +203,40 @@ export class ResourceManagerService implements OnModuleInit, OnModuleDestroy {
         .select(["id", "name", "power_state", "memory_bytes", "created_at", "last_started_at"])
         .orderBy("created_at", "asc")
         .execute(),
-      this.db.selectFrom("tasks").select(["vm_id", "status", "updated_at"]).execute(),
-      this.db.selectFrom("workers").select(["vm_id", "status", "last_active_at"]).execute(),
+      this.db
+        .selectFrom("tasks")
+        .select("vm_id")
+        .select((builder) => [
+          builder.fn
+            .count<number>("id")
+            .filterWhere("status", "in", [...ACTIVE_TASK_STATUSES])
+            .as("active_task_count"),
+          builder.fn
+            .count<number>("id")
+            .filterWhere("status", "=", "queued")
+            .as("queued_task_count"),
+          builder.fn
+            .count<number>("id")
+            .filterWhere("status", "=", "waiting_vm")
+            .as("waiting_vm_task_count"),
+          builder.fn
+            .count<number>("id")
+            .filterWhere("status", "=", "waiting_resources")
+            .as("waiting_resource_task_count"),
+        ])
+        .groupBy("vm_id")
+        .execute(),
+      this.db
+        .selectFrom("workers")
+        .select("vm_id")
+        .select((builder) =>
+          builder.fn
+            .count<number>("id")
+            .filterWhere("status", "not in", ["archived", "failed"])
+            .as("active_worker_count"),
+        )
+        .groupBy("vm_id")
+        .execute(),
     ]);
     return buildResourceReport({
       now: nowIso(),
@@ -209,8 +244,17 @@ export class ResourceManagerService implements OnModuleInit, OnModuleDestroy {
       freeMemoryBytes: this.freeMemoryBytes(),
       policy,
       vms: vms as ResourceVmRow[],
-      tasks,
-      workers,
+      tasks: tasks.map((row) => ({
+        vmId: row.vm_id,
+        activeTaskCount: Number(row.active_task_count),
+        queuedTaskCount: Number(row.queued_task_count),
+        waitingVmTaskCount: Number(row.waiting_vm_task_count),
+        waitingResourceTaskCount: Number(row.waiting_resource_task_count),
+      })),
+      workers: workers.map((row) => ({
+        vmId: row.vm_id,
+        activeWorkerCount: Number(row.active_worker_count),
+      })),
     });
   }
 
@@ -348,52 +392,54 @@ export class ResourceManagerService implements OnModuleInit, OnModuleDestroy {
     now: Date,
     suspendedVmIds: string[],
   ): Promise<void> {
-    const [vms, tasks, workers, leases] = await Promise.all([
-      this.db
-        .selectFrom("vm_instances")
-        .select(["id", "name", "power_state", "created_at", "last_started_at"])
-        .where("power_state", "=", "running")
-        .execute(),
-      this.db.selectFrom("tasks").select(["vm_id", "status", "updated_at"]).execute(),
-      this.db.selectFrom("workers").select(["vm_id", "status", "last_active_at"]).execute(),
-      this.db.selectFrom("vm_leases").select(["vm_id", "expires_at"]).execute(),
-    ]);
+    const vms = await this.db
+      .selectFrom("vm_instances")
+      .select(["id", "name", "power_state", "created_at", "last_started_at"])
+      .where("power_state", "=", "running")
+      .execute();
     if (vms.length === 0) return;
+    const vmIds = vms.map((vm) => vm.id);
+    const [tasks, workers, leases] = await Promise.all([
+      this.db
+        .selectFrom("tasks")
+        .select("vm_id")
+        .select((builder) => [
+          builder.fn
+            .count<number>("id")
+            .filterWhere("status", "in", [...ACTIVE_TASK_STATUSES])
+            .as("active_task_count"),
+          // Include terminal history: a just-finished task must still delay the
+          // idle timer, exactly like the previous full-row scan did.
+          builder.fn.max<string>("updated_at").as("latest_updated_at"),
+        ])
+        .where("vm_id", "in", vmIds)
+        .groupBy("vm_id")
+        .execute(),
+      this.db
+        .selectFrom("workers")
+        .select("vm_id")
+        .select((builder) => [
+          builder.fn
+            .count<number>("id")
+            .filterWhere("status", "in", [...SUSPEND_BLOCKING_WORKER_STATUSES])
+            .as("blocking_worker_count"),
+          // Archived and failed Workers also count as recent activity.
+          builder.fn.max<string>("last_active_at").as("latest_active_at"),
+        ])
+        .where("vm_id", "in", vmIds)
+        .groupBy("vm_id")
+        .execute(),
+      this.db
+        .selectFrom("vm_leases")
+        .select(["vm_id", "expires_at"])
+        .where("vm_id", "in", vmIds)
+        .execute(),
+    ]);
 
-    const activeTaskCount = new Map<string, number>();
-    const latestTaskAt = new Map<string, string>();
-    for (const task of tasks as IdleTaskRow[]) {
-      if (
-        [
-          "created",
-          "waiting_resources",
-          "waiting_vm",
-          "queued",
-          "running",
-          "waiting_approval",
-          "waiting_human",
-          "blocked",
-        ].includes(task.status)
-      ) {
-        activeTaskCount.set(task.vm_id, (activeTaskCount.get(task.vm_id) ?? 0) + 1);
-      }
-      latestTaskAt.set(
-        task.vm_id,
-        maxIsoTimestamp([latestTaskAt.get(task.vm_id), task.updated_at]) ?? task.updated_at,
-      );
-    }
-    const attachedWorkers = new Map<string, number>();
-    const latestWorkerAt = new Map<string, string>();
-    for (const worker of workers as IdleWorkerRow[]) {
-      if (isSuspendBlockingWorkerStatus(worker.status)) {
-        attachedWorkers.set(worker.vm_id, (attachedWorkers.get(worker.vm_id) ?? 0) + 1);
-      }
-      latestWorkerAt.set(
-        worker.vm_id,
-        maxIsoTimestamp([latestWorkerAt.get(worker.vm_id), worker.last_active_at]) ??
-          worker.last_active_at,
-      );
-    }
+    const taskCounts = new Map((tasks as IdleTaskCounts[]).map((row) => [row.vm_id, row] as const));
+    const workerCounts = new Map(
+      (workers as IdleWorkerCounts[]).map((row) => [row.vm_id, row] as const),
+    );
     const leaseVmIds = new Set(
       leases
         .filter((lease) => Date.parse(lease.expires_at) > now.getTime())
@@ -401,16 +447,19 @@ export class ResourceManagerService implements OnModuleInit, OnModuleDestroy {
     );
 
     for (const vm of vms) {
+      const taskCountsForVm = taskCounts.get(vm.id);
+      const workerCountsForVm = workerCounts.get(vm.id);
       const blockers: string[] = [];
-      if ((activeTaskCount.get(vm.id) ?? 0) > 0) blockers.push("active_tasks");
-      if ((attachedWorkers.get(vm.id) ?? 0) > 0) blockers.push("worker_connected");
+      if (Number(taskCountsForVm?.active_task_count ?? 0) > 0) blockers.push("active_tasks");
+      if (Number(workerCountsForVm?.blocking_worker_count ?? 0) > 0)
+        blockers.push("worker_connected");
       if (leaseVmIds.has(vm.id)) blockers.push("execution_lease");
       const idleSince = new Date(
         Date.parse(
           maxIsoTimestamp([
             vm.last_started_at ?? vm.created_at,
-            latestTaskAt.get(vm.id),
-            latestWorkerAt.get(vm.id),
+            taskCountsForVm?.latest_updated_at,
+            workerCountsForVm?.latest_active_at,
           ]) ?? vm.created_at,
         ),
       );

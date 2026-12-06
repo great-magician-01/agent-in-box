@@ -202,6 +202,20 @@ describe("ModelBrokerService", () => {
     expect(upstreamRequests[0]).toMatchObject({ model: "mock-cua", stream: true });
   });
 
+  it("drops rate-limit buckets for revoked and expired tokens", async () => {
+    await callBroker({ model: "mock-cua", messages: [{ role: "user", content: "hi" }] });
+    const runtime = broker as unknown as { recentRequests: Map<string, number[]> };
+    expect(runtime.recentRequests.has(token.context.id)).toBe(true);
+
+    runtime.recentRequests.set(token.context.id, [Date.now() - 120_000]);
+    await broker.pruneOldRequests();
+    expect(runtime.recentRequests.has(token.context.id)).toBe(false);
+
+    runtime.recentRequests.set(token.context.id, [Date.now()]);
+    await tokens.revoke(token.context.id, "test_revoke");
+    expect(runtime.recentRequests.has(token.context.id)).toBe(false);
+  });
+
   it("rejects a model outside the token whitelist without calling upstream", async () => {
     const result = await callBroker({ model: "other-model", messages: [] });
     expect(result.status).toBe(403);

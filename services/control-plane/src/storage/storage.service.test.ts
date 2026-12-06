@@ -11,7 +11,7 @@ import {
 } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { readAppConfig, storageLayout, writeAppConfig } from "@agent-in-box/config";
 import { AppDatabase } from "../persistence/database";
 import { CatalogRepository } from "../persistence/repositories/catalog-repository";
@@ -373,6 +373,23 @@ describe("storage migration", () => {
 });
 
 describe("storage report and cleanup", () => {
+  it("shares one directory scan between concurrent reports", async () => {
+    const fixture = await createFixture();
+    const internal = fixture.service as unknown as {
+      buildReport: (root: string, layout: unknown) => Promise<unknown>;
+    };
+    const spy = vi.spyOn(internal, "buildReport");
+    const [first, second] = await Promise.all([
+      fixture.service.getReport(),
+      fixture.service.getReport(),
+    ]);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(second).toBe(first);
+
+    await fixture.service.getReport();
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
   it("reports category usage and only deletes the download cache", async () => {
     const fixture = await createFixture();
     const report = await fixture.service.getReport();

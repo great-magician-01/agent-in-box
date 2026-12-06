@@ -162,11 +162,25 @@ export async function probeWindowsVirtualization(
 
 @Injectable()
 export class HostInspectionService {
+  private readonly inspectInFlight = new Map<string, Promise<HostInspectionReport>>();
+
   constructor(private readonly database: DatabaseService) {}
 
   async inspect(dataRoot?: string): Promise<HostInspectionReport> {
-    const platform = process.platform;
     const resolvedDataRoot = path.resolve(dataRoot?.trim() || this.database.dataRoot);
+    const existing = this.inspectInFlight.get(resolvedDataRoot);
+    if (existing) return existing;
+    const promise = this.inspectOnce(resolvedDataRoot).finally(() => {
+      if (this.inspectInFlight.get(resolvedDataRoot) === promise) {
+        this.inspectInFlight.delete(resolvedDataRoot);
+      }
+    });
+    this.inspectInFlight.set(resolvedDataRoot, promise);
+    return promise;
+  }
+
+  private async inspectOnce(resolvedDataRoot: string): Promise<HostInspectionReport> {
+    const platform = process.platform;
 
     const virtualization: VirtualizationProbe =
       platform === "win32"

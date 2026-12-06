@@ -22,6 +22,8 @@ import {
 const CONSOLE_TICKET_TTL_MS = 60_000;
 const CONSOLE_LEASE_TTL_MS = 15_000;
 const CONSOLE_UPSTREAM_TIMEOUT_MS = 15_000;
+const CONSOLE_DOWNSTREAM_HIGH_WATER_BYTES = 8 * 1024 * 1024;
+const CONSOLE_HANDSHAKE_MAX_BYTES = 1024 * 1024;
 const LOOPBACK_ADDRESSES = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 const RFB_VERSION = "RFB 003.008\n";
 
@@ -189,6 +191,8 @@ export class ConsoleService implements OnModuleDestroy {
     let clientReady = false;
     let upstreamReady = false;
     let pendingUpstream = Buffer.alloc(0);
+    let sendQueue = Promise.resolve();
+    let queuedSendBytes = 0;
 
     const destroyAll = (): void => {
       try {
@@ -211,6 +215,49 @@ export class ConsoleService implements OnModuleDestroy {
       websocket.close(code, reason.slice(0, 100));
       const forceClose = setTimeout(() => websocket.terminate(), 250);
       forceClose.unref();
+    };
+
+    /**
+     * All downstream frames share one ordered send queue. Screen chunks pause
+     * the upstream socket until their send callback fires, so a browser that
+     * stops consuming applies real backpressure instead of growing the
+     * WebSocket queue without bound. Handshake replies ride the same queue and
+     * therefore cannot overtake server-initiated data.
+     */
+    const queueSend = (data: Buffer, options: { pauseUpstream?: boolean } = {}): void => {
+      if (closed) return;
+      if (
+        websocket.bufferedAmount + queuedSendBytes + data.byteLength >
+        CONSOLE_DOWNSTREAM_HIGH_WATER_BYTES
+      ) {
+        close(1009, "VNC client is not consuming data");
+        return;
+      }
+      const source = options.pauseUpstream ? active : null;
+      source?.pause();
+      queuedSendBytes += data.byteLength;
+      sendQueue = sendQueue.then(
+        () =>
+          new Promise<void>((resolve) => {
+            if (closed) {
+              queuedSendBytes -= data.byteLength;
+              resolve();
+              return;
+            }
+            try {
+              websocket.send(data, { binary: true }, (error) => {
+                queuedSendBytes -= data.byteLength;
+                if (error) close(1011, "VNC client send failed");
+                else if (source && source === active && !closed) source.resume();
+                resolve();
+              });
+            } catch {
+              queuedSendBytes -= data.byteLength;
+              close(1011, "VNC client send failed");
+              resolve();
+            }
+          }),
+      );
     };
 
     const forwardFrames = async (chunk: Buffer): Promise<void> => {
@@ -237,14 +284,14 @@ export class ConsoleService implements OnModuleDestroy {
       if (pendingUpstream.length > 0) {
         const chunk = pendingUpstream;
         pendingUpstream = Buffer.alloc(0);
-        websocket.send(chunk, { binary: true });
+        queueSend(chunk, { pauseUpstream: true });
       }
     };
 
     // The browser always sees a plain RFB 3.8 no-auth server. The real
     // (TLS/VeNCrypt) negotiation happens between this process and QEMU, so
     // security bytes never reach the renderer.
-    websocket.send(RFB_VERSION, { binary: true });
+    queueSend(Buffer.from(RFB_VERSION));
 
     const connectTimer = setTimeout(() => {
       close(1011, "VNC connection timed out");
@@ -283,14 +330,15 @@ export class ConsoleService implements OnModuleDestroy {
         active.on("data", (data) => {
           const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
           if (!clientReady) {
-            pendingUpstream = Buffer.concat([pendingUpstream, chunk]);
+            if (pendingUpstream.length + chunk.length > CONSOLE_HANDSHAKE_MAX_BYTES) {
+              close(1009, "VNC handshake buffer exceeded");
+              return;
+            }
+            pendingUpstream =
+              pendingUpstream.length === 0 ? chunk : Buffer.concat([pendingUpstream, chunk]);
             return;
           }
-          try {
-            websocket.send(chunk, { binary: true });
-          } catch {
-            close();
-          }
+          queueSend(chunk, { pauseUpstream: true });
         });
         active.on("error", () => close(1011, "VNC server unavailable"));
         active.on("close", () => close(1000, "VNC server closed"));
@@ -315,7 +363,7 @@ export class ConsoleService implements OnModuleDestroy {
         try {
           if (!clientReady) {
             const result = handshake.feed(chunk);
-            if (result.reply) websocket.send(result.reply, { binary: true });
+            if (result.reply) queueSend(result.reply);
             if (!result.done) return;
             clientReady = true;
             // ServerInit may already be waiting; send it before client frames.

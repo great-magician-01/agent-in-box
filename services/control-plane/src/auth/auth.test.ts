@@ -126,6 +126,25 @@ describe("AuthService", () => {
     await expect(auth.login({ accessKey: readKey() })).resolves.toBeTruthy();
   });
 
+  it("purges in-memory last-seen throttles together with expired sessions", async () => {
+    let now = new Date("2026-01-01T00:00:00.000Z");
+    const expiring = new AuthService(ctx.app.db, {
+      accessKeyPath,
+      sessionTtlMs: 1000,
+      now: () => now,
+    });
+    await expiring.onModuleInit();
+    const result = await expiring.login({ accessKey: readKey() });
+    const cookie = sessionCookieHeader({ token: result.token, maxAgeSeconds: 1 });
+    await expect(expiring.authenticateRequest({ cookie })).resolves.not.toBeNull();
+    const internal = expiring as unknown as { lastSeenWrites: Map<string, number> };
+    expect(internal.lastSeenWrites.size).toBe(1);
+
+    now = new Date("2026-01-01T00:00:02.000Z");
+    await expect(expiring.purgeExpiredSessions()).resolves.toBe(1);
+    expect(internal.lastSeenWrites.size).toBe(0);
+  });
+
   it("expires sessions without relying on process memory", async () => {
     let now = new Date("2026-01-01T00:00:00.000Z");
     const expiring = new AuthService(ctx.app.db, {

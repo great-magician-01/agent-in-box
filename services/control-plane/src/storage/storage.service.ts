@@ -166,6 +166,7 @@ export class StorageService {
   private readonly hostname: string;
   private readonly pid: number;
   private readonly now: () => Date;
+  private readonly reportInFlight = new Map<string, Promise<StorageReport>>();
 
   constructor(
     private readonly database: DatabaseService,
@@ -812,7 +813,17 @@ export class StorageService {
 
   async getReport(): Promise<StorageReport> {
     const root = this.currentRoot();
+    const existing = this.reportInFlight.get(root);
+    if (existing) return existing;
     const layout = this.currentLayout();
+    const promise = this.buildReport(root, layout).finally(() => {
+      if (this.reportInFlight.get(root) === promise) this.reportInFlight.delete(root);
+    });
+    this.reportInFlight.set(root, promise);
+    return promise;
+  }
+
+  private async buildReport(root: string, layout: StorageLayoutInfo): Promise<StorageReport> {
     const space = await diskSpace(root);
     const categories = await Promise.all(
       STORAGE_CATEGORIES.map(async (category): Promise<StorageCategoryUsage> => {

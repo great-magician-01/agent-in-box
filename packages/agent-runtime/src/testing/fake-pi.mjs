@@ -49,6 +49,15 @@ process.stdin.on("data", (chunk) => {
           sessionId: resumed ? "resumed-session" : "fake-session",
           sessionFile,
           model: { id: "mock-cua" },
+          messageCount: Number(process.env.FAKE_PI_MESSAGE_COUNT || "2"),
+        });
+        break;
+      case "get_last_assistant_text":
+        response(command.id, "get_last_assistant_text", {
+          text:
+            process.env.FAKE_PI_ASSISTANT_TEXT !== undefined
+              ? process.env.FAKE_PI_ASSISTANT_TEXT
+              : "done",
         });
         break;
       case "get_messages":

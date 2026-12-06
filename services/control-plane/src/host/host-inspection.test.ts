@@ -1,3 +1,5 @@
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   buildHostInspection,
@@ -5,7 +7,7 @@ import {
   parseWindowsVirtualizationOutput,
   type HostProbeSnapshot,
 } from "./host-inspection";
-import { probeWindowsVirtualization } from "./host-inspection.service";
+import { HostInspectionService, probeWindowsVirtualization } from "./host-inspection.service";
 
 const GIB = 1024 * 1024 * 1024;
 
@@ -149,5 +151,25 @@ describe("host inspection", () => {
     const unknown = await probeWindowsVirtualization(vi.fn().mockRejectedValue(failure));
     expect(unknown.detection).toBe("unknown");
     expect(unknown.message).toContain("Access denied");
+  });
+
+  it("merges concurrent inspections per data root", async () => {
+    const service = new HostInspectionService({
+      dataRoot: path.join(os.tmpdir(), "aib-host-inspection"),
+    } as never);
+    const internal = service as unknown as {
+      inspectOnce: (root: string) => Promise<unknown>;
+    };
+    const spy = vi.spyOn(internal, "inspectOnce").mockResolvedValue({} as never);
+
+    const [first, second] = await Promise.all([service.inspect(), service.inspect()]);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(first).toBe(second);
+
+    await service.inspect();
+    expect(spy).toHaveBeenCalledTimes(2);
+
+    await service.inspect(process.cwd());
+    expect(spy).toHaveBeenCalledTimes(3);
   });
 });

@@ -72,6 +72,7 @@ export class ModelBrokerService implements OnModuleInit, OnModuleDestroy {
   private inFlightRequests = 0;
   private inFlightBytes = 0;
   private retentionTimer: NodeJS.Timeout | null = null;
+  private removeRevocationObserver: (() => void) | null = null;
   private listening = false;
 
   constructor(
@@ -119,6 +120,11 @@ export class ModelBrokerService implements OnModuleInit, OnModuleDestroy {
     this.listening = true;
     this.retentionTimer = setInterval(() => void this.pruneOldRequests(), this.retentionIntervalMs);
     this.retentionTimer.unref();
+    // Rate-limit history is keyed by token id. Drop it as soon as the token is
+    // revoked instead of retaining one array per historical token forever.
+    this.removeRevocationObserver = this.tokens.onRevocation((tokenId) => {
+      this.recentRequests.delete(tokenId);
+    });
   }
 
   /**
@@ -127,6 +133,7 @@ export class ModelBrokerService implements OnModuleInit, OnModuleDestroy {
    * the task is then not terminal.
    */
   async pruneOldRequests(now: Date = new Date()): Promise<number> {
+    this.pruneRecentRequests(now.getTime());
     const cutoff = retentionCutoff(now);
     const result = await this.db
       .deleteFrom("model_requests")
@@ -148,6 +155,8 @@ export class ModelBrokerService implements OnModuleInit, OnModuleDestroy {
   }
 
   async onModuleDestroy(): Promise<void> {
+    this.removeRevocationObserver?.();
+    this.removeRevocationObserver = null;
     if (this.retentionTimer) clearInterval(this.retentionTimer);
     this.retentionTimer = null;
     for (const controller of this.activeControllers) controller.abort();
@@ -496,6 +505,14 @@ export class ModelBrokerService implements OnModuleInit, OnModuleDestroy {
     }
     recent.push(now);
     this.recentRequests.set(tokenId, recent);
+  }
+
+  private pruneRecentRequests(now: number): void {
+    for (const [tokenId, times] of this.recentRequests) {
+      const recent = times.filter((time) => now - time < 60_000);
+      if (recent.length === 0) this.recentRequests.delete(tokenId);
+      else if (recent.length !== times.length) this.recentRequests.set(tokenId, recent);
+    }
   }
 
   private json(response: ServerResponse, status: number, body: unknown): void {

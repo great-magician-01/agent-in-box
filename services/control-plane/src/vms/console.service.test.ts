@@ -59,6 +59,7 @@ describe("ConsoleService", () => {
   let vncPort: number;
   let upstreamData: Buffer;
   let splitHandshake: boolean;
+  let floodAfterSecurity: number;
   let activeSockets: net.Socket[];
 
   beforeEach(async () => {
@@ -66,9 +67,11 @@ describe("ConsoleService", () => {
     leases = new LeaseService(ctx.app.db, new LeaseRepository(ctx.app.db));
     upstreamData = Buffer.alloc(0);
     splitHandshake = false;
+    floodAfterSecurity = 0;
     activeSockets = [];
     vncServer = net.createServer((socket) => {
       activeSockets.push(socket);
+      socket.on("error", () => undefined);
       socket.write(RFB_VERSION);
       void (async () => {
         await readExactly(socket, 12); // client version
@@ -79,6 +82,12 @@ describe("ConsoleService", () => {
           socket.write(security.subarray(1));
         } else {
           socket.write(security);
+        }
+        if (floodAfterSecurity > 0) {
+          // Complete the proxy's security negotiation, then leave more data
+          // pending than the browser-side handshake buffer may hold.
+          socket.write(Buffer.concat([Buffer.alloc(4), Buffer.alloc(floodAfterSecurity)]));
+          return;
         }
         await readExactly(socket, 1); // None
         socket.write(Buffer.concat([Buffer.alloc(4), serverInit()]));
@@ -207,6 +216,17 @@ describe("ConsoleService", () => {
     // openConsole waits for ServerInit, which must arrive despite the split.
     const { socket } = await openConsole(session);
     socket.close();
+  });
+
+  it("bounds upstream bytes while the browser has not finished the handshake", async () => {
+    floodAfterSecurity = 2 * 1024 * 1024;
+    const session = await consoles.openSession(ctx.vmId);
+    const socket = new WebSocket(`ws://127.0.0.1:${httpPort}${session.webSocketUrl}`);
+    await once(socket, "open");
+    const closed = new Promise<number>((resolve) => {
+      socket.once("close", (code: number) => resolve(code));
+    });
+    await expect(closed).resolves.toBe(1009);
   });
 
   it("rejects input after the Lease is gone without forwarding bytes", async () => {

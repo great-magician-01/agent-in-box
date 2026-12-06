@@ -31,6 +31,9 @@ interface SessionRecord {
   events: EventEnvelope[];
   eventBytes: number;
   streams: Set<ServerResponse<IncomingMessage>>;
+  unsubscribe: () => void;
+  released: boolean;
+  terminalSent: boolean;
 }
 
 const MAX_REPLAY_EVENTS = 1000;
@@ -198,8 +201,7 @@ export class WorkerRpcServer {
     const record = this.requireSession(sessionId);
     const action = match[2];
     if (request.method === "DELETE" && !action) {
-      for (const stream of record.streams) stream.end();
-      this.sessions.delete(sessionId);
+      this.release(record);
       await this.options.engine.close(sessionId);
       this.json(response, 200, { closed: true });
       return;
@@ -258,6 +260,11 @@ export class WorkerRpcServer {
         const archived = await this.options.engine.archive(sessionId);
         record.handle = { ...record.handle, archiveRef: archived.archiveRef };
         record.status = "archived";
+        // The engine has stopped the session. Make the normal end explicit
+        // before the SSE streams close, then drop all replay state. Restore
+        // only needs archiveRef, never this record.
+        this.finishTerminal(record);
+        this.release(record);
         this.json(response, 200, archived);
         break;
       }
@@ -266,10 +273,7 @@ export class WorkerRpcServer {
 
   private register(spec: WorkerSessionSpec, handle: WorkerSessionHandle): WorkerSessionView {
     const previous = this.sessions.get(handle.sessionId);
-    if (previous) {
-      for (const stream of previous.streams) stream.end();
-      this.sessions.delete(handle.sessionId);
-    }
+    if (previous) this.release(previous);
     const record: SessionRecord = {
       workerId: spec.workerId,
       handle,
@@ -279,10 +283,19 @@ export class WorkerRpcServer {
       events: [],
       eventBytes: 0,
       streams: new Set(),
+      unsubscribe: () => undefined,
+      released: false,
+      terminalSent: false,
     };
     this.sessions.set(handle.sessionId, record);
-    this.options.engine.subscribe(handle.sessionId, (event) => {
-      if (event.type === "session_failed") record.status = "failed";
+    record.unsubscribe = this.options.engine.subscribe(handle.sessionId, (event) => {
+      // A released generation must not repopulate an event ring after archive
+      // or after a same-id resume replaced it.
+      if (record.released) return;
+      if (event.type === "session_failed" || event.type === "session_ended") {
+        record.terminalSent = true;
+        record.status = event.type === "session_failed" ? "failed" : record.status;
+      }
       const turn = event.turn ?? record.currentTurn ?? undefined;
       const safeEvent = sanitizeEventValue({
         ...event,
@@ -308,6 +321,40 @@ export class WorkerRpcServer {
       }
     });
     return this.view(record);
+  }
+
+  private finishTerminal(record: SessionRecord): void {
+    if (record.terminalSent || record.released) return;
+    record.terminalSent = true;
+    const envelope: EventEnvelope = {
+      id: record.nextEventId++,
+      sessionId: record.handle.sessionId,
+      event: { type: "session_ended", reason: "completed" },
+    };
+    for (const stream of [...record.streams]) {
+      if (!writeSse(stream, envelope)) this.dropStream(record, stream);
+    }
+  }
+
+  /**
+   * Idempotently detach a generation: stop the engine subscription, drop its
+   * replay ring and streams, and only remove the map entry when it still points
+   * at this exact record. A delayed old archive must never delete a newer
+   * generation that resumed with the same session id.
+   */
+  private release(record: SessionRecord): void {
+    if (!record.released) {
+      record.released = true;
+      record.unsubscribe();
+    }
+    record.events.length = 0;
+    record.eventBytes = 0;
+    record.currentTurn = null;
+    for (const stream of record.streams) stream.end();
+    record.streams.clear();
+    if (this.sessions.get(record.handle.sessionId) === record) {
+      this.sessions.delete(record.handle.sessionId);
+    }
   }
 
   private events(

@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import type { SupervisorVmState, VmPowerState } from "@agent-in-box/protocol";
 import { nowIso } from "../persistence/time";
 import { CatalogRepository } from "../persistence/repositories/catalog-repository";
@@ -7,6 +7,7 @@ import { LeaseRepository } from "../persistence/repositories/lease-repository";
 import { TaskRepository } from "../persistence/repositories/task-repository";
 import { LeaseService } from "../persistence/services/lease-service";
 import { TaskService } from "../persistence/services/task-service";
+import { WorkerRepository } from "../persistence/repositories/worker-repository";
 import { createTestContext, type TestContext } from "../persistence/testing/fixtures";
 import { SettingsService, SETTINGS_KEYS } from "../settings/settings.service";
 import type { SupervisorClient } from "../vms/supervisor.client";
@@ -256,6 +257,136 @@ describe("ResourceManagerService", () => {
       .execute();
     await service.reconcile();
     expect(calls.filter((call) => call.startsWith("suspend:"))).toEqual([]);
+  });
+
+  it("aggregates task and Worker counts by VM without materializing history", async () => {
+    const queued = await createTask("queued");
+    const running = await createTask("running");
+    const completed = await createTask("completed");
+    await ctx.app.db
+      .updateTable("tasks")
+      .set({ status: "queued" })
+      .where("id", "=", queued)
+      .execute();
+    await ctx.app.db
+      .updateTable("tasks")
+      .set({ status: "running" })
+      .where("id", "=", running)
+      .execute();
+    await ctx.app.db
+      .updateTable("tasks")
+      .set({ status: "completed" })
+      .where("id", "=", completed)
+      .execute();
+    const workers = new WorkerRepository(ctx.app.db);
+    const activeWorker = await workers.createWorker({
+      projectId: ctx.projectId,
+      vmId: ctx.vmId,
+      conversationId: ctx.conversationId,
+      engineType: "pi-rpc",
+      engineVersion: "1.5.1",
+      capabilitySet: ["computer_use"],
+    });
+    const archivedWorker = await workers.createWorker({
+      projectId: ctx.projectId,
+      vmId: ctx.vmId,
+      conversationId: ctx.conversationId,
+      engineType: "pi-rpc",
+      engineVersion: "1.5.1",
+      capabilitySet: ["computer_use"],
+    });
+    await ctx.app.db
+      .updateTable("workers")
+      .set({ status: "idle" })
+      .where("id", "=", activeWorker.id)
+      .execute();
+    await ctx.app.db
+      .updateTable("workers")
+      .set({ status: "archived", archived_at: nowIso() })
+      .where("id", "=", archivedWorker.id)
+      .execute();
+
+    const report = await service.report();
+    expect(report.queuedTaskCount).toBe(1);
+    expect(report.waitingVmTaskCount).toBe(0);
+    expect(report.waitingResourceTaskCount).toBe(0);
+    expect(report.allocations).toEqual([
+      expect.objectContaining({
+        vmId: ctx.vmId,
+        activeTaskCount: 2,
+        queuedTaskCount: 1,
+        activeWorkerCount: 1,
+      }),
+    ]);
+  });
+
+  it("keeps terminal task and archived Worker activity in the idle timer", async () => {
+    await policy({ idleSuspendEnabled: true, idleSuspendTimeoutMs: 5 * 60_000 });
+    await ctx.app.db
+      .updateTable("vm_instances")
+      .set({ power_state: "running", last_started_at: "2026-11-11T10:00:00.000Z" })
+      .where("id", "=", ctx.vmId)
+      .execute();
+    const taskId = await createTask("recently finished");
+    await ctx.app.db
+      .updateTable("tasks")
+      .set({ status: "completed", updated_at: "2026-11-11T11:59:00.000Z" })
+      .where("id", "=", taskId)
+      .execute();
+
+    const first = await service.reconcile();
+    expect(first.suspendedVmIds).toEqual([]);
+
+    await ctx.app.db
+      .updateTable("tasks")
+      .set({ updated_at: "2026-11-11T10:00:00.000Z" })
+      .where("id", "=", taskId)
+      .execute();
+    const workers = new WorkerRepository(ctx.app.db);
+    const archivedWorker = await workers.createWorker({
+      projectId: ctx.projectId,
+      vmId: ctx.vmId,
+      conversationId: ctx.conversationId,
+      engineType: "pi-rpc",
+      engineVersion: "1.5.1",
+      capabilitySet: ["computer_use"],
+    });
+    await ctx.app.db
+      .updateTable("workers")
+      .set({
+        status: "archived",
+        archived_at: "2026-11-11T11:58:00.000Z",
+        last_active_at: "2026-11-11T11:58:00.000Z",
+      })
+      .where("id", "=", archivedWorker.id)
+      .execute();
+
+    const second = await service.reconcile();
+    expect(second.suspendedVmIds).toEqual([]);
+
+    await ctx.app.db
+      .updateTable("workers")
+      .set({ last_active_at: "2026-11-11T10:00:00.000Z" })
+      .where("id", "=", archivedWorker.id)
+      .execute();
+    const third = await service.reconcile();
+    expect(third.suspendedVmIds).toEqual([ctx.vmId]);
+  });
+
+  it("reuses the opening report when reconcile makes no changes", async () => {
+    const executor = ctx.app.db.getExecutor() as unknown as {
+      executeQuery: (...args: unknown[]) => Promise<unknown>;
+    };
+    const querySpy = vi.spyOn(executor, "executeQuery");
+    const taskAggregates = (): number =>
+      querySpy.mock.calls.filter(([query]) => {
+        const compiled = query as { sql: string };
+        return /from "tasks".*group by "vm_id"/s.test(compiled.sql);
+      }).length;
+
+    querySpy.mockClear();
+    await service.reconcile();
+    expect(taskAggregates()).toBe(1);
   });
 
   it("suspends an idle running VM after the configured timeout", async () => {

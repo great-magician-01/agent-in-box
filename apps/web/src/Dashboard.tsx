@@ -263,51 +263,105 @@ export function Dashboard({
     return () => window.removeEventListener(THEME_EVENT, syncTheme);
   }, []);
 
-  const reload = useCallback(async () => {
-    setLoadError(null);
-    try {
-      const [nextHost, nextStorage, nextSettings] = await Promise.all([
-        api.hostInspection(runtime.dataRoot),
-        api.storage(),
-        api.settings(),
-      ]);
-      setHost(nextHost);
-      setStorage(nextStorage);
-      setSettings(nextSettings);
-      setReserveGb(formatGb(nextSettings.resourcePolicy.hostReserveBytes));
-      setAutoStart(nextSettings.resourcePolicy.autoStartPolicy);
-      setSoftBudgetGb(formatGb(nextSettings.resourcePolicy.softMemoryBudgetBytes));
-      setIdleSuspend(nextSettings.resourcePolicy.idleSuspendEnabled);
-      setIdleSuspendMinutes(
-        String(Math.round(nextSettings.resourcePolicy.idleSuspendTimeoutMs / 60_000)),
-      );
-      setApproval(nextSettings.security.requireApprovalForSensitiveActions);
-      setAutoArchive(nextSettings.workerLifecycle.autoArchiveEnabled);
-      setIdleMinutes(String(Math.round(nextSettings.workerLifecycle.idleTimeoutMs / 60_000)));
+  const reloadInFlight = useRef(false);
+  const queuedReloadScope = useRef<"none" | "aggregate" | "full">("none");
+  const mountedRef = useRef(true);
+  const viewRef = useRef(view);
 
-      // The board and VM list only feed the overview; settings pages must not
-      // pay for two aggregates on every visit or invalidation.
-      if (view !== "overview") return;
-      const [taskResult, vmResult] = await Promise.allSettled([api.taskBoard(), api.vms()]);
-      if (taskResult.status === "fulfilled") setTasks(taskResult.value);
-      if (vmResult.status === "fulfilled") setVms(vmResult.value);
-    } catch (error) {
-      setLoadError(errorMessage(error));
-    }
-  }, [runtime.dataRoot, view]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    viewRef.current = view;
+  }, [view]);
+
+  const performReload = useCallback(
+    async (scope: "aggregate" | "full") => {
+      setLoadError(null);
+      try {
+        if (scope === "full") {
+          const [nextHost, nextStorage, nextSettings] = await Promise.all([
+            api.hostInspection(runtime.dataRoot),
+            api.storage(),
+            api.settings(),
+          ]);
+          if (!mountedRef.current) return;
+          setHost(nextHost);
+          setStorage(nextStorage);
+          setSettings(nextSettings);
+          setReserveGb(formatGb(nextSettings.resourcePolicy.hostReserveBytes));
+          setAutoStart(nextSettings.resourcePolicy.autoStartPolicy);
+          setSoftBudgetGb(formatGb(nextSettings.resourcePolicy.softMemoryBudgetBytes));
+          setIdleSuspend(nextSettings.resourcePolicy.idleSuspendEnabled);
+          setIdleSuspendMinutes(
+            String(Math.round(nextSettings.resourcePolicy.idleSuspendTimeoutMs / 60_000)),
+          );
+          setApproval(nextSettings.security.requireApprovalForSensitiveActions);
+          setAutoArchive(nextSettings.workerLifecycle.autoArchiveEnabled);
+          setIdleMinutes(String(Math.round(nextSettings.workerLifecycle.idleTimeoutMs / 60_000)));
+        }
+
+        // The board and VM list only feed the overview; settings pages must not
+        // pay for two aggregates on every visit or invalidation. Task-family
+        // invalidations only refresh these, not host probing or storage scans.
+        if (viewRef.current !== "overview") return;
+        const [taskResult, vmResult] = await Promise.allSettled([api.taskBoard(), api.vms()]);
+        if (!mountedRef.current) return;
+        if (taskResult.status === "fulfilled") setTasks(taskResult.value);
+        if (vmResult.status === "fulfilled") setVms(vmResult.value);
+      } catch (error) {
+        if (mountedRef.current) setLoadError(errorMessage(error));
+      }
+    },
+    [runtime.dataRoot],
+  );
+
+  const runReload = useCallback(
+    async (scope: "aggregate" | "full"): Promise<void> => {
+      if (reloadInFlight.current) {
+        if (queuedReloadScope.current !== "full") queuedReloadScope.current = scope;
+        return;
+      }
+      reloadInFlight.current = true;
+      try {
+        let next: "none" | "aggregate" | "full" = scope;
+        while (next !== "none" && mountedRef.current) {
+          queuedReloadScope.current = "none";
+          await performReload(next);
+          next = queuedReloadScope.current;
+        }
+      } finally {
+        reloadInFlight.current = false;
+      }
+    },
+    [performReload],
+  );
+
+  const reload = useCallback(() => runReload("full"), [runReload]);
 
   useEffect(() => {
     void reload();
-  }, [reload]);
+  }, [reload, view]);
 
   useEffect(() => {
     if (view !== "overview") return;
-    // Debounced invalidations keep overview totals in step with task and VM
-    // mutations instead of freezing on the value read at startup.
-    return subscribeTaskEvents(() => void reload(), undefined, {
-      topics: ["task", "vm", "worker", "project", "resource"],
+    // Task-family events only need the two overview aggregates. A resource
+    // invalidation can change power/memory labels, so it keeps the full path.
+    const stopAggregate = subscribeTaskEvents(() => void runReload("aggregate"), undefined, {
+      topics: ["task", "vm", "worker", "project"],
     });
-  }, [view, reload]);
+    const stopFull = subscribeTaskEvents(() => void runReload("full"), undefined, {
+      topics: ["resource"],
+    });
+    return () => {
+      stopAggregate();
+      stopFull();
+    };
+  }, [view, runReload]);
 
   useEffect(() => {
     if (!bridge) {

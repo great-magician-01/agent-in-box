@@ -11,6 +11,7 @@ import {
   WorkerRpcError,
   WorkerRpcServer,
   type WorkerEngineEvent,
+  type WorkerSessionHandle,
   type WorkerSessionSpec,
 } from "./index";
 
@@ -101,6 +102,31 @@ describe("Worker RPC", () => {
     await expect(client.session(resumed.sessionId)).resolves.toMatchObject({ status: "active" });
   });
 
+  it("releases an archived session without a false failure after SSE EOF", async () => {
+    const session = await client.startSession(spec(root));
+    const events: WorkerEngineEvent[] = [];
+    const ended = waitForEvent((event) => {
+      events.push(event);
+      return event.type === "session_ended";
+    });
+    const stop = client.subscribe(session.sessionId, ended.push);
+    await client.prompt(session.sessionId, { text: "run" });
+    await delay(50);
+
+    const archived = await client.archive(session.sessionId);
+    await ended.promise;
+    // A stale reconnect would need 200ms and would observe the released record.
+    await delay(400);
+    stop();
+    expect(events.filter((event) => event.type === "session_ended")).toHaveLength(1);
+    expect(events.some((event) => event.type === "session_failed")).toBe(false);
+    await expect(client.session(session.sessionId)).rejects.toMatchObject({ status: 404 });
+
+    const resumed = await client.resume(archived.archiveRef, spec(root));
+    expect(resumed.mode).toBe("native");
+    expect(resumed.sessionId).toBe("resumed-session");
+  });
+
   it("fails closed on token rotation and incompatible versions", async () => {
     await expect(
       client.startSession({ ...spec(root), engineVersion: "0.0.0" }),
@@ -149,6 +175,121 @@ describe("Worker RPC", () => {
   });
 });
 
+describe("Worker RPC archive generations", () => {
+  let root: string;
+  let server: WorkerRpcServer;
+  let client: WorkerRpcClient;
+  let engine: GenerationEngine;
+
+  beforeEach(async () => {
+    root = await mkdtemp(path.join(tmpdir(), "aib-worker-rpc-generation-"));
+    const tokenFile = path.join(root, "worker.token");
+    await writeFile(tokenFile, "rpc-token-generation", { mode: 0o600 });
+    engine = new GenerationEngine();
+    server = new WorkerRpcServer({ engine, tokenFile, host: "127.0.0.1", port: 0 });
+    const listening = await server.start();
+    client = new WorkerRpcClient({
+      baseUrl: `http://127.0.0.1:${listening.port}`,
+      token: "rpc-token-generation",
+    });
+  });
+
+  afterEach(async () => {
+    await server.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("does not let a delayed archive delete or repopulate a newer same-id generation", async () => {
+    const first = await client.startSession(spec(root));
+    expect(first.sessionId).toBe("same-session");
+    engine.emit({ type: "text_delta", delta: "old-generation" });
+
+    let releaseArchive!: () => void;
+    engine.archiveGate = new Promise((resolve) => {
+      releaseArchive = resolve;
+    });
+    const archiving = client.archive(first.sessionId);
+    await delay(20);
+
+    // Simulates a native resume that reuses the same session id while the old
+    // archive request is still awaiting its copy.
+    const second = await client.startSession(spec(root));
+    expect(second.sessionId).toBe("same-session");
+    releaseArchive();
+    await expect(archiving).resolves.toMatchObject({ archiveRef: engine.archiveRef });
+    await expect(client.session("same-session")).resolves.toMatchObject({ status: "active" });
+
+    engine.emit({ type: "text_delta", delta: "new-generation" });
+    const seen: WorkerEngineEvent[] = [];
+    const stop = client.subscribe("same-session", (event) => seen.push(event));
+    await waitForCondition(() => seen.length > 0);
+    stop();
+    expect(seen).toEqual([{ type: "text_delta", delta: "new-generation" }]);
+  });
+});
+
+class GenerationEngine {
+  readonly type = "pi-rpc";
+  readonly archiveRef = "/guest/backups/generation.jsonl";
+  archiveGate: Promise<void> | null = null;
+  private readonly listeners = new Map<string, Set<(event: WorkerEngineEvent) => void>>();
+
+  async startSession(): Promise<WorkerSessionHandle> {
+    return this.handle();
+  }
+
+  async resume(): Promise<WorkerSessionHandle & { mode: "native" | "summary" }> {
+    return { ...this.handle(), mode: "native" };
+  }
+
+  async prompt(): Promise<void> {}
+
+  async steer(): Promise<"queued" | "handled"> {
+    return "queued";
+  }
+
+  async followUp(): Promise<"queued" | "handled"> {
+    return "queued";
+  }
+
+  async abort(): Promise<void> {}
+
+  async close(): Promise<void> {}
+
+  async archive(): Promise<{ archiveRef: string; summary: string }> {
+    if (this.archiveGate) await this.archiveGate;
+    return { archiveRef: this.archiveRef, summary: "archived" };
+  }
+
+  subscribe(sessionId: string, listener: (event: WorkerEngineEvent) => void): () => void {
+    const listeners = this.listeners.get(sessionId) ?? new Set();
+    listeners.add(listener);
+    this.listeners.set(sessionId, listeners);
+    return () => listeners.delete(listener);
+  }
+
+  emit(event: WorkerEngineEvent): void {
+    for (const listener of this.listeners.get("same-session") ?? []) listener(event);
+  }
+
+  private handle(): WorkerSessionHandle {
+    return {
+      sessionId: "same-session",
+      archiveRef: "",
+      engineVersion: PI_ENGINE_VERSION,
+      sessionVersion: PI_SESSION_FORMAT_VERSION,
+    };
+  }
+}
+
+async function waitForCondition(predicate: () => boolean): Promise<void> {
+  const deadline = Date.now() + 3000;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("Timed out waiting for condition");
+    await delay(10);
+  }
+}
+
 function spec(workspacePath: string): WorkerSessionSpec {
   return {
     workerId: "worker-1",
@@ -161,6 +302,10 @@ function spec(workspacePath: string): WorkerSessionSpec {
     systemPrompt: "test",
     capabilities: ["computer_use"],
   };
+}
+
+function delay(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
 function waitForEvent(onEvent: (event: WorkerEngineEvent) => boolean): {

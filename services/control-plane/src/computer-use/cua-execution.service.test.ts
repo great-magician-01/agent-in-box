@@ -97,7 +97,7 @@ interface Harness {
   token: CuaTokenContext;
 }
 
-async function createHarness(): Promise<Harness> {
+async function createHarness(options: { screenshotCacheBytes?: number } = {}): Promise<Harness> {
   const ctx = await createTestContext();
   await ctx.app.db
     .updateTable("vm_instances")
@@ -151,6 +151,9 @@ async function createHarness(): Promise<Harness> {
     leaseRepository,
     policies,
     approvals,
+    options.screenshotCacheBytes !== undefined
+      ? { screenshotCacheBytes: options.screenshotCacheBytes }
+      : {},
   );
   await cua.startExecution({
     taskId: claimed.id,
@@ -193,6 +196,26 @@ afterEach(async () => {
 });
 
 describe("CuaExecutionService", () => {
+  it("bounds the screenshot cache by bytes and skips oversized entries", async () => {
+    const h = await createHarness({ screenshotCacheBytes: 10 });
+    try {
+      const internal = h.cua as unknown as {
+        rememberScreenshot: (id: string, data: string) => void;
+        screenshotCache: Map<string, unknown>;
+      };
+      internal.rememberScreenshot("a", "123456");
+      internal.rememberScreenshot("b", "123456");
+      expect(internal.screenshotCache.has("a")).toBe(false);
+      expect(internal.screenshotCache.has("b")).toBe(true);
+
+      internal.rememberScreenshot("huge", "x".repeat(20));
+      expect(internal.screenshotCache.has("huge")).toBe(false);
+      expect(internal.screenshotCache.has("b")).toBe(true);
+    } finally {
+      await h.ctx.close();
+    }
+  });
+
   it("observes, executes an action through the lease and records a task/worker trace", async () => {
     const h = harness!;
     const observation = await h.cua.observe(h.token);

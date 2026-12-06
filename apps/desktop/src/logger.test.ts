@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -19,7 +19,7 @@ afterEach(() => {
 });
 
 describe("desktop logger", () => {
-  it("writes JSON lines and redacts secrets", () => {
+  it("writes JSON lines and redacts secrets", async () => {
     const directory = temporaryDirectory();
     const logger = new JsonLineLogger({
       directory,
@@ -32,6 +32,7 @@ describe("desktop logger", () => {
       apiKey: "sk-secret-value",
       nested: { authorization: "Bearer token" },
     });
+    await logger.flush();
 
     const lines = readFileSync(path.join(directory, "desktop.log"), "utf8").trim().split("\n");
     expect(lines).toHaveLength(1);
@@ -48,25 +49,43 @@ describe("desktop logger", () => {
     expect(serialized).toContain("[redacted]");
   });
 
-  it("rotates logs instead of growing without bound", () => {
+  it("rotates logs instead of growing without bound", async () => {
     const directory = temporaryDirectory();
     const file = path.join(directory, "desktop.log");
     writeFileSync(file, "x".repeat(400));
     const logger = new JsonLineLogger({ directory, maxBytes: 100, maxFiles: 2 });
 
     logger.info("next line");
+    await logger.flush();
 
     expect(readFileSync(file, "utf8")).toContain("next line");
     expect(readFileSync(`${file}.1`, "utf8")).toHaveLength(400);
   });
 
-  it("redacts secrets embedded in captured control-plane log lines", () => {
+  it("enqueues without blocking and reports records dropped by backpressure", async () => {
+    const directory = temporaryDirectory();
+    const file = path.join(directory, "desktop.log");
+    const logger = new JsonLineLogger({ directory, maxQueueBytes: 1 });
+
+    logger.info("first");
+    // The logger call is synchronous from the caller's point of view; the
+    // write itself has not happened yet.
+    expect(existsSync(file)).toBe(false);
+    logger.info("second");
+    await logger.flush();
+
+    const text = readFileSync(file, "utf8");
+    expect(text).toContain("丢弃 2 条记录");
+  });
+
+  it("redacts secrets embedded in captured control-plane log lines", async () => {
     const directory = temporaryDirectory();
     const logger = new JsonLineLogger({ directory, scope: "control-plane" });
     logger.warn(
       "upstream failed with Bearer abcdefghijklmnop and key sk-live-abcdefghijklmnopqrstuvwxyz",
     );
     logger.info("plain message", { note: "token=plain-secret-value" });
+    await logger.flush();
 
     const serialized = readFileSync(path.join(directory, "desktop.log"), "utf8");
     expect(serialized).not.toContain("abcdefghijklmnop");

@@ -61,6 +61,7 @@ interface PiSession {
 interface PiState {
   sessionId?: string;
   sessionFile?: string;
+  messageCount?: number;
 }
 
 interface SessionManifest {
@@ -431,8 +432,12 @@ export class PiWorkerEngine implements WorkerEngine {
         "Pi session has no persistent session file; refusing to claim a restorable archive",
       );
     }
-    const messages = await session.process.command<{ messages?: unknown[] }>("get_messages");
-    const summary = summarizeMessages(messages.messages ?? [], sessionId);
+    const messages = await session.process.command<{ text?: string }>("get_last_assistant_text");
+    const assistantText = typeof messages?.text === "string" ? messages.text : "";
+    const summary =
+      assistantText.length > 0
+        ? assistantText.slice(0, 2000)
+        : `Pi Worker session ${sessionId} archived with ${state.messageCount ?? 0} messages; no assistant text summary available.`;
     session.closing = true;
     await session.process.close();
     this.sessions.delete(sessionId);
@@ -452,13 +457,13 @@ export class PiWorkerEngine implements WorkerEngine {
       `${session.workerId}-${Date.now()}-${randomUUID()}.jsonl`,
     );
     await copyFile(liveFile, archiveRef, constants.COPYFILE_EXCL);
-    const bytes = await readFile(archiveRef);
+    const { sizeBytes, sha256 } = await fileSizeAndSha256(archiveRef);
     const manifest: SessionManifest = {
       ...liveManifest,
       sessionFile: archiveRef,
       archiveFile: archiveRef,
-      sizeBytes: bytes.byteLength,
-      sha256: createHash("sha256").update(bytes).digest("hex"),
+      sizeBytes,
+      sha256,
       createdAt: new Date().toISOString(),
     };
     await atomicWrite(`${archiveRef}.manifest.json`, `${JSON.stringify(manifest, null, 2)}\n`);
@@ -495,11 +500,8 @@ export class PiWorkerEngine implements WorkerEngine {
       if (path.resolve(manifest.sessionFile) !== resolved || manifest.archiveFile !== resolved) {
         throw new Error("Pi archive manifest does not match the requested archive");
       }
-      const bytes = await readFile(resolved);
-      if (
-        manifest.sizeBytes !== bytes.byteLength ||
-        manifest.sha256 !== createHash("sha256").update(bytes).digest("hex")
-      ) {
+      const { sizeBytes, sha256 } = await fileSizeAndSha256(resolved);
+      if (manifest.sizeBytes !== sizeBytes || manifest.sha256 !== sha256) {
         throw new Error("Pi archive checksum or size does not match its manifest");
       }
     } else {
@@ -657,22 +659,6 @@ function mapPiEvent(event: Record<string, unknown>): WorkerEngineEvent | null {
   }
 }
 
-function summarizeMessages(messages: unknown[], sessionId: string): string {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index] as { role?: string; content?: unknown };
-    if (message?.role !== "assistant") continue;
-    if (typeof message.content === "string") return message.content.slice(0, 2000);
-    if (Array.isArray(message.content)) {
-      const text = message.content
-        .filter((block) => (block as { type?: string }).type === "text")
-        .map((block) => String((block as { text?: string }).text ?? ""))
-        .join("\n");
-      if (text) return text.slice(0, 2000);
-    }
-  }
-  return `Pi Worker session ${sessionId} archived with ${messages.length} messages; no assistant text summary available.`;
-}
-
 async function materializePluginPackages(
   sessionDirectory: string,
   packages: readonly WorkerPluginPackageSpec[],
@@ -826,6 +812,29 @@ function assertInside(root: string, candidate: string): void {
 async function assertRegularFile(file: string): Promise<void> {
   const info = await lstat(file);
   if (!info.isFile() || info.isSymbolicLink()) throw new Error(`Not a regular file: ${file}`);
+}
+
+/**
+ * Size and digest in one streaming pass over the already-validated file handle.
+ * Session archives can be large; buffering the whole file just to hash it made
+ * archive and restore peak at the full session size.
+ */
+async function fileSizeAndSha256(file: string): Promise<{ sizeBytes: number; sha256: string }> {
+  const handle = await open(file, constants.O_RDONLY | noFollowFlag());
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) throw new Error(`Not a regular file: ${file}`);
+    const hash = createHash("sha256");
+    let sizeBytes = 0;
+    for await (const chunk of handle.createReadStream({ autoClose: false })) {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      sizeBytes += bytes.byteLength;
+      hash.update(bytes);
+    }
+    return { sizeBytes, sha256: hash.digest("hex") };
+  } finally {
+    await handle.close();
+  }
 }
 
 function noFollowFlag(): number {

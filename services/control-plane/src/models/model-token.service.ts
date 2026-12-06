@@ -59,6 +59,7 @@ export class ModelTokenService implements OnModuleInit {
   private readonly routerTtlMs: number;
   private readonly now: () => Date;
   private readonly revocationListeners = new Map<string, Set<(reason: string) => void>>();
+  private readonly revocationObservers = new Set<(id: string) => void>();
 
   constructor(
     @Inject(KYSELY) private readonly db: Kysely<DatabaseSchema>,
@@ -363,6 +364,11 @@ export class ModelTokenService implements OnModuleInit {
     return rows.length;
   }
 
+  onRevocation(listener: (id: string) => void): () => void {
+    this.revocationObservers.add(listener);
+    return () => this.revocationObservers.delete(listener);
+  }
+
   async onRevoke(id: string, listener: (reason: string) => void): Promise<() => void> {
     const listeners = this.revocationListeners.get(id) ?? new Set<(reason: string) => void>();
     listeners.add(listener);
@@ -391,6 +397,7 @@ export class ModelTokenService implements OnModuleInit {
   private notify(id: string, reason: string): void {
     for (const listener of this.revocationListeners.get(id) ?? []) listener(reason);
     this.revocationListeners.delete(id);
+    for (const observer of this.revocationObservers) observer(id);
   }
 }
 

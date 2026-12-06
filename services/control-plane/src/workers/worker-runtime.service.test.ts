@@ -39,6 +39,7 @@ class FakeConnection implements WorkerGuestConnection {
   abortCalls = 0;
   closeCalls = 0;
   archiveCalls = 0;
+  afterArchive?: () => void;
   startSessionCalls = 0;
   resumeCalls: string[] = [];
   resumeError: Error | null = null;
@@ -130,6 +131,7 @@ class FakeConnection implements WorkerGuestConnection {
 
   async archive() {
     this.archiveCalls += 1;
+    this.afterArchive?.();
     return { archiveRef: "/guest/backups/fake.jsonl", summary: "archived" };
   }
 
@@ -386,6 +388,55 @@ describe("WorkerRuntimeService", () => {
       .where("task_id", "=", prompted.taskId)
       .executeTakeFirst();
     expect(execution).toMatchObject({ worker_id: created.worker.id, requires_observation: 1 });
+  });
+
+  it("batches VM and queue prechecks for idle Workers on the same VM", async () => {
+    const harness = await createHarness();
+    active = harness;
+    await harness.service.create({
+      projectId: harness.ctx.projectId,
+      vmId: harness.ctx.vmId,
+    });
+    await harness.service.create({
+      projectId: harness.ctx.projectId,
+      vmId: harness.ctx.vmId,
+      forceNew: true,
+    });
+    const runtime = harness.service as unknown as {
+      timer: NodeJS.Timeout | null;
+      ticking: boolean;
+      tick: () => Promise<void>;
+    };
+    if (runtime.timer) clearInterval(runtime.timer);
+    runtime.timer = null;
+    await waitFor(() => !runtime.ticking, "initial worker ticks");
+
+    const claimIdle = vi.spyOn(harness.workers, "claimIdle");
+    const executor = harness.ctx.app.db.getExecutor() as unknown as {
+      executeQuery: (...args: unknown[]) => Promise<unknown>;
+    };
+    const querySpy = vi.spyOn(executor, "executeQuery");
+    querySpy.mockClear();
+    await runtime.tick();
+
+    const sql = querySpy.mock.calls.map(([query]) => (query as { sql: string }).sql);
+    expect(
+      sql.filter(
+        (statement) => statement.includes('from "vm_instances"') && statement.includes('"id" in'),
+      ),
+    ).toHaveLength(1);
+    expect(
+      sql.filter(
+        (statement) => statement.includes('from "tasks"') && statement.includes('group by "vm_id"'),
+      ),
+    ).toHaveLength(1);
+    expect(
+      sql.some(
+        (statement) =>
+          statement.includes('from "vm_instances"') && statement.includes('where "id" = ?'),
+      ),
+    ).toBe(false);
+    expect(claimIdle).not.toHaveBeenCalled();
   });
 
   it("does not write the Worker row while the VM queue is empty", async () => {
@@ -768,10 +819,20 @@ describe("WorkerRuntimeService", () => {
       projectId: harness.ctx.projectId,
       vmId: harness.ctx.vmId,
     });
+    const runtime = harness.service as unknown as {
+      active: Map<string, unknown>;
+      lastTouchAt: Map<string, number>;
+      touchWorker: (workerId: string, force?: boolean) => Promise<void>;
+    };
+    await runtime.touchWorker(created.worker.id, true);
+    expect(runtime.lastTouchAt.has(created.worker.id)).toBe(true);
     const archived = await harness.service.archive(created.worker.id);
     expect(archived.worker.status).toBe("archived");
     expect(archived.worker.archivedAt).toBeTruthy();
     expect(harness.connection.archiveCalls).toBe(1);
+    expect(runtime.active.has(created.worker.id)).toBe(false);
+    expect(runtime.lastTouchAt.has(created.worker.id)).toBe(false);
+    expect(harness.connection.closeCalls).toBe(0);
 
     const records = await harness.archives.listForWorker(created.worker.id);
     expect(records).toHaveLength(1);
@@ -791,6 +852,28 @@ describe("WorkerRuntimeService", () => {
     expect(vm.power_state).toBe("running");
     const tokens = await harness.ctx.app.db.selectFrom("model_tokens").selectAll().execute();
     expect(tokens.every((token) => token.revoked_at !== null)).toBe(true);
+  });
+
+  it("detaches the stopped session when archive is aborted after the RPC succeeds", async () => {
+    const harness = await createHarness();
+    active = harness;
+    const created = await harness.service.create({
+      projectId: harness.ctx.projectId,
+      vmId: harness.ctx.vmId,
+    });
+    const controller = new AbortController();
+    harness.connection.afterArchive = () => controller.abort();
+    const runtime = harness.service as unknown as { active: Map<string, unknown> };
+
+    await expect(
+      harness.service.archive(created.worker.id, { signal: controller.signal }),
+    ).rejects.toMatchObject({ code: "unavailable" });
+    expect(runtime.active.has(created.worker.id)).toBe(false);
+    expect(harness.connection.closeCalls).toBe(0);
+    await expect(harness.workers.getWorker(created.worker.id)).resolves.toMatchObject({
+      status: "failed",
+      lastErrorCode: "worker_archive_persist_failed",
+    });
   });
 
   it("auto-archives an idle Worker after the configured timeout", async () => {

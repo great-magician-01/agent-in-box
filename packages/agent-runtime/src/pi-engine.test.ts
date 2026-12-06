@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { appendFile, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -138,5 +139,90 @@ describe("PiWorkerEngine", () => {
     await expect(
       engine.prompt(session.sessionId, { text: "read", attachments: ["/etc/passwd"] }),
     ).rejects.toThrow("Unsupported Worker image attachment");
+  });
+
+  it("falls back to the message count when Pi has no assistant text", async () => {
+    await engine.dispose();
+    engine = new PiWorkerEngine({
+      sessionRoot: root,
+      piBinary: process.execPath,
+      argsPrefix: [fakePi],
+      provider: "mock",
+      model: "mock-cua",
+      env: {
+        ...process.env,
+        FAKE_PI_ASSISTANT_TEXT: "",
+        FAKE_PI_MESSAGE_COUNT: "7",
+      },
+    });
+    const session = await engine.startSession({
+      workerId: "worker-empty-summary",
+      projectId: "project-1",
+      vmId: "vm-1",
+      workspacePath: root,
+      engineType: "pi-rpc",
+      systemPrompt: "",
+      capabilities: ["computer_use"],
+    });
+    const archive = await engine.archive(session.sessionId);
+    expect(archive.summary).toContain("7 messages");
+    expect(archive.summary).toContain("no assistant text summary available");
+  });
+
+  it("caps the assistant summary without touching the full message array", async () => {
+    await engine.dispose();
+    engine = new PiWorkerEngine({
+      sessionRoot: root,
+      piBinary: process.execPath,
+      argsPrefix: [fakePi],
+      provider: "mock",
+      model: "mock-cua",
+      env: { ...process.env, FAKE_PI_ASSISTANT_TEXT: "x".repeat(2500) },
+    });
+    const session = await engine.startSession({
+      workerId: "worker-long-summary",
+      projectId: "project-1",
+      vmId: "vm-1",
+      workspacePath: root,
+      engineType: "pi-rpc",
+      systemPrompt: "",
+      capabilities: ["computer_use"],
+    });
+    const archive = await engine.archive(session.sessionId);
+    expect(archive.summary).toHaveLength(2000);
+  });
+
+  it("hashes a large archive as a stream and rejects a corrupted copy", async () => {
+    const session = await engine.startSession({
+      workerId: "worker-large-archive",
+      projectId: "project-1",
+      vmId: "vm-1",
+      workspacePath: root,
+      engineType: "pi-rpc",
+      systemPrompt: "",
+      capabilities: ["computer_use"],
+    });
+    const files = (await readdir(root, { recursive: true })) as string[];
+    const live = files.find((file) => file.endsWith("fake-session.jsonl"));
+    expect(live).toBeTruthy();
+    await appendFile(
+      path.join(root, live!),
+      `${JSON.stringify({ type: "message", content: "x".repeat(1024 * 1024) })}\n`,
+    );
+
+    const archive = await engine.archive(session.sessionId);
+    const manifest = JSON.parse(await readFile(`${archive.archiveRef}.manifest.json`, "utf8")) as {
+      sizeBytes: number;
+      sha256: string;
+    };
+    const bytes = await readFile(archive.archiveRef);
+    expect(bytes.byteLength).toBeGreaterThan(1024 * 1024);
+    expect(manifest.sizeBytes).toBe(bytes.byteLength);
+    expect(manifest.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
+
+    await appendFile(archive.archiveRef, "tampered");
+    await expect(engine.resume(archive.archiveRef)).rejects.toThrow(
+      /checksum or size does not match/,
+    );
   });
 });

@@ -195,7 +195,16 @@ export class WorkerRpcClient {
                   controller.abort();
                   return;
                 }
-                if (parsed.sessionId === sessionId) listener(parsed.event);
+                if (parsed.sessionId === sessionId) {
+                  listener(parsed.event);
+                  if (parsed.event.type === "session_ended") {
+                    // A normal end is terminal. Reconnecting here would turn
+                    // the expected EOF into a 404 and a fabricated failure.
+                    stopped = true;
+                    controller.abort();
+                    return;
+                  }
+                }
               }
               boundary = buffer.indexOf("\n\n");
             }

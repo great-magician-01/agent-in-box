@@ -49,6 +49,7 @@ export const CUA_EXECUTION_OPTIONS = Symbol("AGENT_IN_BOX_CUA_EXECUTION_OPTIONS"
 
 export interface CuaExecutionOptions {
   now?: () => Date;
+  screenshotCacheBytes?: number;
 }
 
 export interface CuaActionInput {
@@ -127,7 +128,9 @@ export class CuaExecutionService {
    * otherwise read and base64 the same PNG again; the newest 16 entries cover
    * the live action window without unbounded memory.
    */
-  private readonly screenshotCache = new Map<string, string>();
+  private readonly screenshotCache = new Map<string, { data: string; bytes: number }>();
+  private screenshotCacheBytes = 0;
+  private readonly screenshotCacheByteLimit: number;
   private static readonly SCREENSHOT_CACHE_LIMIT = 16;
 
   constructor(
@@ -140,6 +143,9 @@ export class CuaExecutionService {
     @Optional() @Inject(CUA_EXECUTION_OPTIONS) options: CuaExecutionOptions = {},
   ) {
     this.now = options.now ?? (() => new Date());
+    // Base64 strings live on the heap. Entry count alone allowed 16 maximum-size
+    // screenshots to retain far more memory than intended.
+    this.screenshotCacheByteLimit = Math.max(1, options.screenshotCacheBytes ?? 64 * 1024 * 1024);
   }
 
   async startExecution(input: {
@@ -1269,16 +1275,32 @@ export class CuaExecutionService {
   }
 
   private rememberScreenshot(screenshotId: string, dataBase64: string): void {
-    if (this.screenshotCache.size >= CuaExecutionService.SCREENSHOT_CACHE_LIMIT) {
-      const oldest = this.screenshotCache.keys().next().value;
-      if (oldest !== undefined) this.screenshotCache.delete(oldest);
+    const bytes = Buffer.byteLength(dataBase64);
+    // A single record larger than the whole cache would immediately evict every
+    // other entry; skip caching it and still return the bytes to the caller.
+    if (bytes > this.screenshotCacheByteLimit) return;
+    const existing = this.screenshotCache.get(screenshotId);
+    if (existing) {
+      this.screenshotCache.delete(screenshotId);
+      this.screenshotCacheBytes -= existing.bytes;
     }
-    this.screenshotCache.set(screenshotId, dataBase64);
+    while (
+      this.screenshotCache.size >= CuaExecutionService.SCREENSHOT_CACHE_LIMIT ||
+      this.screenshotCacheBytes + bytes > this.screenshotCacheByteLimit
+    ) {
+      const oldest = this.screenshotCache.keys().next().value;
+      if (oldest === undefined) break;
+      const entry = this.screenshotCache.get(oldest);
+      this.screenshotCache.delete(oldest);
+      if (entry) this.screenshotCacheBytes -= entry.bytes;
+    }
+    this.screenshotCache.set(screenshotId, { data: dataBase64, bytes });
+    this.screenshotCacheBytes += bytes;
   }
 
   private async screenshotBase64(taskId: string, screenshotId: string): Promise<string> {
     const cached = this.screenshotCache.get(screenshotId);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) return cached.data;
     const { data } = await this.readScreenshot(taskId, screenshotId);
     const encoded = data.toString("base64");
     this.rememberScreenshot(screenshotId, encoded);

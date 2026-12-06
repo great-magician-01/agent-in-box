@@ -1,13 +1,24 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import net, { type AddressInfo } from "node:net";
-import os from "node:os";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { smokeAuthHeaders } from "./smoke-auth.mjs";
+import {
+  controlPlaneEnv,
+  createApi,
+  createChecks,
+  createTemporaryRoot,
+  freePort,
+  repositoryRoot,
+  resolveResultPath,
+  startControlPlane as startControlPlaneProcess,
+  stopChild,
+  waitFor,
+  writeJsonFile,
+} from "./smoke-lib.mts";
 import type {
   ConversationRecord,
   ProjectBindingView,
@@ -28,63 +39,20 @@ interface StreamMessage {
   eventVersion?: number;
 }
 
-const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const temporary = await mkdtemp(path.join(os.tmpdir(), "agent-in-box-phase5-"));
+const repository = repositoryRoot();
+const temporary = await createTemporaryRoot("agent-in-box-phase5-");
 const configDirectory = path.join(temporary, "config");
 const children: ChildProcess[] = [];
 const sockets = new Set<import("ws").WebSocket>();
-const checks: string[] = [];
+const { checks, passed } = createChecks({ variant: "strings" });
 const startedAt = new Date().toISOString();
 const controlPlanePort = await freePort();
+const api = createApi({
+  port: controlPlanePort,
+  headers: () => smokeAuthHeaders(configDirectory),
+  timeoutMs: 15_000,
+});
 let workerDatabase: { close(): Promise<void> } | null = null;
-
-function passed(message: string): void {
-  checks.push(message);
-  console.log(`PASS: ${message}`);
-}
-
-async function freePort(): Promise<number> {
-  const server = net.createServer();
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const port = (server.address() as AddressInfo).port;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return port;
-}
-
-async function stopChild(child: ChildProcess | undefined): Promise<void> {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const exited = once(child, "exit");
-  child.kill("SIGTERM");
-  let done = await Promise.race([
-    exited.then(() => true),
-    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 5000)),
-  ]);
-  if (!done && child.exitCode === null && child.signalCode === null) {
-    child.kill("SIGKILL");
-    done = await Promise.race([
-      exited.then(() => true),
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 5000)),
-    ]);
-  }
-  if (!done) throw new Error(`Control plane ${child.pid} did not exit`);
-}
-
-async function api<T>(route: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(`http://127.0.0.1:${controlPlanePort}${route}`, {
-    ...init,
-    signal: AbortSignal.timeout(15_000),
-    headers: {
-      accept: "application/json",
-      ...smokeAuthHeaders(configDirectory),
-      ...(init.body ? { "content-type": "application/json" } : {}),
-      ...init.headers,
-    },
-  });
-  const payload = await response.json();
-  if (!response.ok) throw new Error(`${route} HTTP ${response.status}: ${JSON.stringify(payload)}`);
-  return payload as T;
-}
 
 async function expectHttpStatus(
   route: string,
@@ -105,28 +73,6 @@ async function expectHttpStatus(
   assert.equal(response.status, status, `${route} returned unexpected HTTP status`);
 }
 
-async function waitForHealth(): Promise<void> {
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(`http://127.0.0.1:${controlPlanePort}/api/v1/health`, {
-        signal: AbortSignal.timeout(1000),
-      });
-      if (response.ok) return;
-    } catch {}
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  throw new Error("Control plane did not become healthy");
-}
-
-async function waitFor(predicate: () => boolean, label: string): Promise<void> {
-  const deadline = Date.now() + 5000;
-  while (!predicate()) {
-    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-}
-
 async function withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
   return Promise.race([
     promise,
@@ -137,23 +83,17 @@ async function withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
 }
 
 async function startControlPlane(): Promise<void> {
-  const child = spawn(
-    process.execPath,
-    [path.join(repository, "services/control-plane/dist/main.js")],
-    {
-      cwd: repository,
-      env: {
-        ...process.env,
-        CONTROL_PLANE_HOST: "127.0.0.1",
-        CONTROL_PLANE_PORT: String(controlPlanePort),
-        AGENT_IN_BOX_DATA_ROOT: temporary,
-        AGENT_IN_BOX_CONFIG_DIR: configDirectory,
-      },
-      stdio: ["ignore", "inherit", "inherit"],
-    },
-  );
+  const child = await startControlPlaneProcess({
+    repository,
+    port: controlPlanePort,
+    env: controlPlaneEnv({
+      port: controlPlanePort,
+      dataRoot: temporary,
+      configDirectory,
+    }),
+    stdio: ["ignore", "inherit", "inherit"],
+  });
   children.push(child);
-  await waitForHealth();
 }
 
 try {
@@ -587,15 +527,17 @@ try {
     workerRuntimeIntegrated: false,
     note: "Real control-plane HTTP/WebSocket processes plus an in-process server-side TaskService worker driver. No Pi Worker, QEMU/WHPX or browser/Electron interaction is claimed.",
   };
-  const resultPath =
-    process.env.AGENT_IN_BOX_PHASE5_RESULT ??
-    path.join(repository, "tests/phase5/results/2026-11-11-smoke.json");
-  await mkdir(path.dirname(resultPath), { recursive: true });
-  await writeFile(resultPath, JSON.stringify(result, null, 2) + "\n");
+  const resultPath = resolveResultPath("AGENT_IN_BOX_PHASE5_RESULT", "phase5", {
+    fileName: "2026-11-11-smoke.json",
+    trim: false,
+  });
+  await writeJsonFile(resultPath, result);
   console.log(`Phase 5 smoke result: ${resultPath}`);
 } finally {
   if (workerDatabase) await workerDatabase.close();
   for (const socket of sockets) socket.terminate();
-  await Promise.allSettled(children.reverse().map((child) => stopChild(child)));
+  await Promise.allSettled(
+    children.reverse().map((child) => stopChild(child, 15_000, { throwOnTimeout: true })),
+  );
   await rm(temporary, { recursive: true, force: true });
 }

@@ -6,7 +6,7 @@ import type {
   StorageValidation,
 } from "@agent-in-box/protocol";
 import { PersistenceError } from "../persistence/errors";
-import { StorageService } from "./storage.service";
+import { StorageService, type StorageForceUnlockResult } from "./storage.service";
 
 function requestRecord(body: unknown): Record<string, unknown> {
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
@@ -45,5 +45,15 @@ export class StorageController {
   @HttpCode(HttpStatus.OK)
   cleanupDownloads(): Promise<StorageCleanupResult> {
     return this.storage.cleanupDownloads();
+  }
+
+  /**
+   * Explicit force unlock for a lock that automatic staleness detection cannot
+   * clear. Uses the controller's existing administrator/authentication guard.
+   */
+  @Post("unlock")
+  @HttpCode(HttpStatus.OK)
+  forceUnlock(): Promise<StorageForceUnlockResult> {
+    return this.storage.forceUnlock();
   }
 }

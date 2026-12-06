@@ -11,11 +11,12 @@ import {
 } from "lucide-react";
 import type {
   ModelConfigurationView,
+  ModelProviderView,
   RouterMessageRecord,
   RouterToolCallRecord,
   RouterView,
 } from "@agent-in-box/protocol";
-import { api } from "./api";
+import { api, subscribeTaskEvents } from "./api";
 import { MarkdownContent } from "./MarkdownContent";
 import { Select } from "./Select";
 import { useConversationScroll } from "./useConversationScroll";
@@ -65,7 +66,6 @@ export function RouterPanel({
   const [view, setView] = useState<RouterView | null>(null);
   const [messages, setMessages] = useState<RouterMessageRecord[]>([]);
   const [toolCalls, setToolCalls] = useState<RouterToolCallRecord[]>([]);
-  const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [modelConfig, setModelConfig] = useState<ModelConfigurationView | null>(null);
@@ -103,18 +103,25 @@ export function RouterPanel({
     void load();
   }, [load, revision]);
 
-  async function send(): Promise<void> {
-    if (!text.trim()) return;
+  useEffect(
+    () => subscribeTaskEvents(() => void load(), undefined, { topics: ["router"] }),
+    [load],
+  );
+
+  async function send(submittedText: string): Promise<boolean> {
+    const value = submittedText.trim();
+    if (!value) return false;
     setBusy(true);
     setError(null);
     try {
-      await api.routerSend(text.trim());
-      setText("");
+      await api.routerSend(value);
       await load();
       jumpToLatest();
       onChanged();
+      return true;
     } catch (cause) {
       setError(errorMessage(cause));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -217,67 +224,17 @@ export function RouterPanel({
   ];
 
   const composer = (
-    <div className={canSend ? "composer" : "composer disabled"}>
-      <textarea
-        aria-label="消息"
-        rows={2}
-        value={text}
-        maxLength={20000}
-        onChange={(event) => setText(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-            event.preventDefault();
-            if (!busy && !running && text.trim()) void send();
-          }
-        }}
-        placeholder={
-          !canSend
-            ? "连接模型后即可开始对话"
-            : running
-              ? "Router 正在执行，完成后可以继续描述"
-              : "描述你想让 Agent 完成的事…"
-        }
-        disabled={busy || !canSend}
-      />
-      <div className="composer-bar">
-        {enabledProviders.length > 0 && !view?.selectionLockedByEnv ? (
-          <Select
-            aria-label="当前模型"
-            className="composer-model"
-            value={selectedModel}
-            disabled={busy || running}
-            onChange={(event) => {
-              const [providerId, model] = JSON.parse(event.target.value) as [string, string];
-              void applyModel(providerId, model);
-            }}
-          >
-            {enabledProviders.flatMap((provider) =>
-              provider.models.map((model) => (
-                <option
-                  key={`${provider.id}-${model.id}`}
-                  value={JSON.stringify([provider.id, model.id])}
-                >
-                  {model.name ?? model.id}
-                </option>
-              )),
-            )}
-          </Select>
-        ) : null}
-        <span className="spacer" />
-        <span className="composer-hint">Enter 发送 · Shift + Enter 换行</span>
-        {running ? <MoreMenu items={abortItems} label="执行操作" /> : null}
-        <button
-          type="button"
-          className="send"
-          aria-label="发送"
-          title="发送"
-          disabled={busy || running || !text.trim() || !canSend}
-          onClick={() => void send()}
-        >
-          <Send aria-hidden="true" />
-        </button>
-      </div>
-    </div>
+    <RouterComposer
+      canSend={canSend}
+      running={running}
+      busy={busy}
+      providers={enabledProviders}
+      selectionLocked={view?.selectionLockedByEnv === true}
+      selectedModel={selectedModel}
+      abortItems={abortItems}
+      onModelChange={(providerId, model) => void applyModel(providerId, model)}
+      onSubmit={send}
+    />
   );
 
   const welcome = (
@@ -500,6 +457,102 @@ function formatToolArguments(args: unknown): string {
   } catch {
     return "";
   }
+}
+
+function RouterComposer({
+  canSend,
+  running,
+  busy,
+  providers,
+  selectionLocked,
+  selectedModel,
+  abortItems,
+  onModelChange,
+  onSubmit,
+}: {
+  canSend: boolean;
+  running: boolean;
+  busy: boolean;
+  providers: ModelProviderView[];
+  selectionLocked: boolean;
+  selectedModel: string;
+  abortItems: MoreMenuItem[];
+  onModelChange(providerId: string, model: string): void;
+  onSubmit(text: string): Promise<boolean>;
+}): React.JSX.Element {
+  // Draft state lives here so a keystroke repaints the composer only, not the
+  // whole message timeline (which can contain expensive markdown).
+  const [text, setText] = useState("");
+
+  async function submit(): Promise<void> {
+    const value = text.trim();
+    if (!value || busy || running || !canSend) return;
+    if (await onSubmit(value)) setText("");
+  }
+
+  return (
+    <div className={canSend ? "composer" : "composer disabled"}>
+      <textarea
+        aria-label="消息"
+        rows={2}
+        value={text}
+        maxLength={20000}
+        onChange={(event) => setText(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            void submit();
+          }
+        }}
+        placeholder={
+          !canSend
+            ? "连接模型后即可开始对话"
+            : running
+              ? "Router 正在执行，完成后可以继续描述"
+              : "描述你想让 Agent 完成的事…"
+        }
+        disabled={busy || !canSend}
+      />
+      <div className="composer-bar">
+        {providers.length > 0 && !selectionLocked ? (
+          <Select
+            aria-label="当前模型"
+            className="composer-model"
+            value={selectedModel}
+            disabled={busy || running}
+            onChange={(event) => {
+              const [providerId, model] = JSON.parse(event.target.value) as [string, string];
+              onModelChange(providerId, model);
+            }}
+          >
+            {providers.flatMap((provider) =>
+              provider.models.map((model) => (
+                <option
+                  key={`${provider.id}-${model.id}`}
+                  value={JSON.stringify([provider.id, model.id])}
+                >
+                  {model.name ?? model.id}
+                </option>
+              )),
+            )}
+          </Select>
+        ) : null}
+        <span className="spacer" />
+        <span className="composer-hint">Enter 发送 · Shift + Enter 换行</span>
+        {running ? <MoreMenu items={abortItems} label="执行操作" /> : null}
+        <button
+          type="button"
+          className="send"
+          aria-label="发送"
+          title="发送"
+          disabled={busy || running || !text.trim() || !canSend}
+          onClick={() => void submit()}
+        >
+          <Send aria-hidden="true" />
+        </button>
+      </div>
+    </div>
+  );
 }
 
 function errorMessage(error: unknown): string {

@@ -223,6 +223,65 @@ describe("CuaExecutionService", () => {
     expect(trace.screenshots.length).toBeGreaterThanOrEqual(2);
   });
 
+  it("cancels actions left in pending_approval when the execution finishes", async () => {
+    const h = harness!;
+    const lease = await h.leases.getActive(h.ctx.vmId);
+    if (!lease) throw new Error("missing lease");
+    await h.ctx.app.db
+      .insertInto("cua_actions")
+      .values({
+        id: "abandoned-action",
+        task_id: h.taskId,
+        worker_id: h.workerId,
+        vm_id: h.ctx.vmId,
+        execution_attempt: 1,
+        lease_id: lease.id,
+        action_type: "click",
+        action_json: JSON.stringify({ type: "click", point: { x: 1, y: 1 } }),
+        source_screenshot_id: null,
+        before_screenshot_id: null,
+        after_screenshot_id: null,
+        display_json: JSON.stringify({ width: 1280, height: 720, dpi: 96, scaleFactor: 1 }),
+        status: "pending_approval",
+        result_json: null,
+        error_code: null,
+        error_message: null,
+        approval_id: null,
+        created_at: new Date().toISOString(),
+        executed_at: null,
+        duration_ms: null,
+      })
+      .execute();
+
+    await h.cua.finishExecution(h.taskId, "cancelled");
+    const row = await h.ctx.app.db
+      .selectFrom("cua_actions")
+      .select(["status", "error_code"])
+      .where("id", "=", "abandoned-action")
+      .executeTakeFirst();
+    expect(row).toMatchObject({
+      status: "cancelled",
+      error_code: "cancelled_while_pending_approval",
+    });
+  });
+
+  it("pages trace evidence from newest backwards without dropping entries", async () => {
+    const h = harness!;
+    const first = await h.cua.observe(h.token);
+    const second = await h.cua.observe(h.token);
+
+    const newest = await h.cua.trace(h.taskId, { limit: 1 });
+    expect(newest.screenshots).toHaveLength(1);
+    expect(newest.screenshots[0]?.id).toBe(second.screenshotId);
+    expect(newest.truncated).toBe(true);
+    expect(newest.nextOffset).toBe(1);
+
+    const older = await h.cua.trace(h.taskId, { limit: 1, offset: 1 });
+    expect(older.screenshots).toHaveLength(1);
+    expect(older.screenshots[0]?.id).toBe(first.screenshotId);
+    expect(older.nextOffset).toBeNull();
+  });
+
   it("replays a completed action ID without another Guest input", async () => {
     const h = harness!;
     const observation = await h.cua.observe(h.token);

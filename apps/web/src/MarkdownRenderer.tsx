@@ -1,6 +1,6 @@
-import { useRef, useState } from "react";
+import { memo, useMemo, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 function CodeBlock({ children }: { children?: React.ReactNode }) {
@@ -30,33 +30,35 @@ function CodeBlock({ children }: { children?: React.ReactNode }) {
   );
 }
 
-export function MarkdownRenderer({ content }: { content: string }) {
+const REMARK_PLUGINS = [remarkGfm];
+
+export const MarkdownRenderer = memo(function MarkdownRenderer({ content }: { content: string }) {
+  // A new components object would force react-markdown to remount every node.
+  const components = useMemo<Components>(
+    () => ({
+      pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
+      a: ({ href, children }) => {
+        const external = href?.startsWith("http://") || href?.startsWith("https://");
+        return (
+          <a href={href} {...(external ? { target: "_blank", rel: "noreferrer noopener" } : {})}>
+            {children}
+          </a>
+        );
+      },
+      table: ({ children }) => (
+        <div className="markdown-table-scroll">
+          <table>{children}</table>
+        </div>
+      ),
+    }),
+    [],
+  );
+
   return (
     <div className="markdown-content">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
-          a: ({ href, children }) => {
-            const external = href?.startsWith("http://") || href?.startsWith("https://");
-            return (
-              <a
-                href={href}
-                {...(external ? { target: "_blank", rel: "noreferrer noopener" } : {})}
-              >
-                {children}
-              </a>
-            );
-          },
-          table: ({ children }) => (
-            <div className="markdown-table-scroll">
-              <table>{children}</table>
-            </div>
-          ),
-        }}
-      >
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}>
         {content}
       </ReactMarkdown>
     </div>
   );
-}
+});

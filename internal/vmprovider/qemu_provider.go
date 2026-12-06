@@ -3,6 +3,7 @@ package vmprovider
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -137,17 +138,26 @@ func (p *QemuProvider) qmpSocketPath(metadata *vmMetadata) string {
 // Legacy metadata keeps the historical TCP connection only for a process that
 // is already running; new launches always record a secure transport.
 func (p *QemuProvider) qmpDial(ctx context.Context, metadata *vmMetadata) (*qmp.Client, error) {
+	return p.qmpDialWithTLS(ctx, metadata, nil)
+}
+
+// qmpDialWithTLS opens a QMP connection, reusing a prebuilt TLS config when
+// one is supplied. StartVm builds the config once before its poll loop instead
+// of reading and parsing four PEM files on every retry.
+func (p *QemuProvider) qmpDialWithTLS(ctx context.Context, metadata *vmMetadata, config *tls.Config) (*qmp.Client, error) {
 	switch metadata.State.Transport {
 	case transportUnix:
 		return qmp.DialUnix(ctx, p.qmpSocketPath(metadata), nil)
 	case transportTLS:
-		credentials, err := loadVMCredentials(filepath.Dir(metadata.State.DiskPath))
-		if err != nil {
-			return nil, fmt.Errorf("%w: load vm tls credentials: %v", ErrQmpUnavailable, err)
-		}
-		config, err := pinnedClientConfig(credentials)
-		if err != nil {
-			return nil, fmt.Errorf("%w: build qmp tls config: %v", ErrQmpUnavailable, err)
+		if config == nil {
+			credentials, err := loadVMCredentials(filepath.Dir(metadata.State.DiskPath))
+			if err != nil {
+				return nil, fmt.Errorf("%w: load vm tls credentials: %v", ErrQmpUnavailable, err)
+			}
+			config, err = pinnedClientConfig(credentials)
+			if err != nil {
+				return nil, fmt.Errorf("%w: build qmp tls config: %v", ErrQmpUnavailable, err)
+			}
 		}
 		return qmp.DialTLS(ctx, p.qmpAddress(metadata), config, nil)
 	case transportLegacy:
@@ -210,11 +220,67 @@ func assertQemuProcess(pid int) error {
 	if err != nil || image == "" {
 		return fmt.Errorf("refusing to kill pid %d: cannot identify the process image: %v", pid, err)
 	}
-	base := strings.ToLower(filepath.Base(image))
-	if !strings.Contains(base, "qemu") {
+	if !qemuImageName(image) {
 		return fmt.Errorf("refusing to kill pid %d (%s): not a QEMU process", pid, image)
 	}
 	return nil
+}
+
+// qemuImageName reports whether an inspected process image belongs to QEMU.
+// QEMU installs under several names (qemu-system-x86_64 and the .exe variant),
+// so the basename is matched case-insensitively.
+func qemuImageName(image string) bool {
+	return strings.Contains(strings.ToLower(filepath.Base(image)), "qemu")
+}
+
+// pidfilePath is the QEMU-written PID file inside the VM directory.
+func (p *QemuProvider) pidfilePath(metadata *vmMetadata) string {
+	return filepath.Join(filepath.Dir(metadata.State.DiskPath), "qemu.pid")
+}
+
+// readPidfileInDir returns the PID recorded in dir/qemu.pid, or 0 when the
+// file is missing or unreadable.
+func readPidfileInDir(dir string) int {
+	data, err := os.ReadFile(filepath.Join(dir, "qemu.pid"))
+	if err != nil {
+		return 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		return 0
+	}
+	return pid
+}
+
+// hasLiveQemuProcess reports whether this VM still has a live QEMU, either
+// through the reconciled PID or through the pidfile left by a launch that
+// crashed before its PID was persisted.
+func (p *QemuProvider) hasLiveQemuProcess(metadata *vmMetadata) bool {
+	if metadata.State.PID > 0 && processIdentityAlive(metadata.State.PID, metadata.State.ProcessStartTicks) {
+		return true
+	}
+	if pid := readPidfileInDir(filepath.Dir(metadata.State.DiskPath)); pid > 0 && processAlive(pid) {
+		return true
+	}
+	return false
+}
+
+// removePidfile deletes qemu.pid, ignoring a missing file.
+func (p *QemuProvider) removePidfile(metadata *vmMetadata) {
+	if err := os.Remove(p.pidfilePath(metadata)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		p.config.Logger.Warn("remove qemu pidfile", "vm", metadata.Spec.ID, "error", err)
+	}
+}
+
+// removePidfileIfProcessGone deletes qemu.pid only when it no longer names a
+// live process. A pidfile that still points at a live process is the only
+// recovery record for a launch whose PID was never persisted, so it is kept.
+func (p *QemuProvider) removePidfileIfProcessGone(metadata *vmMetadata) {
+	dir := filepath.Dir(metadata.State.DiskPath)
+	if pid := readPidfileInDir(dir); pid > 0 && processAlive(pid) {
+		return
+	}
+	p.removePidfile(metadata)
 }
 
 func validateSpec(spec VmSpec) error {
@@ -452,9 +518,25 @@ func (p *QemuProvider) CreateVm(ctx context.Context, spec VmSpec) (VmState, erro
 	if _, err := os.Stat(filepath.Join(dir, metadataFilename)); err == nil {
 		return VmState{}, ErrAlreadyExists
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return VmState{}, fmt.Errorf("create vm directory: %w", err)
+	createdDir := false
+	if _, statErr := os.Stat(dir); errors.Is(statErr, os.ErrNotExist) {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return VmState{}, fmt.Errorf("create vm directory: %w", err)
+		}
+		createdDir = true
+	} else if statErr != nil {
+		return VmState{}, fmt.Errorf("inspect vm directory: %w", statErr)
 	}
+	defer func() {
+		if !createdDir {
+			return
+		}
+		// Any failure before vm.json is committed must not leave a directory
+		// that the list endpoint skips and no VM operation can ever delete.
+		if _, err := os.Stat(filepath.Join(dir, metadataFilename)); errors.Is(err, os.ErrNotExist) {
+			_ = os.RemoveAll(dir)
+		}
+	}()
 
 	used, err := p.usedVmResources()
 	if err != nil {
@@ -820,6 +902,12 @@ func (p *QemuProvider) killAndWait(pid int, startTicks uint64) error {
 		return nil
 	}
 	if err := killProcess(pid); err != nil {
+		// The process may have exited between the identity check and the
+		// signal attempt. If it is gone the stop succeeded; anything else is a
+		// real failure and must still fail closed.
+		if !processIdentityAlive(pid, startTicks) {
+			return nil
+		}
 		return err
 	}
 	deadline := time.Now().Add(30 * time.Second)
@@ -911,6 +999,20 @@ func (p *QemuProvider) StartVm(ctx context.Context, vmID string) (VmState, error
 		return VmState{}, fmt.Errorf("%w: existing qemu process %d did not answer", ErrQmpUnavailable, metadata.State.PID)
 	}
 
+	// A pidfile process that is still alive but could not be adopted must block
+	// the launch: a second QEMU would race the same overlay and QMP port. A
+	// pidfile whose process is gone is stale state from a crashed launch and is
+	// removed so it can never pin the VM in "starting" forever.
+	if pidfilePID := p.readPidfile(metadata); pidfilePID > 0 {
+		if processAlive(pidfilePID) {
+			return VmState{}, fmt.Errorf(
+				"%w: qemu pidfile process %d is alive but could not be adopted; refusing to start a second instance",
+				ErrQmpUnavailable, pidfilePID,
+			)
+		}
+		p.removePidfile(metadata)
+	}
+
 	if metadata.Spec.VNCDisplay == 0 {
 		// Legacy metadata used 0 as "auto". Assign a persisted display that no
 		// other VM currently reserves before QEMU binds port 5900.
@@ -946,13 +1048,24 @@ func (p *QemuProvider) StartVm(ctx context.Context, vmID string) (VmState, error
 	if err != nil {
 		return p.failStart(metadata, fmt.Errorf("prepare vm tls credentials: %w", err))
 	}
+	// The TLS identity is immutable for the lifetime of one launch. Build the
+	// client config once here instead of re-reading four PEM files on every
+	// poll iteration.
+	var qmpTLSConfig *tls.Config
+	if metadata.State.Transport == transportTLS {
+		qmpTLSConfig, err = pinnedClientConfig(credentials)
+		if err != nil {
+			return p.failStart(metadata, fmt.Errorf("prepare qmp tls config: %w", err))
+		}
+	}
 	metadata.State.ConsoleURL = consoleURL(metadata.Spec, credentials)
 	if err := p.save(metadata); err != nil {
 		return p.failStart(metadata, err)
 	}
-	if metadata.State.Transport == transportUnix {
+	if metadata.State.Transport == transportUnix && !p.hasLiveQemuProcess(metadata) {
 		// QEMU refuses to bind a socket path that already exists; a crashed
-		// previous launch may have left one behind.
+		// previous launch may have left one behind. Never remove the socket
+		// while a live QEMU could still use it as its only control path.
 		_ = os.Remove(p.qmpSocketPath(metadata))
 	}
 
@@ -1031,7 +1144,7 @@ func (p *QemuProvider) StartVm(ctx context.Context, vmID string) (VmState, error
 			return metadata.State, fmt.Errorf("qemu exited during startup")
 		}
 		dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		client, err := p.qmpDial(dialCtx, metadata)
+		client, err := p.qmpDialWithTLS(dialCtx, metadata, qmpTLSConfig)
 		if err == nil {
 			identityErr := p.verifyQMPIdentity(dialCtx, client, metadata)
 			var queryErr error
@@ -1128,6 +1241,7 @@ func (p *QemuProvider) StopVm(ctx context.Context, vmID string, mode string) (Vm
 		metadata.State.ProcessStartTicks = 0
 		metadata.State.PowerState = PowerStopped
 		metadata.State.GuestHealth = "unknown"
+		p.removePidfileIfProcessGone(metadata)
 		return metadata.State, p.save(metadata)
 	}
 
@@ -1162,7 +1276,16 @@ func (p *QemuProvider) StopVm(ctx context.Context, vmID string, mode string) (Vm
 		deadline = time.Now().Add(10 * time.Second)
 	}
 	for processIdentityAlive(pid, metadata.State.ProcessStartTicks) && time.Now().Before(deadline) {
-		time.Sleep(500 * time.Millisecond)
+		// The caller's stop timeout is shorter than the internal graceful+kill
+		// budget. Return the moment it expires instead of continuing to hold
+		// the VM lock for another attempt that the HTTP client already gave up on.
+		select {
+		case <-ctx.Done():
+			return p.failStop(metadata, fmt.Errorf(
+				"qemu process %d did not exit before the stop deadline: %w", pid, ctx.Err(),
+			))
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
 	if processIdentityAlive(pid, metadata.State.ProcessStartTicks) {
 		// A signal is not an exit. Wait for the process to actually disappear
@@ -1180,6 +1303,7 @@ func (p *QemuProvider) StopVm(ctx context.Context, vmID string, mode string) (Vm
 	metadata.State.PowerState = PowerStopped
 	metadata.State.GuestHealth = "unknown"
 	metadata.State.LastError = ""
+	p.removePidfileIfProcessGone(metadata)
 	return metadata.State, p.save(metadata)
 }
 
@@ -1203,7 +1327,25 @@ func (p *QemuProvider) GetVmState(ctx context.Context, vmID string) (VmState, er
 	if err != nil {
 		return VmState{}, err
 	}
-	if metadata.State.PID == 0 || !processIdentityAlive(metadata.State.PID, metadata.State.ProcessStartTicks) {
+	if metadata.State.PID == 0 && metadata.State.LaunchID != "" {
+		// A launch intent is persisted but its process identity is not known.
+		// That starting+LaunchID pair is what requireStopped uses to fail
+		// closed, so the read path must not erase it or pretend the VM stopped.
+		return metadata.State, nil
+	}
+	if metadata.State.PID == 0 {
+		if metadata.State.PowerState == PowerStopped && metadata.State.LastError == "" &&
+			metadata.State.GuestHealth == "unknown" {
+			return metadata.State, nil
+		}
+		metadata.State.PowerState = PowerStopped
+		metadata.State.LastError = ""
+		metadata.State.GuestHealth = "unknown"
+		return metadata.State, p.save(metadata)
+	}
+	if !processIdentityAlive(metadata.State.PID, metadata.State.ProcessStartTicks) {
+		// The recorded process is really gone. This is a genuine reconcile, so
+		// the stale identity is cleared and persisted.
 		metadata.State.PID = 0
 		metadata.State.LaunchID = ""
 		metadata.State.ProcessStartTicks = 0
@@ -1216,25 +1358,48 @@ func (p *QemuProvider) GetVmState(ctx context.Context, vmID string) (VmState, er
 	defer cancel()
 	client, err := p.qmpDial(qmpCtx, metadata)
 	if err != nil {
+		// The caller still sees the error state, but one QMP hiccup must not be
+		// persisted: the next read can recover without a stuck "error".
 		metadata.State.PowerState = PowerError
 		metadata.State.LastError = err.Error()
-		return metadata.State, p.save(metadata)
+		return metadata.State, nil
 	}
 	defer client.Close()
 	if err := p.verifyQMPIdentity(qmpCtx, client, metadata); err != nil {
 		metadata.State.PowerState = PowerError
 		metadata.State.LastError = err.Error()
-		return metadata.State, p.save(metadata)
+		return metadata.State, nil
 	}
 	status, err := client.QueryStatus(qmpCtx)
 	if err != nil {
 		metadata.State.PowerState = PowerError
 		metadata.State.LastError = err.Error()
-		return metadata.State, p.save(metadata)
+		return metadata.State, nil
 	}
+	previousPower := metadata.State.PowerState
+	previousError := metadata.State.LastError
 	metadata.State.PowerState = powerStateFromQMP(status.Status)
 	metadata.State.LastError = ""
+	if metadata.State.PowerState == previousPower && metadata.State.LastError == previousError {
+		// Nothing changed: a read must not rewrite vm.json.
+		return metadata.State, nil
+	}
 	return metadata.State, p.save(metadata)
+}
+
+// PeekPersistedState returns the last persisted state without taking the VM
+// lock and without reconciling it against QEMU. Listing uses it when a live
+// reconciliation fails so that one slow or damaged VM cannot make the entire
+// list omit a VM that still exists on disk.
+func (p *QemuProvider) PeekPersistedState(ctx context.Context, vmID string) (VmState, error) {
+	if err := ctx.Err(); err != nil {
+		return VmState{}, err
+	}
+	metadata, err := p.load(vmID)
+	if err != nil {
+		return VmState{}, err
+	}
+	return metadata.State, nil
 }
 
 func powerStateFromQMP(status string) PowerState {
@@ -1411,23 +1576,33 @@ func (p *QemuProvider) requireStopped(metadata *vmMetadata) error {
 	if alive {
 		return ErrNotStopped
 	}
-	// Identity of a live pidfile process could not be confirmed: fail closed.
+	// A pidfile left by a launch that crashed before its PID was persisted is
+	// the last guard for delete/snapshot. Only a process whose image is still
+	// QEMU may block the operation; a PID that was recycled by an unrelated
+	// process is stale metadata and must not block deletion forever.
 	if pid := p.readPidfile(metadata); pid > 0 && processAlive(pid) {
-		return ErrNotStopped
+		image, imageErr := processImage(pid)
+		if imageErr != nil {
+			// The process is alive but its image cannot be read. Failing open
+			// here could delete a disk a live QEMU still owns, so refuse.
+			p.config.Logger.Warn("cannot identify live pidfile process; refusing stopped-only operation",
+				"vm", metadata.Spec.ID, "pid", pid, "error", imageErr)
+			return ErrNotStopped
+		}
+		if qemuImageName(image) {
+			return ErrNotStopped
+		}
+		// A PID recycled by an unrelated process is stale metadata: it must not
+		// block deletion until that process happens to exit.
+		p.config.Logger.Warn("removing stale qemu pidfile",
+			"vm", metadata.Spec.ID, "pid", pid, "image", image)
+		p.removePidfile(metadata)
 	}
 	return nil
 }
 
 func (p *QemuProvider) readPidfile(metadata *vmMetadata) int {
-	data, err := os.ReadFile(filepath.Join(filepath.Dir(metadata.State.DiskPath), "qemu.pid"))
-	if err != nil {
-		return 0
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil || pid <= 0 {
-		return 0
-	}
-	return pid
+	return readPidfileInDir(filepath.Dir(metadata.State.DiskPath))
 }
 
 func (p *QemuProvider) CreateSnapshot(ctx context.Context, vmID string, tag string) (VmState, error) {

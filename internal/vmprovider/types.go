@@ -100,16 +100,20 @@ type VmState struct {
 	// 0700-directory socket) or "tls" (mutually authenticated TLS). An empty
 	// value is legacy metadata; it is only honoured while that process is still
 	// running, and the next launch migrates to a secure transport.
-	Transport      string    `json:"transport,omitempty"`
-	QMPPort        int       `json:"qmpPort"`
-	SSHHostPort    int       `json:"sshHostPort"`
-	GuestHostPort  int       `json:"guestHostPort"`
-	WorkerHostPort int       `json:"workerHostPort"`
-	ConsoleURL     string    `json:"consoleUrl"`
-	DiskPath       string    `json:"diskPath"`
-	GuestHealth    string    `json:"guestHealth"`
-	LastError      string    `json:"lastError"`
-	UpdatedAt      time.Time `json:"updatedAt"`
+	Transport      string `json:"transport,omitempty"`
+	QMPPort        int    `json:"qmpPort"`
+	SSHHostPort    int    `json:"sshHostPort"`
+	GuestHostPort  int    `json:"guestHostPort"`
+	WorkerHostPort int    `json:"workerHostPort"`
+	ConsoleURL     string `json:"consoleUrl"`
+	DiskPath       string `json:"diskPath"`
+	GuestHealth    string `json:"guestHealth"`
+	LastError      string `json:"lastError"`
+	// Stale marks a state that was read from persisted metadata without
+	// reconciling it against the running process (for example when a live
+	// reconciliation timed out). Callers must not treat it as authoritative.
+	Stale     bool      `json:"stale,omitempty"`
+	UpdatedAt time.Time `json:"updatedAt"`
 }
 
 // Provider is the Go counterpart of the shared protocol VmProvider contract.
@@ -120,6 +124,11 @@ type Provider interface {
 	SuspendVm(ctx context.Context, vmID string) (VmState, error)
 	ResumeVm(ctx context.Context, vmID string) (VmState, error)
 	GetVmState(ctx context.Context, vmID string) (VmState, error)
+	// PeekPersistedState returns the last persisted state without taking the VM
+	// lock and without reconciling against the QEMU process. Listing uses it as
+	// a fallback when a live reconciliation fails, so one slow or damaged VM
+	// cannot make the whole list omit entries.
+	PeekPersistedState(ctx context.Context, vmID string) (VmState, error)
 	CreateSnapshot(ctx context.Context, vmID string, tag string) (VmState, error)
 	RestoreSnapshot(ctx context.Context, vmID string, tag string) (VmState, error)
 	AttachConsole(ctx context.Context, vmID string) (string, error)

@@ -1,15 +1,27 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
-import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { type ChildProcess } from "node:child_process";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server } from "node:http";
-import net, { type AddressInfo } from "node:net";
-import os from "node:os";
+import { type AddressInfo } from "node:net";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { Buffer } from "node:buffer";
 import { WebSocketServer, type RawData, type WebSocket } from "ws";
 import { smokeAuthHeaders } from "./smoke-auth.mjs";
+import {
+  controlPlaneEnv,
+  createApi,
+  createChecks,
+  createTemporaryRoot,
+  delay,
+  freePort,
+  repositoryRoot,
+  resolveResultPath,
+  startControlPlane as startControlPlaneProcess,
+  stopChild,
+  waitFor,
+  writeJsonFile,
+} from "./smoke-lib.mts";
 import type {
   BotAccountRecord,
   BotAccountView,
@@ -23,12 +35,6 @@ import {
   getFeishuHeader,
   type FeishuFrame,
 } from "../packages/bot-connector/src/test-support/feishu-frame-codec";
-
-interface CheckResult {
-  name: string;
-  passed: boolean;
-  detail?: string;
-}
 
 interface QqFixture {
   url: string;
@@ -54,23 +60,23 @@ interface FeishuFixture {
   close(): Promise<void>;
 }
 
-const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const temporary = await mkdtemp(path.join(os.tmpdir(), "agent-in-box-phase10-"));
+const repository = repositoryRoot();
+const temporary = await createTemporaryRoot("agent-in-box-phase10-");
 const configDirectory = path.join(temporary, "config");
-const resultPath =
-  process.env.AGENT_IN_BOX_PHASE10_RESULT?.trim() ||
-  path.join(
-    repository,
-    "tests/phase10/results",
-    `${new Date().toISOString().slice(0, 10)}-smoke.json`,
-  );
-const checks: CheckResult[] = [];
+const resultPath = resolveResultPath("AGENT_IN_BOX_PHASE10_RESULT", "phase10");
+const { checks, passed } = createChecks();
 const children: ChildProcess[] = [];
 const controlPlanePort = await freePort();
 const supervisorPort = await freePort();
 const modelBrokerPort = await freePort();
 const cuaBrokerPort = await freePort();
 const routerBrokerPort = await freePort();
+const api = createApi({
+  port: controlPlanePort,
+  headers: () => smokeAuthHeaders(configDirectory),
+  timeoutMs: 30_000,
+  tolerateInvalidJson: true,
+});
 const supervisorToken = "phase10-supervisor-token";
 const qqSecret = "phase10-qq-client-secret";
 const feishuSecret = "phase10-feishu-app-secret";
@@ -90,65 +96,6 @@ const watchdog = setTimeout(() => {
   for (const child of children) child.kill("SIGKILL");
   process.exit(2);
 }, 240_000);
-
-function passed(name: string, detail?: string): void {
-  checks.push({ name, passed: true, ...(detail ? { detail } : {}) });
-  console.log(`PASS: ${name}${detail ? ` — ${detail}` : ""}`);
-}
-
-async function freePort(): Promise<number> {
-  const server = net.createServer();
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const port = (server.address() as AddressInfo).port;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return port;
-}
-
-function delay(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
-}
-
-async function waitFor(
-  predicate: () => Promise<boolean> | boolean,
-  label: string,
-  timeout = 30_000,
-): Promise<void> {
-  const deadline = Date.now() + timeout;
-  while (!(await predicate())) {
-    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
-    await delay(100);
-  }
-}
-
-async function stopChild(child: ChildProcess | undefined, timeoutMs = 15_000): Promise<void> {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const exited = once(child, "exit");
-  child.kill("SIGTERM");
-  const done = await Promise.race([exited.then(() => true), delay(timeoutMs).then(() => false)]);
-  if (!done && child.exitCode === null && child.signalCode === null) {
-    child.kill("SIGKILL");
-    await once(child, "exit");
-  }
-}
-
-async function api<T>(route: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(`http://127.0.0.1:${controlPlanePort}${route}`, {
-    ...init,
-    signal: AbortSignal.timeout(30_000),
-    headers: {
-      accept: "application/json",
-      ...smokeAuthHeaders(configDirectory),
-      ...(init.body ? { "content-type": "application/json" } : {}),
-      ...init.headers,
-    },
-  });
-  const payload = (await response.json().catch(() => null)) as unknown;
-  if (!response.ok) {
-    throw new Error(`${route} HTTP ${response.status}: ${JSON.stringify(payload)}`);
-  }
-  return payload as T;
-}
 
 function readBody(request: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -474,17 +421,14 @@ async function startSupervisorFixture(): Promise<void> {
 }
 
 async function startControlPlane(): Promise<void> {
-  controlPlane = spawn(
-    process.execPath,
-    [path.join(repository, "services/control-plane/dist/main.js")],
-    {
-      cwd: repository,
-      env: {
-        ...process.env,
-        CONTROL_PLANE_HOST: "127.0.0.1",
-        CONTROL_PLANE_PORT: String(controlPlanePort),
-        AGENT_IN_BOX_DATA_ROOT: temporary,
-        AGENT_IN_BOX_CONFIG_DIR: configDirectory,
+  controlPlane = await startControlPlaneProcess({
+    repository,
+    port: controlPlanePort,
+    env: controlPlaneEnv({
+      port: controlPlanePort,
+      dataRoot: temporary,
+      configDirectory,
+      extra: {
         AGENT_IN_BOX_SUPERVISOR_URL: `http://127.0.0.1:${supervisorPort}`,
         AGENT_IN_BOX_GUEST_LOOPBACK_HOST: "127.0.0.1",
         AGENT_IN_BOX_SUPERVISOR_TOKEN_FILE: path.join(temporary, "supervisor-acl.token"),
@@ -505,25 +449,11 @@ async function startControlPlane(): Promise<void> {
         AGENT_IN_BOX_BOT_NOTIFICATION_TICK_MS: "100",
         PHASE10_PROJECT_ID: projectId,
       },
-      stdio: ["ignore", "inherit", "inherit"],
-    },
-  );
+    }),
+    stdio: ["ignore", "inherit", "inherit"],
+    healthErrorMessage: "control plane did not become healthy",
+  });
   children.push(controlPlane);
-  await waitForHealth();
-}
-
-async function waitForHealth(): Promise<void> {
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    try {
-      const health = await fetch(`http://127.0.0.1:${controlPlanePort}/api/v1/health`, {
-        signal: AbortSignal.timeout(1000),
-      });
-      if (health.ok) return;
-    } catch {}
-    await delay(100);
-  }
-  throw new Error("control plane did not become healthy");
 }
 
 async function bots(): Promise<BotOverview> {
@@ -919,8 +849,7 @@ try {
     accounts: { qq: qqAccountId, feishu: feishuAccountId },
     taskId,
   };
-  await mkdir(path.dirname(resultPath), { recursive: true });
-  await writeFile(resultPath, `${JSON.stringify(summary, null, 2)}\n`);
+  await writeJsonFile(resultPath, summary);
   console.log(`phase10 smoke: ${checks.length} checks passed`);
   await stopChild(controlPlane);
   await qq?.close();

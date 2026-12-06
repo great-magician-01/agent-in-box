@@ -1,101 +1,35 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
-import net from "node:net";
-import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { smokeAuthHeaders } from "./smoke-auth.mjs";
+import {
+  createChecks,
+  createPortApi,
+  createTemporaryRoot,
+  freePort,
+  repositoryRoot,
+  resolveResultPath,
+  runCommand,
+  startControlPlane as startControlPlaneProcess,
+  stopChild,
+  waitFor,
+  writeJsonFile,
+} from "./smoke-lib.mts";
 
-const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const temporary = await mkdtemp(path.join(os.tmpdir(), "agent-in-box-phase3-"));
+const repository = repositoryRoot();
+const temporary = await createTemporaryRoot("agent-in-box-phase3-");
 const configDirectory = path.join(temporary, "config");
 const children: ChildProcess[] = [];
 let imageServer: Server | undefined;
 let controlPlane: ChildProcess | undefined;
 const startedAt = new Date().toISOString();
-const checks: string[] = [];
-
-function passed(message: string): void {
-  checks.push(message);
-  console.log(`PASS: ${message}`);
-}
-
-function run(command: string, args: string[]): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { cwd: repository, stdio: "inherit" });
-    child.once("error", reject);
-    child.once("exit", (code) =>
-      code === 0 ? resolve() : reject(new Error(`${command} exited ${code}`)),
-    );
-  });
-}
-
-async function freePort(): Promise<number> {
-  const server = net.createServer();
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("No free TCP port");
-  const port = address.port;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return port;
-}
-
-async function stopChild(child: ChildProcess | undefined, force = false): Promise<void> {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const exited = new Promise<boolean>((resolve) => child.once("exit", () => resolve(true)));
-  child.kill(force ? "SIGKILL" : "SIGTERM");
-  let didExit = await Promise.race([
-    exited,
-    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 5000)),
-  ]);
-  if (!didExit && child.exitCode === null && child.signalCode === null) {
-    child.kill("SIGKILL");
-    didExit = await Promise.race([
-      exited,
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 5000)),
-    ]);
-  }
-  if (!didExit && child.exitCode === null && child.signalCode === null) {
-    throw new Error(`Child process ${child.pid} did not exit`);
-  }
-}
-
-async function waitFor<T>(
-  read: () => Promise<T>,
-  predicate: (value: T) => boolean,
-  label: string,
-): Promise<T> {
-  const deadline = Date.now() + 30_000;
-  let lastError: unknown;
-  while (Date.now() < deadline) {
-    try {
-      const value = await read();
-      if (predicate(value)) return value;
-    } catch (error) {
-      lastError = error;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  throw new Error(`Timed out: ${label}; ${lastError instanceof Error ? lastError.message : ""}`);
-}
-
-async function api<T>(port: number, route: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(`http://127.0.0.1:${port}${route}`, {
-    ...init,
-    signal: init.signal ?? AbortSignal.timeout(15_000),
-    headers: {
-      accept: "application/json",
-      ...smokeAuthHeaders(configDirectory),
-      ...(init.body ? { "content-type": "application/json" } : {}),
-      ...init.headers,
-    },
-  });
-  const body = await response.json();
-  if (!response.ok) throw new Error(`${route} HTTP ${response.status}: ${JSON.stringify(body)}`);
-  return body as T;
-}
+const { checks, passed } = createChecks({ variant: "strings" });
+const api = createPortApi({
+  headers: () => smokeAuthHeaders(configDirectory),
+  timeoutMs: 15_000,
+});
 
 async function fileExists(filename: string): Promise<boolean> {
   return stat(filename).then(
@@ -183,7 +117,12 @@ try {
     temporary,
     `vm-supervisor${process.platform === "win32" ? ".exe" : ""}`,
   );
-  await run("go", ["build", "-o", supervisorBinary, "./services/vm-supervisor/cmd/vm-supervisor"]);
+  await runCommand(repository, "go", [
+    "build",
+    "-o",
+    supervisorBinary,
+    "./services/vm-supervisor/cmd/vm-supervisor",
+  ]);
   const supervisorLog = await open(path.join(temporary, "supervisor.log"), "w");
   const supervisor = spawn(
     supervisorBinary,
@@ -199,11 +138,13 @@ try {
   );
   children.push(supervisor);
   await supervisorLog.close();
-  await waitFor(
-    async () => fetch(`http://127.0.0.1:${supervisorPort}/healthz`),
-    (response) => response.ok,
-    "supervisor health",
-  );
+  await waitFor(async () => {
+    try {
+      return (await fetch(`http://127.0.0.1:${supervisorPort}/healthz`)).ok;
+    } catch {
+      return false;
+    }
+  }, "supervisor health");
   passed("Supervisor starts and creates its ACL token");
 
   const unauthenticated = await fetch(`http://127.0.0.1:${supervisorPort}/api/v1/vms`);
@@ -228,18 +169,14 @@ try {
   };
   const startControlPlane = async (): Promise<void> => {
     const log = await open(path.join(temporary, `control-plane-${Date.now()}.log`), "w");
-    controlPlane = spawn(process.execPath, ["services/control-plane/dist/main.js"], {
-      cwd: repository,
+    controlPlane = await startControlPlaneProcess({
+      repository,
+      port: controlPlanePort,
       env: environment,
       stdio: ["ignore", log.fd, log.fd],
     });
     children.push(controlPlane);
     await log.close();
-    await waitFor(
-      () => api<{ status: string }>(controlPlanePort, "/api/v1/health"),
-      (health) => health.status === "ok",
-      "control-plane health",
-    );
   };
   await startControlPlane();
   passed("Control plane opens the phase-3 migration and connects to Supervisor");
@@ -301,12 +238,11 @@ try {
   }).catch(() => undefined);
   const partial = path.join(temporary, "images", "linux-resume.qcow2.partial");
   await waitFor(
-    async () => ((await fileExists(partial)) ? (await stat(partial)).size : 0),
-    (size) => size > 0,
+    async () => ((await fileExists(partial)) ? (await stat(partial)).size : 0) > 0,
     "partial download",
   );
   console.log("STAGE: stopping control plane during active download");
-  await stopChild(controlPlane, true);
+  await stopChild(controlPlane, 5000, { force: true, throwOnTimeout: true });
   console.log("STAGE: control plane stopped; awaiting interrupted request");
   await pendingDownload;
   console.log("STAGE: interrupted request settled");
@@ -316,8 +252,9 @@ try {
 
   await startControlPlane();
   await waitFor(
-    () => api<{ status: string }>(controlPlanePort, "/api/v1/images/linux-resume"),
-    (image) => image.status === "available",
+    async () =>
+      (await api<{ status: string }>(controlPlanePort, "/api/v1/images/linux-resume")).status ===
+      "available",
     "automatic resume after control-plane restart",
   );
   if (observedRange !== `bytes=${retainedBytes}-`)
@@ -341,14 +278,17 @@ try {
     notes:
       "Local HTTP artifacts and real control-plane/Supervisor processes. No QEMU/WHPX claim; run the explicitly gated provider integration test on a host with the phase-0 assets.",
   };
-  const resultPath = process.env.AGENT_IN_BOX_PHASE3_RESULT ?? path.join(temporary, "result.json");
-  await mkdir(path.dirname(resultPath), { recursive: true });
-  await writeFile(resultPath, `${JSON.stringify(result, null, 2)}\n`);
+  const resultPath = resolveResultPath("AGENT_IN_BOX_PHASE3_RESULT", "phase3", {
+    trim: false,
+  });
+  await writeJsonFile(resultPath, result);
   console.log(JSON.stringify(result, null, 2));
   console.log(`Phase 3 smoke result: ${resultPath}`);
 } finally {
-  await stopChild(controlPlane, true);
-  for (const child of children.reverse()) await stopChild(child, true);
+  await stopChild(controlPlane, 5000, { force: true, throwOnTimeout: true });
+  for (const child of children.reverse()) {
+    await stopChild(child, 5000, { force: true, throwOnTimeout: true });
+  }
   if (imageServer) {
     imageServer.closeAllConnections();
     await new Promise<void>((resolve) => imageServer!.close(() => resolve()));

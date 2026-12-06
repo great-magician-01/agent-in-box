@@ -2,11 +2,23 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Readable } from "node:stream";
-import { Inject, Injectable } from "@nestjs/common";
+import {
+  Inject,
+  Injectable,
+  Logger,
+  type OnModuleDestroy,
+  type OnModuleInit,
+} from "@nestjs/common";
 import type { Kysely } from "kysely";
 import type { InboxFileRecord } from "@agent-in-box/protocol";
 import { DatabaseService } from "../persistence/database.service";
 import { PersistenceError } from "../persistence/errors";
+import {
+  RETENTION_BATCH_SIZE,
+  RETENTION_INTERVAL_MS,
+  RETENTION_START_DELAY_MS,
+  retentionCutoff,
+} from "../persistence/retention";
 import { KYSELY } from "../persistence/tokens";
 import type { DatabaseSchema, InboxFilesTable } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
@@ -47,10 +59,13 @@ export function sanitizeFileName(raw: string): string {
 }
 
 @Injectable()
-export class InboxService {
+export class InboxService implements OnModuleInit, OnModuleDestroy {
   private readonly maxBytes: number;
   private readonly totalBytes: number;
   private readonly now: () => Date;
+  private readonly logger = new Logger(InboxService.name);
+  private timer: NodeJS.Timeout | null = null;
+  private stopped = false;
   /** Uploads reserve total capacity, so they must not interleave in-process. */
   private uploadChain: Promise<void> = Promise.resolve();
 
@@ -62,6 +77,35 @@ export class InboxService {
     this.maxBytes = options.maxBytes ?? DEFAULT_INBOX_MAX_BYTES;
     this.totalBytes = Math.max(this.maxBytes, options.totalBytes ?? DEFAULT_INBOX_TOTAL_BYTES);
     this.now = options.now ?? (() => new Date());
+  }
+
+  onModuleInit(): void {
+    this.schedule(RETENTION_START_DELAY_MS);
+  }
+
+  onModuleDestroy(): void {
+    this.stopped = true;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
+
+  private schedule(delay: number): void {
+    if (this.stopped) return;
+    this.timer = setTimeout(() => {
+      void this.purgeDeleted()
+        .catch((error: unknown) => {
+          this.logger.warn(
+            `收件箱软删清理失败：${error instanceof Error ? error.message : String(error)}`,
+          );
+        })
+        .finally(() => {
+          this.timer = null;
+          this.schedule(RETENTION_INTERVAL_MS);
+        });
+    }, delay);
+    this.timer.unref();
   }
 
   directory(): string {
@@ -263,16 +307,59 @@ export class InboxService {
     return { record: toRecord(row), stream };
   }
 
+  /**
+   * Hides the file first, then deletes the bytes. If the unlink fails the row
+   * stays soft-deleted (never "visible but missing") and purgeDeleted() retries
+   * on its low-frequency timer.
+   */
   async remove(id: string): Promise<InboxFileRecord> {
     const row = await this.requireRow(id);
-    await fs.promises.rm(row.stored_path, { force: true }).catch(() => undefined);
     const deletedAt = nowIso(this.now());
     await this.db
       .updateTable("inbox_files")
       .set({ deleted_at: deletedAt })
       .where("id", "=", id)
+      .where("deleted_at", "is", null)
       .execute();
+    await fs.promises.rm(row.stored_path, { force: true }).catch(() => undefined);
     return toRecord({ ...row, deleted_at: deletedAt });
+  }
+
+  /**
+   * Retries file removal for soft-deleted rows and finally drops rows whose
+   * bytes are gone once they are older than the history retention window.
+   */
+  async purgeDeleted(
+    now: Date = this.now(),
+  ): Promise<{ filesRemoved: number; rowsRemoved: number }> {
+    const cutoff = retentionCutoff(now);
+    const rows = await this.db
+      .selectFrom("inbox_files")
+      .select(["id", "stored_path", "deleted_at"])
+      .where("deleted_at", "is not", null)
+      .orderBy("deleted_at", "asc")
+      .limit(RETENTION_BATCH_SIZE)
+      .execute();
+    let filesRemoved = 0;
+    let rowsRemoved = 0;
+    for (const row of rows) {
+      try {
+        await fs.promises.rm(row.stored_path, { force: true });
+        filesRemoved += 1;
+      } catch {
+        // The file may be locked by an active reader; keep the row for a later
+        // pass so we never delete the only record of a still-present file.
+        continue;
+      }
+      if (row.deleted_at && row.deleted_at < cutoff) {
+        const result = await this.db
+          .deleteFrom("inbox_files")
+          .where("id", "=", row.id)
+          .executeTakeFirst();
+        rowsRemoved += Number(result.numDeletedRows ?? 0);
+      }
+    }
+    return { filesRemoved, rowsRemoved };
   }
 
   private async require(id: string): Promise<InboxFileRecord> {

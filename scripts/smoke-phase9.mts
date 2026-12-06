@@ -1,15 +1,26 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
-import net, { type AddressInfo } from "node:net";
-import os from "node:os";
+import { type AddressInfo } from "node:net";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { smokeAuthHeaders } from "./smoke-auth.mjs";
+import {
+  controlPlaneEnv,
+  createApi,
+  createChecks,
+  createTemporaryRoot,
+  freePort,
+  repositoryRoot,
+  resolveResultPath,
+  startControlPlane as startControlPlaneProcess,
+  stopChild,
+  writeJson,
+  writeJsonFile,
+} from "./smoke-lib.mts";
 import type {
   ProjectBackupRecord,
   ProjectDetail,
@@ -24,12 +35,6 @@ import type {
 } from "@agent-in-box/protocol";
 
 import { writeSmokeToken } from "./smoke-token.mjs";
-interface CheckResult {
-  name: string;
-  passed: boolean;
-  detail?: string;
-}
-
 interface FakeVmState {
   id: string;
   powerState: string;
@@ -45,17 +50,11 @@ interface FakeVmState {
   updatedAt: string;
 }
 
-const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const temporary = await mkdtemp(path.join(os.tmpdir(), "agent-in-box-phase9-"));
+const repository = repositoryRoot();
+const temporary = await createTemporaryRoot("agent-in-box-phase9-");
 const configDirectory = path.join(temporary, "config");
-const resultPath =
-  process.env.AGENT_IN_BOX_PHASE9_RESULT?.trim() ||
-  path.join(
-    repository,
-    "tests/phase9/results",
-    `${new Date().toISOString().slice(0, 10)}-smoke.json`,
-  );
-const checks: CheckResult[] = [];
+const resultPath = resolveResultPath("AGENT_IN_BOX_PHASE9_RESULT", "phase9");
+const { checks, passed } = createChecks();
 const children: ChildProcess[] = [];
 const controlPlanePort = await freePort();
 const supervisorPort = await freePort();
@@ -87,60 +86,13 @@ const watchdog = setTimeout(() => {
   process.exit(2);
 }, 240_000);
 
-function passed(name: string, detail?: string): void {
-  checks.push({ name, passed: true, ...(detail ? { detail } : {}) });
-  console.log(`PASS: ${name}${detail ? ` — ${detail}` : ""}`);
-}
-
-async function freePort(): Promise<number> {
-  const server = net.createServer();
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const port = (server.address() as AddressInfo).port;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return port;
-}
-
-function delay(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
-}
-
-async function stopChild(child: ChildProcess | undefined, timeoutMs = 15_000): Promise<void> {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const exited = once(child, "exit");
-  child.kill("SIGTERM");
-  const done = await Promise.race([exited.then(() => true), delay(timeoutMs).then(() => false)]);
-  if (!done && child.exitCode === null && child.signalCode === null) {
-    child.kill("SIGKILL");
-    await once(child, "exit");
-  }
-}
-
-async function api<T>(route: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(`http://127.0.0.1:${controlPlanePort}${route}`, {
-    ...init,
-    signal: AbortSignal.timeout(30_000),
-    headers: {
-      accept: "application/json",
-      ...smokeAuthHeaders(configDirectory),
-      ...(init.body ? { "content-type": "application/json" } : {}),
-      ...init.headers,
-    },
-  });
-  const payload = (await response.json().catch(() => null)) as unknown;
-  if (!response.ok) {
-    const error = new Error(
-      `${route} HTTP ${response.status}: ${JSON.stringify(payload)}`,
-    ) as Error & {
-      status?: number;
-      payload?: unknown;
-    };
-    error.status = response.status;
-    error.payload = payload;
-    throw error;
-  }
-  return payload as T;
-}
+const api = createApi({
+  port: controlPlanePort,
+  headers: () => smokeAuthHeaders(configDirectory),
+  timeoutMs: 30_000,
+  tolerateInvalidJson: true,
+  attachStatus: true,
+});
 
 async function expectConflict(route: string, init: RequestInit): Promise<unknown> {
   try {
@@ -194,27 +146,15 @@ function tarGz(name: string, content: Buffer): Buffer {
   return gzipSync(Buffer.concat([header, content, padding, Buffer.alloc(1024)]));
 }
 
-function writeJson(
-  response: import("node:http").ServerResponse,
-  status: number,
-  body: unknown,
-): void {
-  response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
-  response.end(JSON.stringify(body));
-}
-
 async function startControlPlane(): Promise<void> {
-  controlPlane = spawn(
-    process.execPath,
-    [path.join(repository, "services/control-plane/dist/main.js")],
-    {
-      cwd: repository,
-      env: {
-        ...process.env,
-        CONTROL_PLANE_HOST: "127.0.0.1",
-        CONTROL_PLANE_PORT: String(controlPlanePort),
-        AGENT_IN_BOX_DATA_ROOT: temporary,
-        AGENT_IN_BOX_CONFIG_DIR: configDirectory,
+  controlPlane = await startControlPlaneProcess({
+    repository,
+    port: controlPlanePort,
+    env: controlPlaneEnv({
+      port: controlPlanePort,
+      dataRoot: temporary,
+      configDirectory,
+      extra: {
         AGENT_IN_BOX_SUPERVISOR_URL: `http://127.0.0.1:${supervisorPort}`,
         AGENT_IN_BOX_GUEST_LOOPBACK_HOST: "127.0.0.1",
         AGENT_IN_BOX_SUPERVISOR_TOKEN_FILE: path.join(temporary, "supervisor-acl.token"),
@@ -226,25 +166,10 @@ async function startControlPlane(): Promise<void> {
         AGENT_IN_BOX_ROUTER_PI_ARGS: JSON.stringify([]),
         AGENT_IN_BOX_RESOURCE_TICK_MS: "3600000",
       },
-      stdio: ["ignore", "inherit", "inherit"],
-    },
-  );
+    }),
+    stdio: ["ignore", "inherit", "inherit"],
+  });
   children.push(controlPlane);
-  await waitForHealth();
-}
-
-async function waitForHealth(): Promise<void> {
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    try {
-      const health = await fetch(`http://127.0.0.1:${controlPlanePort}/api/v1/health`, {
-        signal: AbortSignal.timeout(1000),
-      });
-      if (health.ok) return;
-    } catch {}
-    await delay(100);
-  }
-  throw new Error("Control plane did not become healthy");
 }
 
 function taskOf(taskId: string): Promise<TaskDetail> {
@@ -732,8 +657,7 @@ try {
       browserElectronUi: false,
     },
   };
-  await mkdir(path.dirname(resultPath), { recursive: true });
-  await writeFile(resultPath, `${JSON.stringify(result, null, 2)}\n`, "utf8");
+  await writeJsonFile(resultPath, result);
   await rm(temporary, { recursive: true, force: true }).catch(() => undefined);
   console.log(`phase9 smoke result written to ${resultPath}`);
   if (process.exitCode) process.exit(1);

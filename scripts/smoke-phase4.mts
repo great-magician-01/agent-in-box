@@ -1,30 +1,41 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { writeSmokeToken } from "./smoke-token.mjs";
 import { createServer, type Server } from "node:http";
 import net, { type AddressInfo, type Socket } from "node:net";
-import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { smokeAuthHeaders } from "./smoke-auth.mjs";
+import {
+  controlPlaneEnv,
+  createChecks,
+  createPortApi,
+  createTemporaryRoot,
+  freePort,
+  repositoryRoot,
+  resolveResultPath,
+  runCommand,
+  startControlPlane as startControlPlaneProcess,
+  stopChild,
+  writeJsonFile,
+} from "./smoke-lib.mts";
 
-const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const temporary = await mkdtemp(path.join(os.tmpdir(), "agent-in-box-phase4-"));
+const repository = repositoryRoot();
+const temporary = await createTemporaryRoot("agent-in-box-phase4-");
 const configDirectory = path.join(temporary, "config");
 const children: ChildProcess[] = [];
 const servers: Server[] = [];
 const tcpServers: net.Server[] = [];
 const tcpSockets = new Set<Socket>();
-const checks: string[] = [];
+const { checks, passed } = createChecks({ variant: "strings" });
 const startedAt = new Date().toISOString();
 const vmId = "phase4-smoke-vm";
-
-function passed(message: string): void {
-  checks.push(message);
-  console.log(`PASS: ${message}`);
-}
+const api = createPortApi({
+  headers: () => smokeAuthHeaders(configDirectory),
+  timeoutMs: 15_000,
+});
 
 /** Must match internal/guestagent/update_signature.go canonicalUpdatePayload. */
 function canonicalGuestUpdate(manifest: {
@@ -56,83 +67,11 @@ function canonicalGuestUpdate(manifest: {
   return `agent-in-box/guest-agent-update/v1\n${JSON.stringify(sorted)}`;
 }
 
-function run(command: string, args: string[]): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { cwd: repository, stdio: "inherit" });
-    child.once("error", reject);
-    child.once("exit", (code) =>
-      code === 0 ? resolve() : reject(new Error(`${command} exited ${code}`)),
-    );
-  });
-}
-
-async function freePort(): Promise<number> {
-  const server = net.createServer();
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const port = (server.address() as AddressInfo).port;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return port;
-}
-
 async function listen(server: Server): Promise<number> {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   servers.push(server);
   return (server.address() as AddressInfo).port;
-}
-
-async function stopChild(child: ChildProcess | undefined): Promise<void> {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const exited = once(child, "exit");
-  child.kill("SIGTERM");
-  let done = await Promise.race([
-    exited.then(() => true),
-    new Promise<boolean>((r) => setTimeout(() => r(false), 5000)),
-  ]);
-  if (!done && child.exitCode === null && child.signalCode === null) {
-    child.kill("SIGKILL");
-    done = await Promise.race([
-      exited.then(() => true),
-      new Promise<boolean>((r) => setTimeout(() => r(false), 5000)),
-    ]);
-  }
-  if (!done) throw new Error(`Child ${child.pid} did not exit`);
-}
-
-async function api<T>(port: number, route: string, init: RequestInit = {}): Promise<T> {
-  const headers = new Headers(init.headers);
-  headers.set("accept", "application/json");
-  if (init.body && !headers.has("content-type")) headers.set("content-type", "application/json");
-  // Guest calls carry their own Bearer token; control-plane calls use the
-  // phase-11 local access key.
-  if (!headers.has("authorization")) {
-    for (const [name, value] of Object.entries(smokeAuthHeaders(configDirectory))) {
-      headers.set(name, value);
-    }
-  }
-  const response = await fetch(`http://127.0.0.1:${port}${route}`, {
-    ...init,
-    signal: AbortSignal.timeout(15_000),
-    headers,
-  });
-  const payload = await response.json();
-  if (!response.ok) throw new Error(`${route} HTTP ${response.status}: ${JSON.stringify(payload)}`);
-  return payload as T;
-}
-
-async function waitForHealth(port: number): Promise<void> {
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/api/v1/health`, {
-        signal: AbortSignal.timeout(1000),
-      });
-      if (response.ok) return;
-    } catch {}
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  throw new Error("Control plane did not become healthy");
 }
 
 function rfbHandshake(): Buffer {
@@ -322,7 +261,12 @@ try {
     temporary,
     process.platform === "win32" ? "guest-agent.exe" : "guest-agent",
   );
-  await run("go", ["build", "-o", guestBinary, "./services/guest-agent/cmd/guest-agent"]);
+  await runCommand(repository, "go", [
+    "build",
+    "-o",
+    guestBinary,
+    "./services/guest-agent/cmd/guest-agent",
+  ]);
   const updateKeys = generateKeyPairSync("ed25519");
   const updatePublicKeyFile = path.join(temporary, "guest-update-public.pem");
   await writeFile(
@@ -347,26 +291,22 @@ try {
   );
   children.push(guest);
 
-  const control = spawn(
-    process.execPath,
-    [path.join(repository, "services/control-plane/dist/main.js")],
-    {
-      cwd: repository,
-      env: {
-        ...process.env,
-        CONTROL_PLANE_HOST: "127.0.0.1",
-        CONTROL_PLANE_PORT: String(controlPlanePort),
-        AGENT_IN_BOX_DATA_ROOT: temporary,
-        AGENT_IN_BOX_CONFIG_DIR: configDirectory,
+  const control = await startControlPlaneProcess({
+    repository,
+    port: controlPlanePort,
+    env: controlPlaneEnv({
+      port: controlPlanePort,
+      dataRoot: temporary,
+      configDirectory,
+      extra: {
         AGENT_IN_BOX_SUPERVISOR_URL: `http://127.0.0.1:${supervisorPort}`,
         AGENT_IN_BOX_GUEST_LOOPBACK_HOST: "127.0.0.1",
         AGENT_IN_BOX_SUPERVISOR_TOKEN_FILE: supervisorTokenFile,
       },
-      stdio: ["ignore", "inherit", "inherit"],
-    },
-  );
+    }),
+    stdio: ["ignore", "inherit", "inherit"],
+  });
   children.push(control);
-  await waitForHealth(controlPlanePort);
   passed("真实控制平面启动，Guest/Supervisor ACL 文件均从 VM 数据目录解析");
 
   const unauthenticated = await fetch(`http://127.0.0.1:${guestPort}/v1/input`, {
@@ -555,15 +495,17 @@ try {
     realDesktopInputValidated: false,
     note: "Real control-plane and guest-agent processes with a synthetic RFB/update peer; not a QEMU/WHPX or X11 acceptance run.",
   };
-  const resultPath =
-    process.env.AGENT_IN_BOX_PHASE4_RESULT ??
-    path.join(repository, "tests/phase4/results/2026-11-11-smoke.json");
-  await mkdir(path.dirname(resultPath), { recursive: true });
-  await writeFile(resultPath, JSON.stringify(result, null, 2) + "\n");
+  const resultPath = resolveResultPath("AGENT_IN_BOX_PHASE4_RESULT", "phase4", {
+    fileName: "2026-11-11-smoke.json",
+    trim: false,
+  });
+  await writeJsonFile(resultPath, result);
   console.log(`Phase 4 smoke result: ${resultPath}`);
 } finally {
   console.log("Phase 4 smoke: cleaning up child processes");
-  await Promise.allSettled(children.reverse().map((child) => stopChild(child)));
+  await Promise.allSettled(
+    children.reverse().map((child) => stopChild(child, 15_000, { throwOnTimeout: true })),
+  );
   console.log("Phase 4 smoke: closing HTTP peers");
   for (const server of servers) {
     server.closeAllConnections();

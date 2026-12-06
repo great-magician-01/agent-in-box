@@ -1,27 +1,33 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import net, { type AddressInfo } from "node:net";
-import os from "node:os";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
+import {
+  bearerHeaders as buildBearerHeaders,
+  controlPlaneEnv,
+  createApi,
+  createBearerHeaders,
+  createChecks,
+  createTemporaryRoot,
+  delay,
+  freePort,
+  repositoryRoot,
+  resolveResultPath,
+  startControlPlane as startControlPlaneProcess,
+  stopChild,
+  writeJsonFile,
+} from "./smoke-lib.mts";
 import type {
   ImageCatalog,
   ProjectDetail,
   TaskBoardSnapshot,
   TaskCreateResult,
 } from "@agent-in-box/protocol";
-import { smokeAuthHeaders } from "./smoke-auth.mjs";
+import { smokeAccessKey } from "./smoke-auth.mjs";
 
 import { writeSmokeToken } from "./smoke-token.mjs";
-interface CheckResult {
-  name: string;
-  passed: boolean;
-  detail?: string;
-}
-
 interface DbHandle {
   db: unknown;
   close(): Promise<void>;
@@ -67,22 +73,16 @@ interface Classes {
   };
 }
 
-const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const temporary = await mkdtemp(path.join(os.tmpdir(), "agent-in-box-phase13-"));
+const repository = repositoryRoot();
+const temporary = await createTemporaryRoot("agent-in-box-phase13-");
 const configDirectory = path.join(temporary, "config");
 const databaseFile = path.join(temporary, "agent-in-box.sqlite");
 const manifestFile = path.join(temporary, "image-manifest.json");
-const resultPath =
-  process.env.AGENT_IN_BOX_PHASE13_RESULT?.trim() ||
-  path.join(
-    repository,
-    "tests/phase13/results",
-    `${new Date().toISOString().slice(0, 10)}-smoke.json`,
-  );
+const resultPath = resolveResultPath("AGENT_IN_BOX_PHASE13_RESULT", "phase13");
 
 const controlPlanePort = await freePort();
 const baseUrl = `http://127.0.0.1:${controlPlanePort}`;
-const checks: CheckResult[] = [];
+const { checks, passed } = createChecks();
 const children: ChildProcess[] = [];
 const startedAt = new Date().toISOString();
 const metrics: Record<string, number | string | boolean> = {};
@@ -100,35 +100,6 @@ const watchdog = setTimeout(() => {
   for (const child of children) child.kill("SIGKILL");
   process.exit(2);
 }, 300_000);
-
-function passed(name: string, detail?: string): void {
-  checks.push({ name, passed: true, ...(detail ? { detail } : {}) });
-  console.log(`PASS: ${name}${detail ? ` — ${detail}` : ""}`);
-}
-
-function delay(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
-}
-
-async function freePort(): Promise<number> {
-  const server = net.createServer();
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const port = (server.address() as AddressInfo).port;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return port;
-}
-
-async function stopChild(child: ChildProcess | undefined, timeoutMs = 15_000): Promise<void> {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const exited = once(child, "exit");
-  child.kill("SIGTERM");
-  const done = await Promise.race([exited.then(() => true), delay(timeoutMs).then(() => false)]);
-  if (!done && child.exitCode === null && child.signalCode === null) {
-    child.kill("SIGKILL");
-    await once(child, "exit");
-  }
-}
 
 function distUrl(module: string): string {
   return pathToFileURL(path.join(repository, "services/control-plane/dist", module)).href;
@@ -239,79 +210,47 @@ async function startGuestAgent(): Promise<{
 }
 
 function guestHeaders(token: string): Record<string, string> {
-  return { authorization: `Bearer ${token}` };
+  return buildBearerHeaders(token);
 }
 
 async function guestJson(port: number, route: string, token?: string): Promise<unknown> {
   const response = await fetch(`http://127.0.0.1:${port}${route}`, {
-    headers: token ? guestHeaders(token) : {},
+    headers: token ? buildBearerHeaders(token) : {},
     signal: AbortSignal.timeout(10_000),
   });
   const text = await response.text();
   return { status: response.status, body: text ? JSON.parse(text) : null };
 }
 
-function controlPlaneEnv(): NodeJS.ProcessEnv {
-  return {
-    ...process.env,
-    CONTROL_PLANE_HOST: "127.0.0.1",
-    CONTROL_PLANE_PORT: String(controlPlanePort),
-    AGENT_IN_BOX_DATA_ROOT: temporary,
-    AGENT_IN_BOX_CONFIG_DIR: configDirectory,
-    AGENT_IN_BOX_WEB_ROOT: path.join(repository, "apps", "web", "dist"),
-    AGENT_IN_BOX_IMAGE_MANIFEST: manifestFile,
-    AGENT_IN_BOX_RESOURCE_TICK_MS: "600000",
-    AGENT_IN_BOX_NOTIFICATION_TICK_MS: "100",
-    NODE_ENV: "test",
-  };
-}
-
 async function startControlPlane(): Promise<void> {
-  controlPlane = spawn(
-    process.execPath,
-    [path.join(repository, "services/control-plane/dist/main.js")],
-    {
-      cwd: repository,
-      env: controlPlaneEnv(),
-      stdio: ["ignore", "inherit", "inherit"],
-    },
-  );
-  children.push(controlPlane);
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    if (controlPlane.exitCode !== null) {
-      throw new Error(`control-plane exited early with ${controlPlane.exitCode}`);
-    }
-    try {
-      const response = await fetch(`${baseUrl}/api/v1/health`, {
-        signal: AbortSignal.timeout(1000),
-      });
-      if (response.ok) return;
-    } catch {
-      // Retry while Nest binds.
-    }
-    await delay(100);
-  }
-  throw new Error("control plane did not become healthy");
-}
-
-function bearerHeaders(extra: Record<string, string> = {}): Record<string, string> {
-  return { ...smokeAuthHeaders(configDirectory), ...extra };
-}
-
-async function api<T>(route: string, init: RequestInit = {}): Promise<{ status: number; body: T }> {
-  const response = await fetch(`${baseUrl}${route}`, {
-    ...init,
-    headers: {
-      ...bearerHeaders(),
-      ...(init.body ? { "content-type": "application/json" } : {}),
-      ...(init.headers ?? {}),
-    },
-    signal: AbortSignal.timeout(60_000),
+  controlPlane = await startControlPlaneProcess({
+    repository,
+    port: controlPlanePort,
+    env: controlPlaneEnv({
+      port: controlPlanePort,
+      dataRoot: temporary,
+      configDirectory,
+      webRoot: path.join(repository, "apps", "web", "dist"),
+      extra: {
+        AGENT_IN_BOX_IMAGE_MANIFEST: manifestFile,
+        AGENT_IN_BOX_RESOURCE_TICK_MS: "600000",
+        AGENT_IN_BOX_NOTIFICATION_TICK_MS: "100",
+        NODE_ENV: "test",
+      },
+    }),
+    stdio: ["ignore", "inherit", "inherit"],
+    healthErrorMessage: "control plane did not become healthy",
   });
-  const text = await response.text();
-  return { status: response.status, body: (text ? JSON.parse(text) : null) as T };
+  children.push(controlPlane);
 }
+
+const bearerHeaders = createBearerHeaders(() => smokeAccessKey(configDirectory));
+const api = createApi({
+  port: controlPlanePort,
+  headers: bearerHeaders,
+  timeoutMs: 60_000,
+  raw: true,
+});
 
 async function writeManifest(): Promise<void> {
   const manifest = {
@@ -717,8 +656,7 @@ try {
     },
     note: "真实控制平面、SQLite、Guest Agent 进程/认证/进程证据/workspace 往返、Windows/Linux 混合项目与调度；未执行真实 Windows ISO 安装、真实 WHPX Windows Guest、真实 Windows 截图/输入/UAC/DPI、真实 Pi/模型或安装包验收。",
   };
-  await mkdir(path.dirname(resultPath), { recursive: true });
-  await writeFile(resultPath, `${JSON.stringify(result, null, 2)}\n`);
+  await writeJsonFile(resultPath, result);
   console.log(`Phase 13 smoke passed ${checks.length} checks. Result: ${resultPath}`);
 } finally {
   clearTimeout(watchdog);

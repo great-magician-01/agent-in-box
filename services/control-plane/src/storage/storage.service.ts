@@ -8,6 +8,7 @@ import {
   readdir,
   readFile,
   realpath,
+  rename,
   rm,
   stat,
   writeFile,
@@ -76,6 +77,11 @@ interface LockRecord extends StorageLockInfo {
 interface LockHandle {
   info: StorageLockInfo;
   release(): Promise<void>;
+}
+
+export interface StorageForceUnlockResult {
+  released: boolean;
+  previous: StorageLockInfo | null;
 }
 
 interface MigrationAudit {
@@ -623,12 +629,32 @@ export class StorageService {
     };
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      // The complete record is written to a private temp file first, so the
+      // lock path never exposes a partially written JSON document.
+      const temporary = path.join(path.dirname(lockPath), `.storage-lock-${token}.tmp`);
       try {
+        await writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`, {
+          mode: 0o600,
+          flag: "wx",
+        });
+      } catch (error) {
+        throw new StorageError("unavailable", `无法写入存储锁临时文件：${String(error)}`);
+      }
+
+      let reserved = false;
+      try {
+        // Reserving the path exclusively still decides who owns the lock;
+        // rename then publishes the full record atomically.
         const handle = await open(lockPath, "wx", 0o600);
+        reserved = true;
+        await handle.close();
         try {
-          await handle.writeFile(`${JSON.stringify(record, null, 2)}\n`, "utf8");
-        } finally {
-          await handle.close();
+          await rename(temporary, lockPath);
+        } catch {
+          // Filesystems that cannot replace an open path atomically still get
+          // a fully prepared record because the reservation is ours.
+          await writeFile(lockPath, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+          await rm(temporary, { force: true }).catch(() => undefined);
         }
         await chmod(lockPath, 0o600).catch(() => undefined);
         return {
@@ -642,6 +668,11 @@ export class StorageService {
           release: () => this.releaseLock(lockPath, token),
         };
       } catch (error) {
+        await rm(temporary, { force: true }).catch(() => undefined);
+        if (reserved) {
+          await rm(lockPath, { force: true }).catch(() => undefined);
+          throw new StorageError("unavailable", `无法写入存储锁：${String(error)}`);
+        }
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
           throw new StorageError("unavailable", `无法获取存储锁：${String(error)}`);
         }
@@ -661,25 +692,54 @@ export class StorageService {
   }
 
   private async lockIsStale(lockPath: string): Promise<boolean> {
+    let mtimeMs: number;
     try {
-      const raw = await readFile(lockPath, "utf8");
-      const record = JSON.parse(raw) as Partial<LockRecord>;
-      if (
-        typeof record.pid === "number" &&
-        typeof record.hostname === "string" &&
-        record.hostname === this.hostname &&
-        !this.processAlive(record.pid)
-      ) {
-        return true;
-      }
-      if (typeof record.pid !== "number") {
-        const stats = await stat(lockPath);
-        return Date.now() - stats.mtimeMs > LOCK_STALE_AGE_MS;
-      }
-      return false;
+      mtimeMs = (await stat(lockPath)).mtimeMs;
     } catch {
       return false;
     }
+    let record: Partial<LockRecord> | null;
+    try {
+      record = JSON.parse(await readFile(lockPath, "utf8")) as Partial<LockRecord>;
+    } catch {
+      record = null;
+    }
+    if (
+      !record ||
+      typeof record.pid !== "number" ||
+      typeof record.hostname !== "string" ||
+      typeof record.owner !== "string" ||
+      typeof record.acquiredAt !== "string" ||
+      typeof record.operation !== "string"
+    ) {
+      // A truncated, hand-edited or legacy lock cannot prove its owner is
+      // alive, so it ages out instead of blocking the storage forever.
+      return Date.now() - mtimeMs > LOCK_STALE_AGE_MS;
+    }
+    if (record.hostname === this.hostname && !this.processAlive(record.pid)) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Operator escape hatch for a lock that no automatic staleness check can
+   * clear. The route is protected by the same auth guard as the rest of the
+   * storage API.
+   */
+  async forceUnlock(): Promise<StorageForceUnlockResult> {
+    const lockPath = this.lockPath();
+    const previous = await this.getLockInfo();
+    let existed = false;
+    try {
+      existed = (await stat(lockPath)).isFile();
+    } catch {
+      existed = false;
+    }
+    if (existed) {
+      await rm(lockPath, { force: true });
+    }
+    return { released: existed, previous };
   }
 
   private async releaseLock(lockPath: string, token: string): Promise<void> {

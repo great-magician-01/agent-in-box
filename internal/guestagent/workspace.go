@@ -28,6 +28,18 @@ func (s *Server) archiveWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeActionError(w, http.StatusMethodNotAllowed, "", "method_not_allowed", "method not allowed")
 		return
 	}
+	// Each archive stages up to maxWorkspaceArchiveBytes on disk. Serialize
+	// them and reject a concurrent request instead of queueing: two
+	// simultaneous 512 MiB archives can fill the guest's data volume, and a
+	// queued request would only add latency for a caller that will retry.
+	select {
+	case s.workspaceArchiveSem <- struct{}{}:
+		defer func() { <-s.workspaceArchiveSem }()
+	default:
+		writeActionError(w, http.StatusTooManyRequests, "", "workspace_archive_busy",
+			"another workspace archive is already in progress")
+		return
+	}
 	workspace, err := s.resolveWorkspacePath(r.URL.Query().Get("path"))
 	if err != nil {
 		writeActionError(w, http.StatusBadRequest, "", "invalid_workspace", err.Error())
@@ -38,7 +50,12 @@ func (s *Server) archiveWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeActionError(w, http.StatusBadRequest, "", "invalid_workspace", "workspace must be an existing directory")
 		return
 	}
-	temp, err := os.CreateTemp("", "agent-in-box-workspace-*.tar.gz")
+	tempDir, err := workspaceArchiveTempDir(workspace)
+	if err != nil {
+		writeActionError(w, http.StatusInternalServerError, "", "unavailable", "could not prepare archive staging directory")
+		return
+	}
+	temp, err := os.CreateTemp(tempDir, "agent-in-box-workspace-*.tar.gz")
 	if err != nil {
 		writeActionError(w, http.StatusInternalServerError, "", "unavailable", "could not create archive")
 		return
@@ -126,6 +143,18 @@ func (s *Server) archiveWorkspace(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Agent-In-Box-Files", fmt.Sprintf("%d", fileCount))
 	w.Header().Set("X-Agent-In-Box-Workspace-Bytes", fmt.Sprintf("%d", totalBytes))
 	http.ServeContent(w, r, "workspace.tar.gz", stat.ModTime(), temp)
+}
+
+// workspaceArchiveTempDir places archive staging on the workspace's volume.
+// os.TempDir() is often the guest's system partition, which a large archive
+// could fill. The directory is a sibling of the workspace (never inside it),
+// so the archive walk cannot capture its own temporary file.
+func workspaceArchiveTempDir(workspace string) (string, error) {
+	dir := filepath.Join(filepath.Dir(workspace), ".agent-in-box-tmp")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	return dir, nil
 }
 
 type boundedWriter struct {

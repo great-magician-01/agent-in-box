@@ -122,6 +122,13 @@ export class CuaExecutionService {
   private readonly logger = new Logger(CuaExecutionService.name);
   private readonly now: () => Date;
   private readonly taskLocks = new Map<string, Promise<void>>();
+  /**
+   * Recently encoded screenshots. An approval replay and a client retry would
+   * otherwise read and base64 the same PNG again; the newest 16 entries cover
+   * the live action window without unbounded memory.
+   */
+  private readonly screenshotCache = new Map<string, string>();
+  private static readonly SCREENSHOT_CACHE_LIMIT = 16;
 
   constructor(
     @Inject(KYSELY) private readonly db: Kysely<DatabaseSchema>,
@@ -245,6 +252,22 @@ export class CuaExecutionService {
     if (outcome !== "completed") {
       await this.approvals.cancelForTask(taskId, `任务已${outcome}`, executionAttempt);
     }
+    // An approval wait can be abandoned without its action ever being settled
+    // (client disconnect, process restart). Close every action that is still
+    // parked in pending_approval so a task can never keep it forever.
+    let staleActions = this.db
+      .updateTable("cua_actions")
+      .set({
+        status: outcome === "cancelled" ? "cancelled" : "failed",
+        error_code: `${outcome}_while_pending_approval`,
+        error_message: `任务已${outcome}，动作未执行`,
+      })
+      .where("task_id", "=", taskId)
+      .where("status", "=", "pending_approval");
+    if (executionAttempt !== undefined) {
+      staleActions = staleActions.where("execution_attempt", "=", executionAttempt);
+    }
+    await staleActions.execute();
   }
 
   /** Called from the Worker heartbeat tick so an idle Pi cannot hold the VM forever. */
@@ -426,32 +449,64 @@ export class CuaExecutionService {
       }
       const step = await this.consumeStep(binding, policy);
       const actionRow = await this.insertAction(binding, actionId, converted, source);
-      const needsApproval = policy.approvalActionTypes.includes(action.type);
-      if (needsApproval) {
-        return this.runWithApproval(
+      // Every step after the row exists must settle it. Abort, a binding change,
+      // an approval failure or a thrown Guest error would otherwise leave the
+      // action in pending_approval forever.
+      try {
+        const needsApproval = policy.approvalActionTypes.includes(action.type);
+        if (needsApproval) {
+          return await this.runWithApproval(
+            token,
+            binding,
+            policy,
+            actionRow,
+            converted,
+            signal,
+            input.timeoutMs,
+          );
+        }
+        signal?.throwIfAborted();
+        const current = await this.requireBinding(token, ["running"]);
+        return await this.executeAction(
           token,
-          binding,
+          current,
           policy,
           actionRow,
           converted,
-          signal,
+          step,
+          false,
           input.timeoutMs,
+          signal,
         );
+      } catch (error) {
+        await this.abandonAction(actionRow.id, error);
+        throw error;
       }
-      signal?.throwIfAborted();
-      const current = await this.requireBinding(token, ["running"]);
-      return this.executeAction(
-        token,
-        current,
-        policy,
-        actionRow,
-        converted,
-        step,
-        false,
-        input.timeoutMs,
-        signal,
-      );
     });
+  }
+
+  /**
+   * Marks an action that never reached a terminal state as abandoned. A row
+   * already executed or failed by the normal path is left untouched.
+   */
+  private async abandonAction(actionId: string, error: unknown): Promise<void> {
+    const aborted = error instanceof Error && error.name === "AbortError";
+    const code = aborted
+      ? "client_aborted"
+      : error instanceof PersistenceError
+        ? error.code
+        : "action_failed";
+    const message = error instanceof Error ? error.message : String(error);
+    await this.db
+      .updateTable("cua_actions")
+      .set({
+        status: aborted ? "cancelled" : "failed",
+        error_code: code,
+        error_message: message.slice(0, 1000),
+      })
+      .where("id", "=", actionId)
+      .where("status", "in", ["pending", "pending_approval"])
+      .execute();
   }
 
   /**
@@ -726,44 +781,74 @@ export class CuaExecutionService {
     });
   }
 
-  async trace(taskId: string): Promise<TaskTraceView> {
+  /**
+   * Returns one page of evidence per section, newest first internally, then
+   * ordered oldest-to-newest for display. Pagination never drops evidence: the
+   * caller asks for the next offset while truncated is true.
+   */
+  async trace(
+    taskId: string,
+    page: { limit?: number; offset?: number } = {},
+  ): Promise<TaskTraceView> {
     const task = await this.tasks.get(taskId);
     if (!task) throw new PersistenceError("not_found", `任务不存在：${taskId}`);
+    const limit = Math.max(1, Math.min(1000, Math.floor(page.limit ?? 200)));
+    const offset = Math.max(0, Math.floor(page.offset ?? 0));
+    // Read one extra row per section: it proves there is an older page.
+    const window = limit + 1;
     const [execution, actions, screenshots, approvals, humanVerifications] = await Promise.all([
       this.execution(taskId),
       this.db
         .selectFrom("cua_actions")
         .selectAll()
         .where("task_id", "=", taskId)
-        .orderBy("created_at", "asc")
-        .orderBy("id", "asc")
+        .orderBy("created_at", "desc")
+        .orderBy("id", "desc")
+        .limit(window)
+        .offset(offset)
         .execute(),
       this.db
         .selectFrom("cua_screenshots")
         .selectAll()
         .where("task_id", "=", taskId)
-        .orderBy("captured_at", "asc")
-        .orderBy("id", "asc")
+        .orderBy("captured_at", "desc")
+        .orderBy("id", "desc")
+        .limit(window)
+        .offset(offset)
         .execute(),
       this.db
         .selectFrom("cua_approvals")
         .selectAll()
         .where("task_id", "=", taskId)
-        .orderBy("requested_at", "asc")
+        .orderBy("requested_at", "desc")
+        .orderBy("id", "desc")
+        .limit(window)
+        .offset(offset)
         .execute(),
       this.db
         .selectFrom("human_verifications")
         .selectAll()
         .where("task_id", "=", taskId)
-        .orderBy("requested_at", "asc")
+        .orderBy("requested_at", "desc")
+        .orderBy("id", "desc")
+        .limit(window)
+        .offset(offset)
         .execute(),
     ]);
+    const truncated =
+      actions.length > limit ||
+      screenshots.length > limit ||
+      approvals.length > limit ||
+      humanVerifications.length > limit;
+    const pageOf = <T>(rows: T[]): T[] => rows.slice(0, limit).reverse();
     return {
       taskId,
+      truncated,
+      nextOffset: truncated ? offset + limit : null,
       execution: execution ?? null,
-      actions: actions.map(toActionRecord),
-      screenshots: screenshots.map(toScreenshotRecord),
-      approvals: approvals.map((row) => ({
+      actions: pageOf(actions).map(toActionRecord),
+      screenshots: pageOf(screenshots).map(toScreenshotRecord),
+      approvals: pageOf(approvals).map((row) => ({
         id: row.id,
         taskId: row.task_id,
         workerId: row.worker_id,
@@ -778,7 +863,7 @@ export class CuaExecutionService {
         resolvedBy: row.resolved_by,
         resolutionNote: row.resolution_note,
       })),
-      humanVerifications: humanVerifications.map(toHumanVerificationRecord),
+      humanVerifications: pageOf(humanVerifications).map(toHumanVerificationRecord),
     };
   }
 
@@ -1064,7 +1149,8 @@ export class CuaExecutionService {
       throw error;
     }
     const executedAt = this.now();
-    const after = await this.captureAfter(afterBinding);
+    const captured = await this.captureAfter(afterBinding);
+    const after = captured?.record ?? null;
     const source = await this.sourceShot(actionRow);
     const afterHash = after?.sha256 ?? null;
     const signature = computerActionSignature(action);
@@ -1150,17 +1236,19 @@ export class CuaExecutionService {
         height: after.height,
         dpi: after.dpi ?? 96,
         scaleFactor: after.scaleFactor ?? 1,
-        dataBase64: (await this.readScreenshot(afterBinding.task.id, after.id)).data.toString(
-          "base64",
-        ),
+        // The base64 captured after the action is returned directly; the PNG is
+        // already on disk, so reading it back only to re-encode it is wasted.
+        dataBase64: captured!.dataBase64,
       },
     };
   }
 
-  private async captureAfter(binding: TaskBinding): Promise<CuaScreenshotRecord | null> {
+  private async captureAfter(
+    binding: TaskBinding,
+  ): Promise<{ record: CuaScreenshotRecord; dataBase64: string } | null> {
     try {
       const observed = await this.guest.observe(binding.vmId);
-      return await this.storeScreenshot(
+      const record = await this.storeScreenshot(
         binding,
         "after",
         observed.screenshot.dataBase64,
@@ -1169,6 +1257,8 @@ export class CuaExecutionService {
         observed.desktop.dpi ?? null,
         observed.desktop.scaleFactor ?? null,
       );
+      this.rememberScreenshot(record.id, observed.screenshot.dataBase64);
+      return { record, dataBase64: observed.screenshot.dataBase64 };
     } catch (error) {
       await this.blockForHumanRequired(binding.task, error);
       this.logger.warn(
@@ -1176,6 +1266,23 @@ export class CuaExecutionService {
       );
       return null;
     }
+  }
+
+  private rememberScreenshot(screenshotId: string, dataBase64: string): void {
+    if (this.screenshotCache.size >= CuaExecutionService.SCREENSHOT_CACHE_LIMIT) {
+      const oldest = this.screenshotCache.keys().next().value;
+      if (oldest !== undefined) this.screenshotCache.delete(oldest);
+    }
+    this.screenshotCache.set(screenshotId, dataBase64);
+  }
+
+  private async screenshotBase64(taskId: string, screenshotId: string): Promise<string> {
+    const cached = this.screenshotCache.get(screenshotId);
+    if (cached !== undefined) return cached;
+    const { data } = await this.readScreenshot(taskId, screenshotId);
+    const encoded = data.toString("base64");
+    this.rememberScreenshot(screenshotId, encoded);
+    return encoded;
   }
 
   private async sourceShot(
@@ -1229,7 +1336,7 @@ export class CuaExecutionService {
         height: after.height,
         dpi: after.dpi ?? 96,
         scaleFactor: after.scaleFactor ?? 1,
-        dataBase64: (await this.readScreenshot(binding.task.id, after.id)).data.toString("base64"),
+        dataBase64: await this.screenshotBase64(binding.task.id, after.id),
       },
     };
   }

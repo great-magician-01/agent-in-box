@@ -63,11 +63,25 @@ func loadVMCredentials(vmDir string) (vmCredentials, error) {
 		ClientCertPath: filepath.Join(dir, tlsClientCertFile),
 		ClientKeyPath:  filepath.Join(dir, tlsClientKeyFile),
 	}
-	complete, err := credentialsPresent(credentials)
+	present, err := countVMCredentials(credentials)
 	if err != nil {
 		return vmCredentials{}, err
 	}
-	if !complete {
+	if present != 0 && present < credentialFileCount {
+		// A crash during a previous generation left an unusable directory.
+		// Rebuild it only when no QEMU can still be using the files; a live
+		// process keeps its original identity and must not be disturbed.
+		if pid := readPidfileInDir(vmDir); pid > 0 && processAlive(pid) {
+			return vmCredentials{}, fmt.Errorf(
+				"vm credentials in %s are incomplete and qemu process %d is alive", dir, pid,
+			)
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			return vmCredentials{}, fmt.Errorf("remove incomplete vm credentials: %w", err)
+		}
+		present = 0
+	}
+	if present == 0 {
 		if err := generateVMCredentials(credentials); err != nil {
 			return vmCredentials{}, err
 		}
@@ -80,7 +94,9 @@ func loadVMCredentials(vmDir string) (vmCredentials, error) {
 	return credentials, nil
 }
 
-func credentialsPresent(credentials vmCredentials) (bool, error) {
+const credentialFileCount = 5
+
+func countVMCredentials(credentials vmCredentials) (int, error) {
 	paths := []string{
 		credentials.CACertPath, credentials.ServerCertPath, credentials.ServerKeyPath,
 		credentials.ClientCertPath, credentials.ClientKeyPath,
@@ -90,22 +106,54 @@ func credentialsPresent(credentials vmCredentials) (bool, error) {
 		if _, err := os.Stat(path); err == nil {
 			present++
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return false, fmt.Errorf("inspect vm credentials %s: %w", path, err)
+			return 0, fmt.Errorf("inspect vm credentials %s: %w", path, err)
 		}
 	}
-	if present == 0 {
-		return false, nil
-	}
-	if present != len(paths) {
-		return false, fmt.Errorf("vm credentials in %s are incomplete", credentials.Dir)
-	}
-	return true, nil
+	return present, nil
 }
 
+// generateVMCredentials builds a complete credential set in a sibling
+// temporary directory and renames it into place. An interrupted generation
+// therefore leaves no usable-but-partial tls/ directory behind.
 func generateVMCredentials(credentials vmCredentials) error {
-	if err := os.MkdirAll(credentials.Dir, 0o700); err != nil {
-		return fmt.Errorf("create vm credentials directory: %w", err)
+	parent := filepath.Dir(credentials.Dir)
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return fmt.Errorf("create vm credentials parent directory: %w", err)
 	}
+	tempDir, err := os.MkdirTemp(parent, filepath.Base(credentials.Dir)+".tmp-")
+	if err != nil {
+		return fmt.Errorf("create temporary vm credentials directory: %w", err)
+	}
+	staged := vmCredentials{
+		Dir:            tempDir,
+		CACertPath:     filepath.Join(tempDir, tlsCACertFile),
+		ServerCertPath: filepath.Join(tempDir, tlsServerCertFile),
+		ServerKeyPath:  filepath.Join(tempDir, tlsServerKeyFile),
+		ClientCertPath: filepath.Join(tempDir, tlsClientCertFile),
+		ClientKeyPath:  filepath.Join(tempDir, tlsClientKeyFile),
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(tempDir)
+		}
+	}()
+	if err := writeVMCredentials(staged); err != nil {
+		return err
+	}
+	// os.Rename cannot replace a non-empty directory on Windows, and a partial
+	// directory has no value even on Unix.
+	if err := os.RemoveAll(credentials.Dir); err != nil {
+		return fmt.Errorf("remove previous vm credentials: %w", err)
+	}
+	if err := os.Rename(tempDir, credentials.Dir); err != nil {
+		return fmt.Errorf("install vm credentials: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+func writeVMCredentials(credentials vmCredentials) error {
 	now := time.Now()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

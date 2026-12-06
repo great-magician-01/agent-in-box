@@ -19,6 +19,12 @@ import { PersistenceError } from "../persistence/errors";
 import { OutboxRepository } from "../persistence/repositories/outbox-repository";
 import type { DatabaseSchema, NotificationsTable } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
+import {
+  RETENTION_BATCH_SIZE,
+  RETENTION_INTERVAL_MS,
+  RETENTION_START_DELAY_MS,
+  retentionCutoff,
+} from "../persistence/retention";
 import { notificationForEvent, type NotificationTaskContext } from "./notification-mapper";
 
 const NOTIFICATION_CURSOR_KEY = "notificationCenter.cursor";
@@ -48,6 +54,8 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
   private readonly now: () => Date;
   private cursor = 0;
   private timer: NodeJS.Timeout | null = null;
+  private retentionTimer: NodeJS.Timeout | null = null;
+  private retentionStartTimer: NodeJS.Timeout | null = null;
   private processing = false;
 
   constructor(
@@ -66,6 +74,16 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
       this.pollIntervalMs,
     );
     this.timer.unref();
+    this.retentionStartTimer = setTimeout(() => {
+      this.retentionStartTimer = null;
+      void this.purgeHistory().catch(() => 0);
+    }, RETENTION_START_DELAY_MS);
+    this.retentionStartTimer.unref();
+    this.retentionTimer = setInterval(
+      () => void this.purgeHistory().catch(() => 0),
+      RETENTION_INTERVAL_MS,
+    );
+    this.retentionTimer.unref();
   }
 
   onModuleDestroy(): void {
@@ -73,6 +91,45 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
       clearInterval(this.timer);
       this.timer = null;
     }
+    if (this.retentionTimer) {
+      clearInterval(this.retentionTimer);
+      this.retentionTimer = null;
+    }
+    if (this.retentionStartTimer) {
+      clearTimeout(this.retentionStartTimer);
+      this.retentionStartTimer = null;
+    }
+  }
+
+  /**
+   * Old notifications the user already read or dismissed are pruned. An unread
+   * notification is never removed: it is the only record of an event the user
+   * has not seen yet.
+   */
+  async purgeHistory(now: Date = this.now()): Promise<number> {
+    const cutoff = retentionCutoff(now);
+    const ids = await this.db
+      .selectFrom("notifications")
+      .select("id")
+      .where("created_at", "<", cutoff)
+      .where((expression) =>
+        expression.or([
+          expression("dismissed_at", "is not", null),
+          expression("read_at", "is not", null),
+        ]),
+      )
+      .limit(RETENTION_BATCH_SIZE)
+      .execute();
+    if (ids.length === 0) return 0;
+    const result = await this.db
+      .deleteFrom("notifications")
+      .where(
+        "id",
+        "in",
+        ids.map((row) => row.id),
+      )
+      .executeTakeFirst();
+    return Number(result.numDeletedRows ?? 0);
   }
 
   async center(

@@ -40,11 +40,149 @@ export class ProjectService {
     @Optional() private readonly database?: DatabaseService,
   ) {}
 
+  /**
+   * Batched project list. Every related table is read once with an IN filter
+   * and assembled in memory, instead of 3 + 5 queries per project.
+   */
   async list(includeArchived = false): Promise<ProjectView[]> {
     let query = this.db.selectFrom("projects").selectAll().orderBy("created_at", "desc");
     if (!includeArchived) query = query.where("archived_at", "is", null);
     const rows = await query.execute();
-    return Promise.all(rows.map((row) => this.view(toProjectRecord(row))));
+    if (rows.length === 0) return [];
+    const projects = rows.map(toProjectRecord);
+    const projectIds = projects.map((project) => project.id);
+
+    const [bindingRows, conversationRows, projectTaskRows, workerRows] = await Promise.all([
+      this.db
+        .selectFrom("project_vm_bindings")
+        .selectAll()
+        .where("project_id", "in", projectIds)
+        .orderBy("created_at", "asc")
+        .execute(),
+      this.db
+        .selectFrom("conversations")
+        .select(["id", "project_id"])
+        .where("project_id", "in", projectIds)
+        .execute(),
+      this.db
+        .selectFrom("tasks")
+        .select(["id", "project_id"])
+        .where("project_id", "in", projectIds)
+        .where("status", "in", ACTIVE_TASK_STATUSES)
+        .execute(),
+      this.db
+        .selectFrom("workers")
+        .select(["id", "project_id", "vm_id", "status", "current_task_id", "last_active_at"])
+        .where("project_id", "in", projectIds)
+        .where("status", "not in", ["archived", "failed"])
+        .orderBy("created_at", "asc")
+        .execute(),
+    ]);
+
+    const vmIds = [...new Set(bindingRows.map((binding) => binding.vm_id))];
+    const vmTaskRows = vmIds.length
+      ? await this.db
+          .selectFrom("tasks")
+          .select(["id", "project_id", "vm_id"])
+          .where("vm_id", "in", vmIds)
+          .where("status", "in", ACTIVE_TASK_STATUSES)
+          .execute()
+      : [];
+    const sharedRows = vmIds.length
+      ? await this.db
+          .selectFrom("project_vm_bindings")
+          .innerJoin("projects", "projects.id", "project_vm_bindings.project_id")
+          .select([
+            "project_vm_bindings.vm_id as vm_id",
+            "projects.id as id",
+            "projects.name as name",
+            "projects.archived_at as archived_at",
+            "project_vm_bindings.is_primary as is_primary",
+          ])
+          .where("project_vm_bindings.vm_id", "in", vmIds)
+          .orderBy("projects.created_at", "asc")
+          .execute()
+      : [];
+    const vmRows = vmIds.length
+      ? await this.db.selectFrom("vm_instances").selectAll().where("id", "in", vmIds).execute()
+      : [];
+
+    const vmById = new Map(vmRows.map((vm) => [vm.id, vm] as const));
+    const bindingsByProject = new Map<string, typeof bindingRows>();
+    for (const binding of bindingRows) {
+      const list = bindingsByProject.get(binding.project_id) ?? [];
+      list.push(binding);
+      bindingsByProject.set(binding.project_id, list);
+    }
+    const conversationCounts = new Map<string, number>();
+    for (const conversation of conversationRows) {
+      if (!conversation.project_id) continue;
+      conversationCounts.set(
+        conversation.project_id,
+        (conversationCounts.get(conversation.project_id) ?? 0) + 1,
+      );
+    }
+    const activeTaskCounts = new Map<string, number>();
+    for (const task of projectTaskRows) {
+      activeTaskCounts.set(task.project_id, (activeTaskCounts.get(task.project_id) ?? 0) + 1);
+    }
+    const sharedByVm = new Map<string, typeof sharedRows>();
+    for (const shared of sharedRows) {
+      const list = sharedByVm.get(shared.vm_id) ?? [];
+      list.push(shared);
+      sharedByVm.set(shared.vm_id, list);
+    }
+    const vmTasksByVm = new Map<string, typeof vmTaskRows>();
+    for (const task of vmTaskRows) {
+      const list = vmTasksByVm.get(task.vm_id) ?? [];
+      list.push(task);
+      vmTasksByVm.set(task.vm_id, list);
+    }
+    const workersByProjectVm = new Map<string, typeof workerRows>();
+    for (const worker of workerRows) {
+      const key = `${worker.project_id}\u0000${worker.vm_id}`;
+      const list = workersByProjectVm.get(key) ?? [];
+      list.push(worker);
+      workersByProjectVm.set(key, list);
+    }
+
+    return projects.map((project): ProjectView => {
+      const bindings: ProjectBindingView[] = (bindingsByProject.get(project.id) ?? []).map(
+        (row): ProjectBindingView => {
+          const vm = vmById.get(row.vm_id);
+          if (!vm) throw new NotFoundError(`VM 不存在：${row.vm_id}`);
+          const vmTasks = vmTasksByVm.get(row.vm_id) ?? [];
+          const workers = workersByProjectVm.get(`${project.id}\u0000${row.vm_id}`) ?? [];
+          return {
+            binding: toProjectVmBindingRecord(row),
+            vm: toVmInstanceRecord(vm),
+            sharedProjects: (sharedByVm.get(row.vm_id) ?? []).map((item) => ({
+              id: item.id,
+              name: item.name,
+              isPrimary: item.is_primary === 1,
+              archivedAt: item.archived_at,
+            })),
+            sharedActiveTaskCount: vmTasks.length,
+            activeWorkers: workers.map((worker) => ({
+              workerId: worker.id,
+              projectId: project.id,
+              projectName: project.name,
+              status: worker.status as ProjectBindingView["activeWorkers"][number]["status"],
+              currentTaskId: worker.current_task_id,
+              lastActiveAt: worker.last_active_at,
+            })),
+            queueDepth: vmTasks.filter((task) => task.project_id === project.id).length,
+          };
+        },
+      );
+      return {
+        project,
+        bindings,
+        conversationCount: conversationCounts.get(project.id) ?? 0,
+        activeTaskCount: activeTaskCounts.get(project.id) ?? 0,
+        activeWorkerCount: bindings.reduce((total, item) => total + item.activeWorkers.length, 0),
+      };
+    });
   }
 
   async create(input: ProjectCreateRequest): Promise<ProjectDetail> {

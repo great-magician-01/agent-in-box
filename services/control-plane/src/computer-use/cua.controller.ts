@@ -18,13 +18,30 @@ import { ApprovalService } from "./approval.service";
 import { CuaExecutionService } from "./cua-execution.service";
 import { CuaPolicyService } from "./cua-policy.service";
 
+function parseTraceInt(raw: string, field: "limit" | "offset"): number {
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0) {
+    throw new PersistenceError("bad_request", `trace 的 ${field} 必须是非负整数`);
+  }
+  return value;
+}
+
 @Controller("/api/v1/tasks")
 export class CuaTaskController {
   constructor(private readonly execution: CuaExecutionService) {}
 
   @Get(":id/trace")
-  trace(@Param("id") id: string): Promise<TaskTraceView> {
-    return this.execution.trace(id);
+  trace(
+    @Param("id") id: string,
+    @Query("limit") limit?: string,
+    @Query("offset") offset?: string,
+  ): Promise<TaskTraceView> {
+    // Paging is explicit: a long task no longer returns every action/screenshot
+    // in one response, and the UI asks for older pages instead of losing them.
+    return this.execution.trace(id, {
+      ...(limit !== undefined && limit !== "" ? { limit: parseTraceInt(limit, "limit") } : {}),
+      ...(offset !== undefined && offset !== "" ? { offset: parseTraceInt(offset, "offset") } : {}),
+    });
   }
 
   @Get(":id/screenshots/:screenshotId")

@@ -368,8 +368,10 @@ func (s *Server) handleListVms(w http.ResponseWriter, r *http.Request) {
 }
 
 // listVms scans direct children of the storage root. Directories without
-// vm.json, or whose provider reconciliation fails, are logged and skipped so a
-// single damaged VM cannot break the entire list call.
+// vm.json are logged and skipped. A VM whose live reconciliation fails is
+// returned from its persisted metadata with Stale set; only a VM whose
+// persisted state is also unreadable is skipped. This keeps one damaged VM
+// from breaking the entire list call or silently hiding the others.
 func (s *Server) listVms(ctx context.Context) ([]vmprovider.VmState, error) {
 	entries, err := os.ReadDir(s.config.StorageRoot)
 	if errors.Is(err, os.ErrNotExist) {
@@ -400,8 +402,22 @@ func (s *Server) listVms(ctx context.Context) ([]vmprovider.VmState, error) {
 		state, stateErr := s.config.Provider.GetVmState(stateCtx, vmID)
 		cancel()
 		if stateErr != nil {
-			s.logger.Warn("skipping vm during list reconciliation",
+			// A VM that exists on disk must not disappear from the list just
+			// because live reconciliation timed out or QMP misbehaved. Fall
+			// back to the last persisted state, marked stale, so the caller can
+			// still show and retry it.
+			peekCtx, peekCancel := context.WithTimeout(context.WithoutCancel(ctx), s.stateTimeout)
+			persisted, peekErr := s.config.Provider.PeekPersistedState(peekCtx, vmID)
+			peekCancel()
+			if peekErr != nil {
+				s.logger.Warn("skipping vm during list reconciliation",
+					"operation", "list", "vm", vmID, "error", stateErr, "persistedError", peekErr)
+				continue
+			}
+			persisted.Stale = true
+			s.logger.Warn("serving stale vm state after reconciliation failure",
 				"operation", "list", "vm", vmID, "error", stateErr)
+			items = append(items, persisted)
 			continue
 		}
 		items = append(items, state)

@@ -1,5 +1,5 @@
 /* eslint-disable react-hooks/set-state-in-effect -- task trace loads as a server snapshot */
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Ban,
@@ -23,6 +23,8 @@ import {
   type CuaActionStatus,
   type CuaApprovalStatus,
   type CuaScreenshotKind,
+  type CuaApprovalRecord,
+  type HumanVerificationRecord,
   type HumanVerificationStatus,
   type ProjectDetail,
   type ResourcePressure,
@@ -76,6 +78,9 @@ const DETAIL_TABS = [
 ] as const;
 
 type DetailTab = (typeof DETAIL_TABS)[number]["id"];
+
+const TRACE_PAGE_SIZE = 200;
+const EVENT_PAGE_SIZE = 200;
 
 const TASK_SCOPES: ReadonlyArray<{ id: TaskScope; label: string }> = [
   { id: "all", label: "全部" },
@@ -222,29 +227,50 @@ export function TaskBoard({
   const [detailTab, setDetailTab] = useState<DetailTab>("overview");
   const [trace, setTrace] = useState<TaskTraceView | null>(null);
   const [traceLoading, setTraceLoading] = useState(false);
+  const [traceLoadingOlder, setTraceLoadingOlder] = useState(false);
+  const [pendingApproval, setPendingApproval] = useState<CuaApprovalRecord | null>(null);
+  const [pendingVerification, setPendingVerification] = useState<HumanVerificationRecord | null>(
+    null,
+  );
+  const [olderEvents, setOlderEvents] = useState<TaskEventRecord[]>([]);
+  const [eventsLoadingOlder, setEventsLoadingOlder] = useState(false);
+  const [eventPaging, setEventPaging] = useState<{
+    nextOffset: number | null;
+    truncated: boolean;
+  }>({ nextOffset: null, truncated: false });
+  const traceRequest = useRef(0);
+  const eventsRequest = useRef(0);
   const [cancelTarget, setCancelTarget] = useState<TaskBoardItem | null>(null);
   const [rejectTarget, setRejectTarget] = useState<{ id: string; summary: string } | null>(null);
   const tabsId = useId();
   const createPanelRef = useModalFocus<HTMLFormElement>(createOpen, closeCreate);
 
   useEffect(() => {
+    // Invalidate any in-flight page request for the previous task.
+    traceRequest.current += 1;
+    eventsRequest.current += 1;
     setTrace(null);
-    if (!selectedTaskId) {
-      setTraceLoading(false);
-      return;
-    }
+    setTraceLoading(false);
+    setTraceLoadingOlder(false);
+  }, [selectedTaskId]);
+
+  // The trace read model is expensive; only fetch it for tabs that display it.
+  useEffect(() => {
+    if (!selectedTaskId) return;
+    if (detailTab !== "trace" && detailTab !== "shots") return;
+    const request = ++traceRequest.current;
     let active = true;
     setTraceLoading(true);
     void api
-      .taskTrace(selectedTaskId)
+      .taskTrace(selectedTaskId, { limit: TRACE_PAGE_SIZE })
       .then((next) => {
-        if (active) {
+        if (active && request === traceRequest.current) {
           setTrace(next);
           setTraceLoading(false);
         }
       })
       .catch((cause: unknown) => {
-        if (active) {
+        if (active && request === traceRequest.current) {
           setError(errorMessage(cause));
           setTraceLoading(false);
         }
@@ -252,7 +278,7 @@ export function TaskBoard({
     return () => {
       active = false;
     };
-  }, [selectedTaskId, revision]);
+  }, [selectedTaskId, detailTab, revision]);
 
   useEffect(() => {
     setDetailTab("overview");
@@ -380,6 +406,85 @@ export function TaskBoard({
   }
 
   const detail = taskDetail?.task.id === selectedTaskId ? taskDetail : null;
+  const mergedEvents = mergeRecords(olderEvents, detail?.events ?? []);
+  const traceHasOlder =
+    trace !== null &&
+    (trace as Partial<TaskTraceView>).truncated === true &&
+    typeof trace.nextOffset === "number";
+
+  // A fresh first page invalidates any previously prepended older pages.
+  useEffect(() => {
+    eventsRequest.current += 1;
+    setOlderEvents([]);
+    setEventPaging({
+      nextOffset:
+        detail && typeof detail.eventsNextOffset === "number" ? detail.eventsNextOffset : null,
+      truncated: detail?.eventsTruncated === true,
+    });
+  }, [detail]);
+
+  useEffect(() => {
+    const status = detail?.task.status;
+    if (!selectedTaskId || (status !== "waiting_approval" && status !== "waiting_human")) {
+      setPendingApproval(null);
+      setPendingVerification(null);
+      return;
+    }
+    let active = true;
+    void Promise.all([api.approvals(selectedTaskId), api.humanVerifications(selectedTaskId)])
+      .then(([approvals, verifications]) => {
+        if (!active) return;
+        setPendingApproval(approvals.find((item) => item.status === "pending") ?? null);
+        setPendingVerification(verifications.find((item) => item.status === "pending") ?? null);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [selectedTaskId, detail?.task.status, revision]);
+
+  async function loadOlderTrace(): Promise<void> {
+    if (!selectedTaskId || !trace || traceLoadingOlder) return;
+    const offset = trace.nextOffset;
+    if (typeof offset !== "number") return;
+    const taskId = selectedTaskId;
+    const request = ++traceRequest.current;
+    setTraceLoadingOlder(true);
+    try {
+      const older = await api.taskTrace(taskId, { limit: TRACE_PAGE_SIZE, offset });
+      if (request !== traceRequest.current) return;
+      setTrace((current) => (current ? mergeTracePages(older, current) : older));
+    } catch (cause) {
+      if (request === traceRequest.current) setError(errorMessage(cause));
+    } finally {
+      if (request === traceRequest.current) setTraceLoadingOlder(false);
+    }
+  }
+
+  async function loadOlderEvents(): Promise<void> {
+    if (!detail || eventsLoadingOlder || !eventPaging.truncated) return;
+    const offset = eventPaging.nextOffset;
+    if (offset === null) return;
+    const request = ++eventsRequest.current;
+    setEventsLoadingOlder(true);
+    try {
+      const page = await api.taskDetail(detail.task.id, {
+        eventLimit: EVENT_PAGE_SIZE,
+        eventOffset: offset,
+      });
+      if (request !== eventsRequest.current) return;
+      setOlderEvents((current) => mergeRecords(page.events, current));
+      setEventPaging({
+        nextOffset: typeof page.eventsNextOffset === "number" ? page.eventsNextOffset : null,
+        truncated: page.eventsTruncated === true,
+      });
+    } catch (cause) {
+      if (request === eventsRequest.current) setError(errorMessage(cause));
+    } finally {
+      if (request === eventsRequest.current) setEventsLoadingOlder(false);
+    }
+  }
+
   const hasTasks = (board?.tasks.length ?? 0) > 0;
   const resources = board?.resources ?? null;
   const canCreate = Boolean(selectedProject && selectedProject.project.archivedAt === null);
@@ -792,6 +897,8 @@ export function TaskBoard({
                     }
                     hasWorker={Boolean(detail.task.assignedWorkerId)}
                     busy={busy}
+                    pendingApproval={pendingApproval}
+                    pendingVerification={pendingVerification}
                     onProject={() => jumpToProject(detail.task.projectId)}
                     onOpenVmConsole={() => onOpenVmConsole?.(detail.task.vmId)}
                     onOpenWorker={() => {
@@ -824,7 +931,13 @@ export function TaskBoard({
                   aria-labelledby={tabsId + "-tab-trace"}
                   tabIndex={0}
                 >
-                  <TraceTab trace={trace} traceLoading={traceLoading} />
+                  <TraceTab
+                    trace={trace}
+                    traceLoading={traceLoading}
+                    hasOlder={traceHasOlder}
+                    loadingOlder={traceLoadingOlder}
+                    onLoadOlder={() => void loadOlderTrace()}
+                  />
                 </ScrollArea>
               ) : null}
 
@@ -861,7 +974,12 @@ export function TaskBoard({
                   aria-labelledby={tabsId + "-tab-events"}
                   tabIndex={0}
                 >
-                  <EventsTab events={detail.events} />
+                  <EventsTab
+                    events={mergedEvents}
+                    hasOlder={eventPaging.truncated}
+                    loadingOlder={eventsLoadingOlder}
+                    onLoadOlder={() => void loadOlderEvents()}
+                  />
                 </ScrollArea>
               ) : null}
             </aside>
@@ -1090,6 +1208,8 @@ function OverviewTab({
   workerName,
   hasWorker,
   busy,
+  pendingApproval,
+  pendingVerification,
   onProject,
   onOpenVmConsole,
   onOpenWorker,
@@ -1109,6 +1229,8 @@ function OverviewTab({
   workerName: string;
   hasWorker: boolean;
   busy: boolean;
+  pendingApproval: CuaApprovalRecord | null;
+  pendingVerification: HumanVerificationRecord | null;
   onProject(): void;
   onOpenVmConsole(): void;
   onOpenWorker(): void;
@@ -1121,8 +1243,12 @@ function OverviewTab({
   onAction: RunAction;
 }): React.JSX.Element {
   const task = detail.task;
-  const approval = trace?.approvals.find((item) => item.status === "pending") ?? null;
-  const verification = trace?.humanVerifications.find((item) => item.status === "pending") ?? null;
+  const approval =
+    pendingApproval ?? trace?.approvals.find((item) => item.status === "pending") ?? null;
+  const verification =
+    pendingVerification ??
+    trace?.humanVerifications.find((item) => item.status === "pending") ??
+    null;
   const execution = trace?.execution ?? null;
 
   return (
@@ -1341,9 +1467,15 @@ function OverviewTab({
 function TraceTab({
   trace,
   traceLoading,
+  hasOlder,
+  loadingOlder,
+  onLoadOlder,
 }: {
   trace: TaskTraceView | null;
   traceLoading: boolean;
+  hasOlder: boolean;
+  loadingOlder: boolean;
+  onLoadOlder(): void;
 }): React.JSX.Element {
   if (!trace) {
     return traceLoading ? (
@@ -1454,6 +1586,20 @@ function TraceTab({
             ))}
           </ul>
         </section>
+      ) : null}
+
+      {hasOlder ? (
+        <div className="action-row">
+          <button
+            type="button"
+            className="secondary sm"
+            disabled={loadingOlder}
+            aria-busy={loadingOlder}
+            onClick={onLoadOlder}
+          >
+            {loadingOlder ? "正在加载更早的记录…" : "加载更早"}
+          </button>
+        </div>
       ) : null}
     </>
   );
@@ -1581,29 +1727,54 @@ function ArtifactsTab({
   );
 }
 
-function EventsTab({ events }: { events: TaskEventRecord[] }): React.JSX.Element {
+function EventsTab({
+  events,
+  hasOlder,
+  loadingOlder,
+  onLoadOlder,
+}: {
+  events: TaskEventRecord[];
+  hasOlder: boolean;
+  loadingOlder: boolean;
+  onLoadOlder(): void;
+}): React.JSX.Element {
   if (events.length === 0) {
     return <EmptyState title="还没有事件" description="任务状态变化会记录在这里。" />;
   }
 
   return (
-    <ul className="tasks-feed">
-      {events.map((event) => {
-        const description = describeTaskEvent(event);
-        return (
-          <li key={event.id}>
-            <span className="f-time" title={formatDate(event.createdAt)}>
-              {formatFeedTime(event.createdAt)}
-            </span>
-            <span className="f-text">
-              <strong>{TASK_EVENT_LABELS[event.type] ?? "任务事件"}</strong>
-              {description ? <span>{description}</span> : null}
-            </span>
-            <span className="pill">{taskEventCategory(event.type)}</span>
-          </li>
-        );
-      })}
-    </ul>
+    <>
+      <ul className="tasks-feed">
+        {events.map((event) => {
+          const description = describeTaskEvent(event);
+          return (
+            <li key={event.id}>
+              <span className="f-time" title={formatDate(event.createdAt)}>
+                {formatFeedTime(event.createdAt)}
+              </span>
+              <span className="f-text">
+                <strong>{TASK_EVENT_LABELS[event.type] ?? "任务事件"}</strong>
+                {description ? <span>{description}</span> : null}
+              </span>
+              <span className="pill">{taskEventCategory(event.type)}</span>
+            </li>
+          );
+        })}
+      </ul>
+      {hasOlder ? (
+        <div className="action-row">
+          <button
+            type="button"
+            className="secondary sm"
+            disabled={loadingOlder}
+            aria-busy={loadingOlder}
+            onClick={onLoadOlder}
+          >
+            {loadingOlder ? "正在加载更早的事件…" : "加载更早"}
+          </button>
+        </div>
+      ) : null}
+    </>
   );
 }
 
@@ -1777,6 +1948,36 @@ function taskEventCategory(type: string): string {
   if (type.includes("claim") || type.includes("worker")) return "Worker";
   if (type.includes("artifact")) return "产物";
   return "任务";
+}
+
+export function mergeRecords<T extends { id: string | number }>(
+  older: readonly T[],
+  current: readonly T[],
+): T[] {
+  // Server pages are oldest-first within a page and older pages come first, so
+  // concatenation preserves ascending time order; ids guard against a record
+  // that moved between pages while paging.
+  const seen = new Set<string | number>();
+  const merged: T[] = [];
+  for (const record of [...older, ...current]) {
+    if (seen.has(record.id)) continue;
+    seen.add(record.id);
+    merged.push(record);
+  }
+  return merged;
+}
+
+export function mergeTracePages(older: TaskTraceView, current: TaskTraceView): TaskTraceView {
+  return {
+    ...current,
+    execution: current.execution ?? older.execution,
+    actions: mergeRecords(older.actions, current.actions),
+    screenshots: mergeRecords(older.screenshots, current.screenshots),
+    approvals: mergeRecords(older.approvals, current.approvals),
+    humanVerifications: mergeRecords(older.humanVerifications, current.humanVerifications),
+    truncated: older.truncated === true,
+    nextOffset: typeof older.nextOffset === "number" ? older.nextOffset : null,
+  };
 }
 
 function errorMessage(error: unknown): string {

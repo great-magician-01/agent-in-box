@@ -13,6 +13,9 @@ import { TaskService } from "../persistence/services/task-service";
 
 export const APPROVAL_OPTIONS = Symbol("AGENT_IN_BOX_APPROVAL_OPTIONS");
 
+/** Fallback poll for state this process cannot observe (task cancellation). */
+export const APPROVAL_FALLBACK_POLL_MS = 1000;
+
 export interface ApprovalOptions {
   now?: () => Date;
   pollIntervalMs?: number;
@@ -33,6 +36,11 @@ export interface ApprovalRequestInput {
 export class ApprovalService {
   private readonly now: () => Date;
   private readonly pollIntervalMs: number;
+  /**
+   * In-process waiters keyed by approval id. resolve/expire/cancel wake them so
+   * an approval is picked up immediately instead of on the next poll.
+   */
+  private readonly waiters = new Map<string, Set<() => void>>();
 
   constructor(
     @Inject(KYSELY) private readonly db: Kysely<DatabaseSchema>,
@@ -40,7 +48,7 @@ export class ApprovalService {
     @Optional() @Inject(APPROVAL_OPTIONS) options: ApprovalOptions = {},
   ) {
     this.now = options.now ?? (() => new Date());
-    this.pollIntervalMs = Math.max(25, options.pollIntervalMs ?? 150);
+    this.pollIntervalMs = Math.max(25, options.pollIntervalMs ?? APPROVAL_FALLBACK_POLL_MS);
   }
 
   async request(input: ApprovalRequestInput): Promise<CuaApprovalRecord> {
@@ -119,6 +127,47 @@ export class ApprovalService {
     return this.finish(id, status, "system", note);
   }
 
+  /**
+   * Subscribes to state changes for one approval. Callers must subscribe before
+   * reading the row, otherwise a decision made in between is lost and the
+   * waiter sleeps until the fallback poll.
+   */
+  private watch(id: string, timeoutMs: number): { promise: Promise<void>; cancel: () => void } {
+    let settle: (() => void) | null = null;
+    let timer: NodeJS.Timeout | null = null;
+    const listeners = this.waiters.get(id) ?? new Set<() => void>();
+    const wake = (): void => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      settle?.();
+    };
+    listeners.add(wake);
+    this.waiters.set(id, listeners);
+    const promise = new Promise<void>((resolve) => {
+      settle = resolve;
+      timer = setTimeout(resolve, Math.max(1, timeoutMs));
+      timer.unref?.();
+    });
+    const cancel = (): void => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      listeners.delete(wake);
+      if (listeners.size === 0) this.waiters.delete(id);
+    };
+    return { promise, cancel };
+  }
+
+  private wakeWaiters(id: string): void {
+    const listeners = this.waiters.get(id);
+    if (!listeners) return;
+    this.waiters.delete(id);
+    for (const listener of [...listeners]) listener();
+  }
+
   async expireTimedOut(): Promise<CuaApprovalRecord[]> {
     const expired = await this.db
       .selectFrom("cua_approvals")
@@ -168,19 +217,37 @@ export class ApprovalService {
     isTaskStillActive?: () => Promise<boolean>,
   ): Promise<CuaApprovalRecord> {
     const deadline = this.now().getTime() + Math.max(0, timeoutMs);
-    while (true) {
-      if (signal?.aborted) {
-        return this.finish(id, "cancelled", "system", "Computer Use 请求已断开");
+    // A client disconnect is also a wake-up: it must cancel the approval right
+    // away instead of after the next poll.
+    const onAbort = (): void => this.wakeWaiters(id);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      while (true) {
+        // Subscribe before checking: resolve/expire/cancel in between the check
+        // and the wait still wakes this loop.
+        const waiter = this.watch(
+          id,
+          Math.min(this.pollIntervalMs, Math.max(1, deadline - this.now().getTime())),
+        );
+        try {
+          if (signal?.aborted) {
+            return await this.finish(id, "cancelled", "system", "Computer Use 请求已断开");
+          }
+          const current = await this.require(id);
+          if (current.status !== "pending") return current;
+          if (isTaskStillActive && !(await isTaskStillActive())) {
+            return await this.finish(id, "cancelled", "system", "任务已离开运行状态");
+          }
+          if (this.now().getTime() >= deadline) {
+            return await this.finish(id, "timed_out", "system", "审批等待超时");
+          }
+          await waiter.promise;
+        } finally {
+          waiter.cancel();
+        }
       }
-      const current = await this.require(id);
-      if (current.status !== "pending") return current;
-      if (isTaskStillActive && !(await isTaskStillActive())) {
-        return this.finish(id, "cancelled", "system", "任务已离开运行状态");
-      }
-      if (this.now().getTime() >= deadline) {
-        return this.finish(id, "timed_out", "system", "审批等待超时");
-      }
-      await sleep(Math.min(this.pollIntervalMs, Math.max(1, deadline - this.now().getTime())));
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
     }
   }
 
@@ -206,6 +273,7 @@ export class ApprovalService {
     const result = await query.executeTakeFirst();
     let record: CuaApprovalRecord;
     if (Number(result.numUpdatedRows ?? 0) > 0) {
+      this.wakeWaiters(id);
       record = await this.require(id);
       await this.tasks.recordWorkerEvent(record.taskId, "task.approval_resolved", {
         approvalId: id,
@@ -263,8 +331,4 @@ function toRecord(row: {
     resolvedBy: row.resolved_by,
     resolutionNote: row.resolution_note,
   };
-}
-
-function sleep(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }

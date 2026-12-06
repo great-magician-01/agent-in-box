@@ -37,10 +37,15 @@ import type { DatabaseSchema } from "../schema";
 import {
   toHumanVerificationRecord,
   toProjectRecord,
+  toTaskRecord,
   toVmInstanceRecord,
   toWorkerRecord,
 } from "../mappers";
 import { OutboxRepository } from "../repositories/outbox-repository";
+import {
+  ConversationRepository,
+  type AppendConversationMessageInput,
+} from "../repositories/conversation-repository";
 import { TaskRepository, type TaskUpdatePatch } from "../repositories/task-repository";
 
 export const TASK_SERVICE_OPTIONS = Symbol("AGENT_IN_BOX_TASK_SERVICE_OPTIONS");
@@ -60,6 +65,13 @@ export interface CreateTaskInput {
   parentTaskId?: string | null;
   dependsOn?: string[];
   idempotencyKey: string;
+  /**
+   * Optional first conversation message. It is written in the same transaction
+   * as the task row, so a crash can never leave a task without its prompt.
+   * The conversation defaults to the task's origin conversation and the task
+   * id is always the newly created task.
+   */
+  initialMessage?: AppendConversationMessageInput;
 }
 
 export interface CreateTaskResult {
@@ -100,14 +112,30 @@ interface VerifiedArtifact extends TaskArtifactInput {
   sha256: string;
 }
 
+/** Statuses reconcileVm may move between waiting_vm and queued. */
+const VM_RECONCILE_STATUSES: TaskStatus[] = [
+  "created",
+  "waiting_resources",
+  "waiting_vm",
+  "queued",
+];
+
+const DEFAULT_EVENT_PAGE_LIMIT = 200;
+const MAX_EVENT_PAGE_LIMIT = 1000;
+
 @Injectable()
 export class TaskService {
+  private readonly conversations: ConversationRepository;
+
   constructor(
     @Inject(KYSELY) private readonly db: Kysely<DatabaseSchema>,
     private readonly tasks: TaskRepository,
     private readonly outbox: OutboxRepository,
     @Optional() @Inject(TASK_SERVICE_OPTIONS) private readonly options: TaskServiceOptions = {},
-  ) {}
+    @Optional() @Inject(ConversationRepository) conversations?: ConversationRepository,
+  ) {
+    this.conversations = conversations ?? new ConversationRepository(db);
+  }
 
   async create(input: CreateTaskInput): Promise<CreateTaskResult> {
     const objective = typeof input.objective === "string" ? input.objective.trim() : "";
@@ -290,6 +318,16 @@ export class TaskService {
           .execute();
       }
       await this.tasks.insertIdempotencyKey(storageKey, task.id, requestHash, now, trx);
+      if (input.initialMessage) {
+        await this.conversations.appendConversationMessage(
+          {
+            ...input.initialMessage,
+            conversationId: originConversationId,
+            taskId: task.id,
+          },
+          trx,
+        );
+      }
       await this.tasks.appendEvent(
         task.id,
         "task.created",
@@ -763,39 +801,23 @@ export class TaskService {
       .where("id", "=", vmId)
       .executeTakeFirst();
     if (!vm) throw new NotFoundError(`VM 不存在：${vmId}`);
-    const candidates = await this.tasks.listAll({
-      vmId,
-      statuses: ["created", "waiting_resources", "waiting_vm", "queued"],
+    // Plan with reads first: a steady-state reconcile (nothing to move) must
+    // not open a BEGIN IMMEDIATE transaction per candidate task.
+    const plan = await this.planVmReconcile(vmId, vm.power_state, this.db);
+    if (plan.length === 0) return [];
+    return this.db.transaction().execute(async (trx) => {
+      const current = await trx
+        .selectFrom("vm_instances")
+        .select("power_state")
+        .where("id", "=", vmId)
+        .executeTakeFirst();
+      if (!current) throw new NotFoundError(`VM 不存在：${vmId}`);
+      // Re-plan under the write lock so a task that changed concurrently is
+      // never overwritten from the pre-lock snapshot.
+      const fresh = await this.planVmReconcile(vmId, current.power_state, trx);
+      if (fresh.length === 0) return [];
+      return this.applyVmReconcile(fresh, trx);
     });
-    const updated: TaskRecord[] = [];
-    for (const candidate of candidates) {
-      await this.db.transaction().execute(async (trx) => {
-        const current = await this.tasks.getTask(candidate.id, trx);
-        if (
-          !current ||
-          !["created", "waiting_resources", "waiting_vm", "queued"].includes(current.status)
-        ) {
-          return;
-        }
-        if (!(await this.dependenciesCompleted(current.id, trx))) return;
-        // The Resource Manager owns waiting_resources while the VM is not
-        // running. Reconciling a stopped VM must not erase that decision and
-        // make the queue flip between waiting_vm and waiting_resources.
-        if (current.status === "waiting_resources" && vm.power_state !== "running") return;
-        const target: TaskStatus = vm.power_state === "running" ? "queued" : "waiting_vm";
-        if (target === current.status) return;
-        updated.push(
-          await this.transitionInTransaction(
-            current.id,
-            target,
-            { summary: target === "queued" ? "依赖和 VM 已就绪" : "等待目标 VM 启动" },
-            {},
-            trx,
-          ),
-        );
-      });
-    }
-    return updated;
   }
 
   /**
@@ -864,6 +886,38 @@ export class TaskService {
   /** Atomically claims the highest-priority runnable task. Null means the VM is busy or not ready. */
   async claimNext(vmId: string, workerId?: string): Promise<TaskRecord | null> {
     await this.reconcileVm(vmId);
+    // Read-only gate: a stopped VM, a busy execution slot or an empty queue
+    // must not take the write lock on every poll. The transaction below
+    // re-checks all of these atomically before it claims.
+    const snapshot = await this.db
+      .selectFrom("vm_instances")
+      .select("power_state")
+      .where("id", "=", vmId)
+      .executeTakeFirst();
+    if (!snapshot || snapshot.power_state !== "running") return null;
+    const [active, lease, queued] = await Promise.all([
+      this.db
+        .selectFrom("tasks")
+        .select("id")
+        .where("vm_id", "=", vmId)
+        .where("status", "in", ["running", "waiting_approval", "waiting_human"])
+        .limit(1)
+        .executeTakeFirst(),
+      this.db
+        .selectFrom("vm_leases")
+        .select("id")
+        .where("vm_id", "=", vmId)
+        .where("expires_at", ">", nowIso())
+        .executeTakeFirst(),
+      this.db
+        .selectFrom("tasks")
+        .select("id")
+        .where("vm_id", "=", vmId)
+        .where("status", "=", "queued")
+        .limit(1)
+        .executeTakeFirst(),
+    ]);
+    if (active || lease || !queued) return null;
     try {
       return await this.db.transaction().execute(async (trx) => {
         const vm = await trx
@@ -955,7 +1009,10 @@ export class TaskService {
       // Another control-plane process may have claimed the same queue head after
       // our read. The partial unique index is the final guard; losing that race
       // is an empty claim, not an internal server error or a duplicate execution.
-      if (isSingleExecutionConflict(error)) return null;
+      // Another control-plane process may hold the write lock beyond the busy
+      // timeout while it claims; a poll loses that race instead of surfacing an
+      // internal error. The caller simply retries on its next poll.
+      if (isSingleExecutionConflict(error) || isSqliteBusy(error)) return null;
       throw error;
     }
   }
@@ -1190,79 +1247,153 @@ export class TaskService {
   }
 
   async board(filters: TaskListFilters = {}): Promise<TaskBoardSnapshot> {
-    return this.db.transaction().execute(async (trx) => {
-      const allTasks = await this.tasks.listAll({}, trx);
-      const tasks = allTasks.filter(
-        (task) =>
-          (!filters.projectId || task.projectId === filters.projectId) &&
-          (!filters.vmId || task.vmId === filters.vmId) &&
-          (!filters.workerId || task.assignedWorkerId === filters.workerId) &&
-          (!filters.statuses?.length || filters.statuses.includes(task.status)),
-      );
-      const [dependencyRows, projects, vms, workers, cursor] = await Promise.all([
-        this.tasks.listDependencyIds(
-          allTasks.map((task) => task.id),
+    // A read-only snapshot: filters are pushed into SQL and the read-only
+    // access mode makes the driver start a deferred transaction, so this never
+    // takes BEGIN IMMEDIATE.
+    return this.db
+      .transaction()
+      .setAccessMode("read only")
+      .execute(async (trx) => {
+        const tasks = await this.tasks.listAll(filters, trx);
+        const vmIds = [...new Set(tasks.map((task) => task.vmId))];
+        // Queue positions always use the VM's whole queued set, never the
+        // filtered page, so a project filter cannot renumber the shared queue.
+        const queued = await this.tasks.listQueuedForVms(vmIds, trx);
+        const dependencyRows = await this.tasks.listDependencyIds(
+          [...tasks.map((task) => task.id), ...queued.map((task) => task.id)],
           trx,
-        ),
-        trx.selectFrom("projects").selectAll().orderBy("created_at", "asc").execute(),
-        trx.selectFrom("vm_instances").selectAll().orderBy("created_at", "asc").execute(),
-        trx.selectFrom("workers").selectAll().orderBy("created_at", "asc").execute(),
-        trx.selectFrom("outbox").select("id").orderBy("id", "desc").limit(1).executeTakeFirst(),
-      ]);
-      const statusById = new Map(allTasks.map((task) => [task.id, task.status]));
-      const dependenciesByTask = new Map<string, string[]>();
-      for (const row of dependencyRows) {
-        const ids = dependenciesByTask.get(row.taskId) ?? [];
-        ids.push(row.dependencyTaskId);
-        dependenciesByTask.set(row.taskId, ids);
-      }
-      const queuePositions = new Map<string, number>();
-      const vmIds = new Set(allTasks.map((task) => task.vmId));
-      for (const vmId of vmIds) {
-        const queue = allTasks
-          .filter(
-            (task) =>
-              task.vmId === vmId &&
-              task.status === "queued" &&
-              (dependenciesByTask.get(task.id) ?? []).every(
-                (dependencyId) => statusById.get(dependencyId) === "completed",
-              ),
-          )
-          .sort(compareQueueTasks);
-        queue.forEach((task, index) => queuePositions.set(task.id, index + 1));
-      }
-      const powerByVm = new Map(
-        vms.map((vm) => [vm.id, vm.power_state as TaskBoardItem["vmPowerState"]]),
-      );
-      const osByVm = new Map(vms.map((vm) => [vm.id, vm.os_family as TaskBoardItem["vmOsFamily"]]));
-      const items: TaskBoardItem[] = tasks.map((task) => ({
-        ...task,
-        dependencyIds: dependenciesByTask.get(task.id) ?? [],
-        queuePosition: task.status === "queued" ? (queuePositions.get(task.id) ?? null) : null,
-        vmPowerState: powerByVm.get(task.vmId) ?? "error",
-        vmOsFamily: osByVm.get(task.vmId) ?? "linux",
-      }));
-      return {
-        tasks: items,
-        projects: projects.map(toProjectRecord),
-        vms: vms.map(toVmInstanceRecord),
-        workers: workers.map(toWorkerRecord),
-        snapshotAt: nowIso(),
-        eventCursor: cursor?.id ?? 0,
-      };
-    });
+        );
+        const dependencyStatuses = new Map(
+          (
+            await this.tasks.listTaskStatuses(
+              dependencyRows.map((row) => row.dependencyTaskId),
+              trx,
+            )
+          ).map((row) => [row.id, row.status] as const),
+        );
+        const dependenciesByTask = new Map<string, string[]>();
+        for (const row of dependencyRows) {
+          const ids = dependenciesByTask.get(row.taskId) ?? [];
+          ids.push(row.dependencyTaskId);
+          dependenciesByTask.set(row.taskId, ids);
+        }
+        const prerequisitesMet = (taskId: string): boolean =>
+          (dependenciesByTask.get(taskId) ?? []).every(
+            (dependencyId) => dependencyStatuses.get(dependencyId) === "completed",
+          );
+        const queuePositions = new Map<string, number>();
+        const queuesByVm = new Map<string, TaskRecord[]>();
+        for (const task of queued) {
+          if (!prerequisitesMet(task.id)) continue;
+          const queue = queuesByVm.get(task.vmId) ?? [];
+          queue.push(task);
+          queuesByVm.set(task.vmId, queue);
+        }
+        for (const queue of queuesByVm.values()) {
+          queue.sort(compareQueueTasks);
+          queue.forEach((task, index) => queuePositions.set(task.id, index + 1));
+        }
+        const [projects, vms, workers, cursor] = await Promise.all([
+          trx.selectFrom("projects").selectAll().orderBy("created_at", "asc").execute(),
+          trx.selectFrom("vm_instances").selectAll().orderBy("created_at", "asc").execute(),
+          trx.selectFrom("workers").selectAll().orderBy("created_at", "asc").execute(),
+          trx.selectFrom("outbox").select("id").orderBy("id", "desc").limit(1).executeTakeFirst(),
+        ]);
+        const powerByVm = new Map(
+          vms.map((vm) => [vm.id, vm.power_state as TaskBoardItem["vmPowerState"]]),
+        );
+        const osByVm = new Map(
+          vms.map((vm) => [vm.id, vm.os_family as TaskBoardItem["vmOsFamily"]]),
+        );
+        const items: TaskBoardItem[] = tasks.map((task) => ({
+          ...task,
+          dependencyIds: dependenciesByTask.get(task.id) ?? [],
+          queuePosition: task.status === "queued" ? (queuePositions.get(task.id) ?? null) : null,
+          vmPowerState: powerByVm.get(task.vmId) ?? "error",
+          vmOsFamily: osByVm.get(task.vmId) ?? "linux",
+        }));
+        return {
+          tasks: items,
+          projects: projects.map(toProjectRecord),
+          vms: vms.map(toVmInstanceRecord),
+          workers: workers.map(toWorkerRecord),
+          snapshotAt: nowIso(),
+          eventCursor: cursor?.id ?? 0,
+        };
+      });
   }
 
-  async detail(taskId: string): Promise<TaskDetail> {
-    const [board, dependencies, events, artifacts] = await Promise.all([
-      this.board(),
-      this.tasks.listDependencies(taskId),
-      this.tasks.listEvents(taskId),
-      this.tasks.listArtifacts(taskId),
-    ]);
-    const task = board.tasks.find((item) => item.id === taskId);
-    if (!task) throw new NotFoundError(`任务不存在：${taskId}`);
-    return { task, dependencies, events, artifacts };
+  async detail(
+    taskId: string,
+    options: { eventLimit?: number; eventOffset?: number } = {},
+  ): Promise<TaskDetail> {
+    const eventLimit = normalizeEventLimit(options.eventLimit);
+    const eventOffset = normalizeEventOffset(options.eventOffset);
+    // Read-only snapshot, like board(): deferred instead of BEGIN IMMEDIATE.
+    return this.db
+      .transaction()
+      .setAccessMode("read only")
+      .execute(async (trx) => {
+        const task = await this.tasks.getTask(taskId, trx);
+        if (!task) throw new NotFoundError(`任务不存在：${taskId}`);
+        const [dependencies, dependencyRows, artifacts, eventPage, vm] = await Promise.all([
+          this.tasks.listDependencies(taskId, trx),
+          this.tasks.listDependencyIds([taskId], trx),
+          this.tasks.listArtifacts(taskId, trx),
+          this.tasks.listEventPage(taskId, { limit: eventLimit, offset: eventOffset }, trx),
+          trx
+            .selectFrom("vm_instances")
+            .select(["power_state", "os_family"])
+            .where("id", "=", task.vmId)
+            .executeTakeFirst(),
+        ]);
+        let queuePosition: number | null = null;
+        if (task.status === "queued") {
+          const queued = await this.tasks.listQueuedForVms([task.vmId], trx);
+          const queuedDependencies = await this.tasks.listDependencyIds(
+            queued.map((item) => item.id),
+            trx,
+          );
+          const statuses = new Map(
+            (
+              await this.tasks.listTaskStatuses(
+                queuedDependencies.map((row) => row.dependencyTaskId),
+                trx,
+              )
+            ).map((row) => [row.id, row.status] as const),
+          );
+          const dependenciesById = new Map<string, string[]>();
+          for (const row of queuedDependencies) {
+            const ids = dependenciesById.get(row.taskId) ?? [];
+            ids.push(row.dependencyTaskId);
+            dependenciesById.set(row.taskId, ids);
+          }
+          const runnable = queued
+            .filter((item) =>
+              (dependenciesById.get(item.id) ?? []).every(
+                (dependencyId) => statuses.get(dependencyId) === "completed",
+              ),
+            )
+            .sort(compareQueueTasks);
+          const index = runnable.findIndex((item) => item.id === taskId);
+          queuePosition = index >= 0 ? index + 1 : null;
+        }
+        const item: TaskBoardItem = {
+          ...task,
+          dependencyIds: dependencyRows.map((row) => row.dependencyTaskId),
+          queuePosition,
+          vmPowerState: (vm?.power_state ?? "error") as TaskBoardItem["vmPowerState"],
+          vmOsFamily: (vm?.os_family ?? "linux") as TaskBoardItem["vmOsFamily"],
+        };
+        return {
+          task: item,
+          dependencies,
+          events: eventPage.events,
+          artifacts,
+          eventsTruncated: eventPage.hasMore,
+          eventsNextOffset: eventPage.hasMore ? eventOffset + eventLimit : null,
+        };
+      });
   }
 
   private async transitionInTransaction(
@@ -1313,7 +1444,9 @@ export class TaskService {
         .where("status", "=", "pending")
         .execute();
     }
-    const payload = { taskId, from: current.status, to, task: updated };
+    // task.status_changed is persisted and broadcast; the completion result can
+    // be arbitrarily large and no consumer reads it from the event.
+    const payload = { taskId, from: current.status, to, task: taskEventPayload(updated) };
     await this.tasks.appendEvent(taskId, "task.status_changed", payload, now, trx);
     await this.outbox.append("task.status_changed", payload, now, trx);
     await this.appendActivity(
@@ -1391,6 +1524,119 @@ export class TaskService {
         trx,
       );
     }
+  }
+
+  private async planVmReconcile(
+    vmId: string,
+    powerState: string,
+    executor: DatabaseExecutor,
+  ): Promise<Array<{ target: TaskStatus; tasks: TaskRecord[] }>> {
+    const candidates = await this.tasks.listAll(
+      { vmId, statuses: VM_RECONCILE_STATUSES },
+      executor,
+    );
+    if (candidates.length === 0) return [];
+    const ready = await this.dependenciesReadyMap(
+      candidates.map((task) => task.id),
+      executor,
+    );
+    const groups = new Map<TaskStatus, TaskRecord[]>();
+    for (const candidate of candidates) {
+      if (ready.get(candidate.id) === false) continue;
+      // The Resource Manager owns waiting_resources while the VM is not
+      // running. Reconciling a stopped VM must not erase that decision and
+      // make the queue flip between waiting_vm and waiting_resources.
+      if (candidate.status === "waiting_resources" && powerState !== "running") continue;
+      const target: TaskStatus = powerState === "running" ? "queued" : "waiting_vm";
+      if (target === candidate.status) continue;
+      const group = groups.get(target) ?? [];
+      group.push(candidate);
+      groups.set(target, group);
+    }
+    return [...groups].map(([target, tasks]) => ({ target, tasks }));
+  }
+
+  /**
+   * Applies a reconcile plan with one UPDATE per target status. Only tasks that
+   * actually changed get their own task_events/outbox/project_activities rows,
+   * preserving the per-transition event contract.
+   */
+  private async applyVmReconcile(
+    groups: Array<{ target: TaskStatus; tasks: TaskRecord[] }>,
+    trx: DatabaseExecutor,
+  ): Promise<TaskRecord[]> {
+    const now = nowIso();
+    const updated: TaskRecord[] = [];
+    for (const group of groups) {
+      const ids = group.tasks.map((task) => task.id);
+      const previousStatus = new Map(group.tasks.map((task) => [task.id, task.status] as const));
+      const summary = group.target === "queued" ? "依赖和 VM 已就绪" : "等待目标 VM 启动";
+      await trx
+        .updateTable("tasks")
+        .set({ status: group.target, updated_at: now, latest_summary: summary })
+        .where("id", "in", ids)
+        .execute();
+      await trx
+        .updateTable("human_verifications")
+        .set({
+          status: "cancelled",
+          resolved_at: now,
+          resolved_by: "system",
+          resolution_note: `任务状态变为 ${group.target}`,
+        })
+        .where("task_id", "in", ids)
+        .where("status", "=", "pending")
+        .execute();
+      const rows = await trx
+        .selectFrom("tasks")
+        .selectAll()
+        .where("id", "in", ids)
+        .orderBy("created_at", "asc")
+        .orderBy("id", "asc")
+        .execute();
+      for (const row of rows) {
+        const task = toTaskRecord(row);
+        const from = previousStatus.get(task.id) ?? task.status;
+        const payload = {
+          taskId: task.id,
+          from,
+          to: group.target,
+          task: taskEventPayload(task),
+        };
+        await this.tasks.appendEvent(task.id, "task.status_changed", payload, now, trx);
+        await this.outbox.append("task.status_changed", payload, now, trx);
+        await this.appendActivity(
+          task.projectId,
+          "task.status_changed",
+          { taskId: task.id, from, to: group.target },
+          now,
+          trx,
+        );
+        updated.push(task);
+      }
+    }
+    return updated;
+  }
+
+  private async dependenciesReadyMap(
+    taskIds: readonly string[],
+    executor: DatabaseExecutor,
+  ): Promise<Map<string, boolean>> {
+    const ready = new Map<string, boolean>(taskIds.map((taskId) => [taskId, true]));
+    const rows = await this.tasks.listDependencyIds(taskIds, executor);
+    if (rows.length === 0) return ready;
+    const statuses = new Map(
+      (
+        await this.tasks.listTaskStatuses(
+          rows.map((row) => row.dependencyTaskId),
+          executor,
+        )
+      ).map((row) => [row.id, row.status] as const),
+    );
+    for (const row of rows) {
+      if (statuses.get(row.dependencyTaskId) !== "completed") ready.set(row.taskId, false);
+    }
+    return ready;
   }
 
   private async dependenciesCompleted(taskId: string, trx: DatabaseExecutor): Promise<boolean> {
@@ -1527,6 +1773,28 @@ export class TaskService {
   }
 }
 
+function taskEventPayload(task: TaskRecord): Omit<TaskRecord, "result"> {
+  const copy: Record<string, unknown> = { ...task };
+  delete copy.result;
+  return copy as unknown as Omit<TaskRecord, "result">;
+}
+
+function normalizeEventLimit(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_EVENT_PAGE_LIMIT;
+  if (!Number.isFinite(value)) {
+    throw new PersistenceError("validation_failed", "事件分页大小必须是有限数字");
+  }
+  return Math.min(MAX_EVENT_PAGE_LIMIT, Math.max(1, Math.floor(value)));
+}
+
+function normalizeEventOffset(value: number | undefined): number {
+  if (value === undefined) return 0;
+  if (!Number.isFinite(value) || value < 0) {
+    throw new PersistenceError("validation_failed", "事件分页偏移必须是非负整数");
+  }
+  return Math.floor(value);
+}
+
 function normalizeDependencyIds(input: string[] | undefined): string[] {
   if (input === undefined) return [];
   if (
@@ -1537,6 +1805,17 @@ function normalizeDependencyIds(input: string[] | undefined): string[] {
     throw new PersistenceError("validation_failed", "任务依赖必须是最多 50 个有效任务 ID");
   }
   return [...new Set(input.map((id) => id.trim()))].sort();
+}
+
+function isSqliteBusy(error: unknown): boolean {
+  if (error === null || typeof error !== "object") return false;
+  const value = error as { code?: unknown };
+  return (
+    typeof value.code === "string" &&
+    (value.code === "SQLITE_BUSY" ||
+      value.code === "SQLITE_BUSY_SNAPSHOT" ||
+      value.code === "SQLITE_LOCKED")
+  );
 }
 
 function isSingleExecutionConflict(error: unknown): boolean {

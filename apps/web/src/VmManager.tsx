@@ -1,5 +1,15 @@
 /* eslint-disable react-hooks/set-state-in-effect -- initial fetch and SSE effects intentionally update state */
-import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { ReactNode } from "react";
 import type {
   GuestHealthState,
@@ -178,6 +188,8 @@ export function VmManager({
 
   const mountedRef = useRef(true);
   const inFlightRef = useRef(false);
+  const snapshotFetchedAtRef = useRef<Record<string, number>>({});
+  const snapshotInFlightRef = useRef<Set<string>>(new Set());
   const queuedRefreshRef = useRef(false);
   const restoreImpactGenerationRef = useRef(0);
   const vmBusyRef = useRef<Set<string>>(new Set());
@@ -217,19 +229,9 @@ export function VmManager({
         if (!mountedRef.current) {
           return;
         }
-        const snapshotEntries = await Promise.all(
-          nextVms.items.map(async (view) => {
-            const list = await api.vmSnapshots(view.vm.id).catch(() => []);
-            return [view.vm.id, list] as const;
-          }),
-        );
-        if (!mountedRef.current) {
-          return;
-        }
         setCatalog(nextCatalog);
         setVms(nextVms);
         setResources(nextResources);
-        setSnapshots(Object.fromEntries(snapshotEntries));
         setLoadError(null);
       } while (queuedRefreshRef.current && mountedRef.current);
     } catch (error) {
@@ -247,6 +249,33 @@ export function VmManager({
   useEffect(() => {
     void load(false);
   }, [load]);
+
+  /**
+   * Snapshots are only needed while a snapshot panel is open. Polling every VM
+   * on each list refresh produced N extra requests per tick; this keeps at most
+   * one request per VM per 10 seconds.
+   */
+  const loadSnapshots = useCallback(async (vmId: string, force = false): Promise<void> => {
+    if (snapshotInFlightRef.current.has(vmId)) return;
+    const last = snapshotFetchedAtRef.current[vmId] ?? 0;
+    if (!force && Date.now() - last < 10_000) return;
+    snapshotInFlightRef.current.add(vmId);
+    snapshotFetchedAtRef.current[vmId] = Date.now();
+    try {
+      const list = await api.vmSnapshots(vmId).catch(() => null);
+      if (!mountedRef.current || list === null) return;
+      setSnapshots((current) => ({ ...current, [vmId]: list }));
+    } finally {
+      snapshotInFlightRef.current.delete(vmId);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (detailTab !== "snapshots" || selectedVmId === "") return;
+    void loadSnapshots(selectedVmId);
+    const timer = window.setInterval(() => void loadSnapshots(selectedVmId, true), 10_000);
+    return () => window.clearInterval(timer);
+  }, [detailTab, selectedVmId, loadSnapshots]);
 
   useEffect(() => {
     const unsubscribe = subscribeImageEvents((event) => {
@@ -286,32 +315,6 @@ export function VmManager({
 
   const supervisorAvailable = vms?.supervisor.available ?? true;
   const supervisorMessage = vms?.supervisor.message ?? null;
-
-  useEffect(() => {
-    if (!consoleRequest || consoleRequest.nonce === lastConsoleNonce.current) return;
-    const view = (vms?.items ?? []).find((item) => item.vm.id === consoleRequest.vmId);
-    if (!view) return;
-    lastConsoleNonce.current = consoleRequest.nonce;
-    onConsoleRequestConsumed?.(consoleRequest);
-    setSelectedVmId(view.vm.id);
-    document
-      .getElementById(`vm-${view.vm.id}`)
-      ?.scrollIntoView({ behavior: "smooth", block: "start" });
-    const power = effectivePower(view);
-    if (supervisorAvailable && (power === "running" || power === "suspended")) {
-      void openConsole(view);
-    } else {
-      setConsoles({});
-      setDetailTab("overview");
-      setFeedback({
-        kind: "error",
-        text:
-          power === "stopped"
-            ? "目标虚拟机已停止，启动后才能打开实时控制台。"
-            : "目标虚拟机当前不可用，无法打开实时控制台。",
-      });
-    }
-  }, [consoleRequest, vms, supervisorAvailable, onConsoleRequestConsumed]);
 
   useEffect(() => {
     if (!vms) return;
@@ -362,10 +365,19 @@ export function VmManager({
       return;
     }
     const timer = window.setInterval(() => {
-      void load(true);
+      // A hidden tab keeps no useful polling; refresh once when it returns.
+      if (!document.hidden) void load(true);
     }, 2000);
     return () => window.clearInterval(timer);
   }, [autoRefresh, load]);
+
+  useEffect(() => {
+    function onVisibility(): void {
+      if (!document.hidden) void load(true);
+    }
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [load]);
 
   async function refreshAll(): Promise<void> {
     if (refreshing) {
@@ -570,50 +582,79 @@ export function VmManager({
     void openConsole(view);
   }
 
-  async function openConsole(
-    view: VmInstanceView,
-    options?: { skipTakeoverConfirm?: boolean },
-  ): Promise<void> {
-    const id = view.vm.id;
-    if (vmBusyRef.current.has(id)) {
-      return;
-    }
-    setFeedback(null);
-    vmBusyRef.current.add(id);
-    setVmBusy((current) => ({ ...current, [id]: "console" }));
-    try {
-      if (!options?.skipTakeoverConfirm) {
-        const control = await api.vmControl(id);
-        if (!mountedRef.current) {
-          return;
-        }
-        if (control.state === "ai") {
-          setTakeoverTarget(view);
-          return;
-        }
-      }
-      const info = await api.openVmConsole(id);
-      if (!mountedRef.current) {
-        if (info.lease) {
-          await api.releaseVmLease(id, info.lease.id).catch(() => undefined);
-        }
+  const openConsole = useCallback(
+    async (view: VmInstanceView, options?: { skipTakeoverConfirm?: boolean }): Promise<void> => {
+      const id = view.vm.id;
+      if (vmBusyRef.current.has(id)) {
         return;
       }
-      // Only the console for the visible VM stays mounted; keep its session and
-      // drop any older one so a stale one-time ticket can never be replayed.
-      setConsoles({ [id]: info });
-      focusConsole(view);
-    } catch (error) {
-      if (mountedRef.current) {
-        setFeedback({ kind: "error", text: `无法获取控制台：${errorMessage(error)}` });
+      setFeedback(null);
+      vmBusyRef.current.add(id);
+      setVmBusy((current) => ({ ...current, [id]: "console" }));
+      try {
+        if (!options?.skipTakeoverConfirm) {
+          const control = await api.vmControl(id);
+          if (!mountedRef.current) {
+            return;
+          }
+          if (control.state === "ai") {
+            setTakeoverTarget(view);
+            return;
+          }
+        }
+        const info = await api.openVmConsole(id);
+        if (!mountedRef.current) {
+          if (info.lease) {
+            await api.releaseVmLease(id, info.lease.id).catch(() => undefined);
+          }
+          return;
+        }
+        // Only the console for the visible VM stays mounted; keep its session and
+        // drop any older one so a stale one-time ticket can never be replayed.
+        setConsoles({ [id]: info });
+        setSelectedVmId(id);
+        setDetailTab("console");
+      } catch (error) {
+        if (mountedRef.current) {
+          setFeedback({ kind: "error", text: `无法获取控制台：${errorMessage(error)}` });
+        }
+      } finally {
+        vmBusyRef.current.delete(id);
+        if (mountedRef.current) {
+          setVmBusy((current) => withoutKey(current, id));
+        }
       }
-    } finally {
-      vmBusyRef.current.delete(id);
-      if (mountedRef.current) {
-        setVmBusy((current) => withoutKey(current, id));
-      }
+    },
+    [],
+  );
+
+  // Console requests from other pages used to omit openConsole from the effect
+  // dependencies; the callback is stable now, so the dependency is honest.
+  useEffect(() => {
+    if (!consoleRequest || consoleRequest.nonce === lastConsoleNonce.current) return;
+    const view = (vms?.items ?? []).find((item) => item.vm.id === consoleRequest.vmId);
+    if (!view) return;
+    lastConsoleNonce.current = consoleRequest.nonce;
+    onConsoleRequestConsumed?.(consoleRequest);
+    setSelectedVmId(view.vm.id);
+    document
+      .getElementById(`vm-${view.vm.id}`)
+      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    const power = effectivePower(view);
+    if (supervisorAvailable && (power === "running" || power === "suspended")) {
+      void openConsole(view);
+    } else {
+      setConsoles({});
+      setDetailTab("overview");
+      setFeedback({
+        kind: "error",
+        text:
+          power === "stopped"
+            ? "目标虚拟机已停止，启动后才能打开实时控制台。"
+            : "目标虚拟机当前不可用，无法打开实时控制台。",
+      });
     }
-  }
+  }, [consoleRequest, vms, supervisorAvailable, onConsoleRequestConsumed, openConsole]);
 
   async function createSnapshot(view: VmInstanceView): Promise<void> {
     const id = view.vm.id;
@@ -625,7 +666,7 @@ export function VmManager({
       await api.createVmSnapshot(id, trimmedLabel ? { label: trimmedLabel } : {});
       setSnapshotLabel((current) => withoutKey(current, id));
       setFeedback({ kind: "ok", text: `已创建「${view.vm.name}」整机快照` });
-      await load(true);
+      await Promise.all([load(true), loadSnapshots(id, true)]);
     } catch (error) {
       setFeedback({ kind: "error", text: `创建快照失败：${errorMessage(error)}` });
     } finally {
@@ -811,19 +852,22 @@ export function VmManager({
     void quickCreateLinuxVm();
   }
 
-  function selectVm(view: VmInstanceView): void {
-    if (view.vm.id === selectedVmId) {
-      if (detailTab === "images") {
-        setDetailTab("overview");
+  const selectVm = useCallback(
+    (view: VmInstanceView): void => {
+      if (view.vm.id === selectedVmId) {
+        if (detailTab === "images") {
+          setDetailTab("overview");
+        }
+        return;
       }
-      return;
-    }
-    if (detailTab === "console" && selectedVmId) {
-      setConsoles((current) => withoutKey(current, selectedVmId));
-    }
-    setSelectedVmId(view.vm.id);
-    setDetailTab("overview");
-  }
+      if (detailTab === "console" && selectedVmId) {
+        setConsoles((current) => withoutKey(current, selectedVmId));
+      }
+      setSelectedVmId(view.vm.id);
+      setDetailTab("overview");
+    },
+    [selectedVmId, detailTab],
+  );
 
   function changeTab(next: DetailTab): void {
     if (next === detailTab) return;
@@ -1133,52 +1177,6 @@ export function VmManager({
       >
         <Play aria-hidden="true" />
         {selectedBusy === "start" ? "启动中…" : selectedPower === "error" ? "尝试启动" : "启动"}
-      </button>
-    );
-  }
-
-  function renderVmListItem(view: VmInstanceView): React.JSX.Element {
-    const power = effectivePower(view);
-    const selected = view.vm.id === selectedVmId;
-    const health = guestHealthFor(view, supervisorAvailable);
-    const powerClass = powerPillTone(power, supervisorAvailable);
-    return (
-      <button
-        type="button"
-        id={`vm-${view.vm.id}`}
-        key={view.vm.id}
-        className={selected ? "vm-item active" : "vm-item"}
-        aria-pressed={selected}
-        onClick={() => selectVm(view)}
-      >
-        <span className="vm-item-ic" aria-hidden="true">
-          <Server />
-        </span>
-        <span className="vm-item-main">
-          <span className="vm-item-top">
-            <strong className="truncate">{view.vm.name}</strong>
-            <span className={`pill vm-power-pill ${powerClass}`}>
-              {powerLabelFor(view, supervisorAvailable)}
-            </span>
-          </span>
-          <span className="vm-item-meta">
-            {view.vm.osFamily === "windows" ? "Windows" : "Linux"} · {view.vm.cpuCount} 核 ·{" "}
-            {formatBytes(view.vm.memoryBytes)} · {formatBytes(view.vm.diskBytes)} 磁盘
-          </span>
-          <span className="vm-item-health">
-            <span className={`dot ${healthDotClass(health)}`} aria-hidden="true" />
-            客户机健康：{GUEST_HEALTH_LABELS[health]}
-            {!supervisorAvailable ? "（服务未连接）" : ""}
-          </span>
-          {view.currentTask ? (
-            <span className="vm-item-task truncate">当前任务：{view.currentTask.objective}</span>
-          ) : view.boundProjects.length > 0 ? (
-            <span className="vm-item-task truncate">
-              绑定项目：{view.boundProjects.map((project) => project.name).join("、")}
-            </span>
-          ) : null}
-        </span>
-        <ChevronRight className="vm-item-chevron" aria-hidden="true" />
       </button>
     );
   }
@@ -1976,7 +1974,15 @@ export function VmManager({
               }
             />
           )}
-          {items.map((view) => renderVmListItem(view))}
+          {items.map((view) => (
+            <VmListItem
+              key={view.vm.id}
+              view={view}
+              selected={view.vm.id === selectedVmId}
+              supervisorAvailable={supervisorAvailable}
+              onSelect={selectVm}
+            />
+          ))}
         </ScrollArea>
 
         {selectedView ? (
@@ -2672,6 +2678,100 @@ const SNAPSHOT_STATUS_LABELS: Record<VmSnapshotRecord["status"], string> = {
   available: "可用",
   failed: "失败",
 };
+
+interface VmListItemProps {
+  view: VmInstanceView;
+  selected: boolean;
+  supervisorAvailable: boolean;
+  onSelect(view: VmInstanceView): void;
+}
+
+function boundProjectSignature(view: VmInstanceView): string {
+  return view.boundProjects.map((project) => project.id + ":" + project.name).join("|");
+}
+
+/**
+ * Polling rebuilds every VmInstanceView object, so default shallow comparison
+ * would repaint the whole list. Compare only the fields this row renders.
+ */
+const VmListItem = memo(
+  function VmListItem({ view, selected, supervisorAvailable, onSelect }: VmListItemProps) {
+    const power = effectivePower(view);
+    const health = guestHealthFor(view, supervisorAvailable);
+    const powerClass = powerPillTone(power, supervisorAvailable);
+    return (
+      <button
+        type="button"
+        id={`vm-${view.vm.id}`}
+        className={selected ? "vm-item active" : "vm-item"}
+        aria-pressed={selected}
+        onClick={() => onSelect(view)}
+      >
+        <span className="vm-item-ic" aria-hidden="true">
+          <Server />
+        </span>
+        <span className="vm-item-main">
+          <span className="vm-item-top">
+            <strong className="truncate">{view.vm.name}</strong>
+            {view.runtime?.stale === true ? (
+              <span className="pill warn" title="虚拟机服务未能及时刷新该状态">
+                状态可能过期
+              </span>
+            ) : null}
+            <span className={`pill vm-power-pill ${powerClass}`}>
+              {powerLabelFor(view, supervisorAvailable)}
+            </span>
+          </span>
+          <span className="vm-item-meta">
+            {view.vm.osFamily === "windows" ? "Windows" : "Linux"} · {view.vm.cpuCount} 核 ·{" "}
+            {formatBytes(view.vm.memoryBytes)} · {formatBytes(view.vm.diskBytes)} 磁盘
+          </span>
+          <span className="vm-item-health">
+            <span className={`dot ${healthDotClass(health)}`} aria-hidden="true" />
+            客户机健康：{GUEST_HEALTH_LABELS[health]}
+            {!supervisorAvailable ? "（服务未连接）" : ""}
+          </span>
+          {view.currentTask ? (
+            <span className="vm-item-task truncate">当前任务：{view.currentTask.objective}</span>
+          ) : view.boundProjects.length > 0 ? (
+            <span className="vm-item-task truncate">
+              绑定项目：{view.boundProjects.map((project) => project.name).join("、")}
+            </span>
+          ) : null}
+        </span>
+        <ChevronRight className="vm-item-chevron" aria-hidden="true" />
+      </button>
+    );
+  },
+  (previous, next) => {
+    if (
+      previous.selected !== next.selected ||
+      previous.supervisorAvailable !== next.supervisorAvailable ||
+      previous.onSelect !== next.onSelect
+    ) {
+      return false;
+    }
+    const a = previous.view;
+    const b = next.view;
+    return (
+      a.vm.id === b.vm.id &&
+      a.vm.name === b.vm.name &&
+      a.runtime?.updatedAt === b.runtime?.updatedAt &&
+      a.vm.powerState === b.vm.powerState &&
+      a.vm.guestHealth === b.vm.guestHealth &&
+      a.vm.osFamily === b.vm.osFamily &&
+      a.vm.cpuCount === b.vm.cpuCount &&
+      a.vm.memoryBytes === b.vm.memoryBytes &&
+      a.vm.diskBytes === b.vm.diskBytes &&
+      a.runtime?.powerState === b.runtime?.powerState &&
+      a.runtime?.guestHealth === b.runtime?.guestHealth &&
+      a.runtime?.stale === b.runtime?.stale &&
+      a.currentTask?.id === b.currentTask?.id &&
+      a.currentTask?.objective === b.currentTask?.objective &&
+      boundProjectSignature(a) === boundProjectSignature(b)
+    );
+  },
+);
 
 function effectivePower(view: VmInstanceView): VmPowerState {
   return view.runtime?.powerState ?? view.vm.powerState;

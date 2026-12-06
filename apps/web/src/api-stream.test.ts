@@ -1,0 +1,126 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { api, subscribeTaskEvents, TASK_STREAM_DEBOUNCE_MS } from "./api";
+
+class FakeWebSocket {
+  static instances: FakeWebSocket[] = [];
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data?: unknown }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  constructor(readonly url: string) {
+    FakeWebSocket.instances.push(this);
+  }
+  close(): void {
+    this.onclose?.();
+  }
+  emit(payload: unknown): void {
+    this.onmessage?.({ data: JSON.stringify(payload) });
+  }
+}
+
+function latestSocket(): FakeWebSocket {
+  const socket = FakeWebSocket.instances.at(-1);
+  if (!socket) throw new Error("no socket");
+  return socket;
+}
+
+beforeEach(() => {
+  FakeWebSocket.instances = [];
+  vi.useFakeTimers();
+  vi.stubGlobal("WebSocket", FakeWebSocket);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+describe("task event stream", () => {
+  it("coalesces invalidations for one topic within the debounce window", () => {
+    const onTask = vi.fn();
+    const onVm = vi.fn();
+    const unsubscribeTask = subscribeTaskEvents(onTask, undefined, { topics: ["task"] });
+    const unsubscribeVm = subscribeTaskEvents(onVm, undefined, { topics: ["vm"] });
+    const socket = latestSocket();
+    socket.onopen?.();
+    // A reconnect always performs one full refresh for every listener.
+    expect(onTask).toHaveBeenCalledTimes(1);
+    expect(onVm).toHaveBeenCalledTimes(1);
+    onTask.mockClear();
+    onVm.mockClear();
+
+    socket.emit({ type: "invalidate", topic: "tasks" });
+    socket.emit({ type: "invalidate", topic: "tasks" });
+    expect(onTask).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(TASK_STREAM_DEBOUNCE_MS);
+    expect(onTask).toHaveBeenCalledTimes(1);
+    expect(onVm).not.toHaveBeenCalled();
+
+    unsubscribeTask();
+    unsubscribeVm();
+  });
+
+  it("notifies listeners without topic filters for every invalidation", () => {
+    const onAny = vi.fn();
+    const unsubscribe = subscribeTaskEvents(onAny);
+    const socket = latestSocket();
+    socket.onopen?.();
+    onAny.mockClear();
+
+    socket.emit({ type: "invalidate", topic: "notifications" });
+    vi.advanceTimersByTime(TASK_STREAM_DEBOUNCE_MS);
+    expect(onAny).toHaveBeenCalledTimes(1);
+
+    socket.emit({ type: "invalidate" });
+    vi.advanceTimersByTime(TASK_STREAM_DEBOUNCE_MS);
+    expect(onAny).toHaveBeenCalledTimes(2);
+
+    unsubscribe();
+  });
+
+  it("matches topic families and ignores unrelated topics", () => {
+    const onProject = vi.fn();
+    const unsubscribe = subscribeTaskEvents(onProject, undefined, { topics: ["project"] });
+    const socket = latestSocket();
+    socket.onopen?.();
+    onProject.mockClear();
+
+    socket.emit({ type: "invalidate", topic: "projects" });
+    vi.advanceTimersByTime(TASK_STREAM_DEBOUNCE_MS);
+    expect(onProject).toHaveBeenCalledTimes(1);
+
+    onProject.mockClear();
+    socket.emit({ type: "invalidate", topic: "images" });
+    vi.advanceTimersByTime(TASK_STREAM_DEBOUNCE_MS);
+    expect(onProject).not.toHaveBeenCalled();
+
+    unsubscribe();
+  });
+});
+
+describe("paged detail requests", () => {
+  it("sends trace paging parameters and encodes the task id", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      void input;
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const signal = new AbortController().signal;
+    await api.taskTrace("task 1", { limit: 200, offset: 400, signal });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/v1/tasks/task%201/trace?limit=200&offset=400");
+  });
+
+  it("sends event paging parameters for task detail", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      void input;
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const signal = new AbortController().signal;
+    await api.taskDetail("task 1", { eventLimit: 200, eventOffset: 50, signal });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "/api/v1/tasks/task%201?eventLimit=200&eventOffset=50",
+    );
+  });
+});

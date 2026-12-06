@@ -35,6 +35,11 @@ const (
 	defaultMaxUpdateBytes int64 = 128 << 20
 	defaultUpdateTimeout        = 2 * time.Minute
 	maxScreenshotPixels   int64 = 100_000_000
+
+	// desktopCallTimeout bounds one desktop inventory or capture call. A GDI
+	// or X11 call can wedge indefinitely; the host must still receive an error
+	// instead of waiting on a silent connection.
+	desktopCallTimeout = 10 * time.Second
 )
 
 func validScreenshotSize(width, height int) bool {
@@ -97,6 +102,7 @@ type Server struct {
 	verifyRoots              []string
 	workspaceRoots           []string
 	maxWorkspaceArchiveBytes int64
+	workspaceArchiveSem      chan struct{}
 	allowedClientNets        []*net.IPNet
 	configurationError       error
 	startedAt                time.Time
@@ -157,6 +163,7 @@ func NewServerWithOptions(options ServerOptions) *Server {
 		verifyRoots:              normalizeVerifyRoots(options.VerifyRoots),
 		workspaceRoots:           normalizeVerifyRoots(options.WorkspaceRoots),
 		maxWorkspaceArchiveBytes: maxWorkspaceArchiveBytes,
+		workspaceArchiveSem:      make(chan struct{}, 1),
 		allowedClientNets:        allowedNets,
 		configurationError:       allowedNetError,
 		startedAt:                now(),
@@ -353,7 +360,9 @@ func (s *Server) desktopInfo(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "no guest desktop driver")
 		return
 	}
-	info, err := s.desktop.Info(r.Context())
+	ctx, cancel := context.WithTimeout(r.Context(), desktopCallTimeout)
+	defer cancel()
+	info, err := s.desktop.Info(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "desktop_unavailable", err.Error())
 		return
@@ -366,7 +375,9 @@ func (s *Server) screenshot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "no guest desktop driver")
 		return
 	}
-	capture, err := s.desktop.Screenshot(r.Context())
+	ctx, cancel := context.WithTimeout(r.Context(), desktopCallTimeout)
+	defer cancel()
+	capture, err := s.desktop.Screenshot(ctx)
 	if err != nil {
 		if status, code := sessionBoundaryError(err); status != 0 {
 			writeError(w, status, code, err.Error())

@@ -293,6 +293,131 @@ describe("UpdateManager", () => {
     }
   });
 
+  it("keeps a verified download across a re-check and drops it when the manifest or file changes", async () => {
+    const directory = temporaryDirectory();
+    const installer = Buffer.from("verified-installer-bytes");
+    const sha256 = createHash("sha256").update(installer).digest("hex");
+    let manifestSha = sha256;
+    let failFeed = false;
+    const manager = new UpdateManager({
+      currentVersion: "0.1.0",
+      platform: "win32",
+      arch: "x64",
+      directory,
+      publicKey: testPublicKey,
+      feedUrl: () => "http://127.0.0.1:9/latest.json",
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith("/latest.json")) {
+          if (failFeed) throw new Error("network down");
+          return new Response(
+            signedManifest({
+              version: "0.2.0",
+              files: [
+                {
+                  platform: "win32",
+                  arch: "x64",
+                  url: "http://127.0.0.1:9/agent.exe",
+                  sha256: manifestSha,
+                  sizeBytes: installer.length,
+                },
+              ],
+            }),
+          );
+        }
+        return new Response(installer, {
+          headers: { "content-length": String(installer.length) },
+        });
+      },
+    });
+
+    expect((await manager.check()).state).toBe("available");
+    expect((await manager.download()).state).toBe("ready");
+    const ready = manager.getReady();
+    expect(ready).not.toBeNull();
+    expect(ready!.sizeBytes).toBe(installer.length);
+
+    // A re-check that still matches the signed manifest keeps the download.
+    const rechecked = await manager.check();
+    expect(rechecked.state).toBe("ready");
+    expect(rechecked.readyToInstall).toBe(true);
+    expect(manager.getReady()?.installerPath).toBe(ready!.installerPath);
+
+    // A failed re-check keeps the verified download installable.
+    failFeed = true;
+    const failed = await manager.check();
+    expect(failed.state).toBe("error");
+    expect(failed.readyToInstall).toBe(true);
+    expect(manager.getReady()?.installerPath).toBe(ready!.installerPath);
+    failFeed = false;
+
+    // A manifest that points at a different file invalidates the download.
+    manifestSha = "b".repeat(64);
+    const changed = await manager.check();
+    expect(changed.state).toBe("available");
+    expect(changed.readyToInstall).toBe(false);
+    expect(manager.getReady()).toBeNull();
+
+    // A missing file is not offered for installation either.
+    manifestSha = sha256;
+    expect((await manager.check()).state).toBe("available");
+    expect((await manager.download()).state).toBe("ready");
+    fs.rmSync(manager.getReady()!.installerPath);
+    const missing = await manager.check();
+    expect(missing.state).toBe("available");
+    expect(missing.readyToInstall).toBe(false);
+    expect(manager.getReady()).toBeNull();
+
+    // Neither is a file whose size no longer matches the verified download.
+    expect((await manager.download()).state).toBe("ready");
+    fs.writeFileSync(
+      manager.getReady()!.installerPath,
+      Buffer.concat([installer, Buffer.from("x")]),
+    );
+    const resized = await manager.check();
+    expect(resized.state).toBe("available");
+    expect(manager.getReady()).toBeNull();
+  });
+
+  it("aborts an oversized update manifest without buffering it", async () => {
+    const directory = temporaryDirectory();
+    const chunk = new Uint8Array(64 * 1024);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        // 320 KiB crosses the 256 KiB manifest budget.
+        for (let index = 0; index < 5; index += 1) controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+    const streaming = new UpdateManager({
+      currentVersion: "0.1.0",
+      platform: "linux",
+      arch: "x64",
+      directory,
+      publicKey: testPublicKey,
+      feedUrl: () => "http://127.0.0.1:9/latest.json",
+      fetchImpl: async () => new Response(stream, { status: 200 }),
+    });
+    const streamed = await streaming.check();
+    expect(streamed.state).toBe("error");
+    expect(streamed.error).toContain("过大");
+
+    const declared = new UpdateManager({
+      currentVersion: "0.1.0",
+      platform: "linux",
+      arch: "x64",
+      directory,
+      publicKey: testPublicKey,
+      feedUrl: () => "http://127.0.0.1:9/latest.json",
+      fetchImpl: async () =>
+        new Response("{}", { headers: { "content-length": String(1024 * 1024) } }),
+    });
+    const prechecked = await declared.check();
+    expect(prechecked.state).toBe("error");
+    expect(prechecked.error).toContain("过大");
+  });
+
   it("rejects unsigned manifests and refuses updates without a public key", async () => {
     const directory = temporaryDirectory();
     const unsigned = new UpdateManager({

@@ -1,98 +1,51 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import net, { type AddressInfo } from "node:net";
-import os from "node:os";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { smokeAuthHeaders } from "./smoke-auth.mjs";
+import {
+  controlPlaneEnv,
+  createApi,
+  createChecks,
+  createTemporaryRoot,
+  freePort,
+  repositoryRoot,
+  resolveResultPath,
+  startControlPlane as startControlPlaneProcess,
+  stopChild,
+  writeJsonFile,
+} from "./smoke-lib.mts";
 import type { ModelConfigurationView, RouterView, VmInstanceView } from "@agent-in-box/protocol";
 
 import { writeSmokeToken } from "./smoke-token.mjs";
-const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const temporary = await mkdtemp(path.join(os.tmpdir(), "agent-in-box-phase14-"));
+const repository = repositoryRoot();
+const temporary = await createTemporaryRoot("agent-in-box-phase14-");
 const configDirectory = path.join(temporary, "config");
 const children: ChildProcess[] = [];
-const checks: string[] = [];
+const { checks, passed } = createChecks({ variant: "strings" });
 const controlPlanePort = await freePort();
 const provisioningPort = await freePort();
 const provisioningSecret = Buffer.from("phase14-provisioning-secret-0123456789abcdef");
 const vmId = "phase14-linux-vm";
-
-function passed(message: string): void {
-  checks.push(message);
-  console.log(`PASS: ${message}`);
-}
-
-async function freePort(): Promise<number> {
-  const server = net.createServer();
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const port = (server.address() as AddressInfo).port;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return port;
-}
-
-async function stopChild(child: ChildProcess | undefined): Promise<void> {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const exited = once(child, "exit");
-  child.kill("SIGTERM");
-  const done = await Promise.race([
-    exited.then(() => true),
-    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 5000)),
-  ]);
-  if (!done && child.exitCode === null && child.signalCode === null) {
-    child.kill("SIGKILL");
-    await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 2000))]);
-  }
-}
-
-async function api<T>(route: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(`http://127.0.0.1:${controlPlanePort}${route}`, {
-    ...init,
-    signal: AbortSignal.timeout(15_000),
-    headers: {
-      accept: "application/json",
-      ...smokeAuthHeaders(configDirectory),
-      ...(init.body ? { "content-type": "application/json" } : {}),
-      ...init.headers,
-    },
-  });
-  const text = await response.text();
-  const payload = text ? JSON.parse(text) : null;
-  if (!response.ok) throw new Error(`${route} HTTP ${response.status}: ${text}`);
-  return payload as T;
-}
-
-async function waitForHealth(): Promise<void> {
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(`http://127.0.0.1:${controlPlanePort}/api/v1/health`, {
-        signal: AbortSignal.timeout(1000),
-      });
-      if (response.ok) return;
-    } catch {}
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  throw new Error("Control plane did not become healthy");
-}
+const api = createApi({
+  port: controlPlanePort,
+  headers: () => smokeAuthHeaders(configDirectory),
+  timeoutMs: 15_000,
+  errorBody: "text",
+});
 
 async function startControlPlane(): Promise<void> {
   await writeFile(path.join(temporary, "provisioning.key"), provisioningSecret, { mode: 0o600 });
-  const child = spawn(
-    process.execPath,
-    [path.join(repository, "services/control-plane/dist/main.js")],
-    {
-      cwd: repository,
-      env: {
-        ...process.env,
-        CONTROL_PLANE_HOST: "127.0.0.1",
-        CONTROL_PLANE_PORT: String(controlPlanePort),
-        AGENT_IN_BOX_DATA_ROOT: temporary,
-        AGENT_IN_BOX_CONFIG_DIR: configDirectory,
+  const child = await startControlPlaneProcess({
+    repository,
+    port: controlPlanePort,
+    env: controlPlaneEnv({
+      port: controlPlanePort,
+      dataRoot: temporary,
+      configDirectory,
+      extra: {
         AGENT_IN_BOX_PROVISIONING_PORT: String(provisioningPort),
         AGENT_IN_BOX_GUEST_RUNTIME_DIR: path.join(
           repository,
@@ -101,11 +54,10 @@ async function startControlPlane(): Promise<void> {
           "linux-amd64",
         ),
       },
-      stdio: ["ignore", "inherit", "inherit"],
-    },
-  );
+    }),
+    stdio: ["ignore", "inherit", "inherit"],
+  });
   children.push(child);
-  await waitForHealth();
 }
 
 try {
@@ -228,23 +180,20 @@ try {
   passed("Provisioning 完成后撤销 bootstrap 数据并更新 VM 状态");
 
   console.log(`Phase 14 smoke passed ${checks.length} checks.`);
-  const resultPath =
-    process.env.AGENT_IN_BOX_PHASE14_RESULT ??
-    path.join(repository, "tests", "phase14", "results", "latest-smoke.json");
-  await mkdir(path.dirname(resultPath), { recursive: true });
-  await writeFile(
+  const resultPath = resolveResultPath("AGENT_IN_BOX_PHASE14_RESULT", "phase14", {
+    fileName: "latest-smoke.json",
+    trim: false,
+  });
+  await writeJsonFile(
     resultPath,
-    JSON.stringify(
-      {
-        status: "success",
-        checks,
-        realQemu: false,
-        browserElectronUi: false,
-        finishedAt: new Date().toISOString(),
-      },
-      null,
-      2,
-    ),
+    {
+      status: "success",
+      checks,
+      realQemu: false,
+      browserElectronUi: false,
+      finishedAt: new Date().toISOString(),
+    },
+    { newline: false },
   );
 } finally {
   for (const child of children) await stopChild(child);

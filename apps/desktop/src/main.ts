@@ -57,6 +57,7 @@ import {
   restoreDatabase,
   restoreRollbackSnapshot,
 } from "./updates";
+import { pruneUpdateArtifacts } from "./update-artifacts";
 import { shouldHideWindowOnClose, shouldQuitWhenAllWindowsClosed } from "./window-behavior";
 
 const PORT = (() => {
@@ -867,6 +868,32 @@ function reconcilePendingUpdate(): void {
   }
 }
 
+/**
+ * Removes update artifacts that nothing references any more. Every path the
+ * rollback or pending-update config still references, and a downloaded
+ * installer that is ready to install, is kept.
+ */
+async function pruneUpdateArtifactsAtStartup(): Promise<void> {
+  const rollback = readRollback(paths.configPath);
+  const pending = readPendingUpdate(paths.configPath);
+  const ready = updateManager.getReady();
+  const { removed } = await pruneUpdateArtifacts({
+    directory: updatesDirectory,
+    referencedPaths: [
+      rollback?.resourcesBackupPath,
+      rollback?.databaseBackupPath,
+      rollback?.installerPath,
+      pending?.installerPath,
+      pending?.databaseBackupPath,
+      pending?.resourcesBackupPath,
+      ready?.installerPath,
+    ],
+  });
+  if (removed.length > 0) {
+    logger.info("已清理不再被引用的更新产物", { removed: removed.length });
+  }
+}
+
 const appIconPath = path.join(__dirname, "..", "static", "icon.png");
 
 function windowIcon(): Electron.NativeImage {
@@ -1034,6 +1061,10 @@ function reportFatal(message: string, error: unknown): void {
   }
 }
 
+const RENDER_CRASH_WINDOW_MS = 60_000;
+const RENDER_CRASH_LIMIT = 3;
+let renderCrashTimes: number[] = [];
+
 function installCrashDiagnostics(): void {
   process.on("uncaughtException", (error) => {
     reportFatal("主进程未捕获异常", error);
@@ -1047,14 +1078,28 @@ function installCrashDiagnostics(): void {
       exitCode: details.exitCode,
       url: contents.getURL(),
     });
-    if (details.reason !== "clean-exit" && app.isReady()) {
-      dialog.showErrorBox(
-        "界面进程异常退出",
-        `原因：${details.reason}\n日志：${paths.logDirectory}\n\n应用将尝试重新加载界面。`,
-      );
+    if (details.reason === "clean-exit" || !app.isReady()) {
+      return;
+    }
+    const now = Date.now();
+    renderCrashTimes = renderCrashTimes.filter((at) => now - at < RENDER_CRASH_WINDOW_MS);
+    renderCrashTimes.push(now);
+    if (renderCrashTimes.length > RENDER_CRASH_LIMIT) {
+      // A deterministic crash would otherwise loop between the error dialog and
+      // a reload of the same failing renderer. Show the static diagnostics page
+      // instead so the user can still reach the logs and settings.
+      logger.error("渲染进程连续崩溃，停止自动重载", { crashes: renderCrashTimes.length });
       if (!contents.isDestroyed()) {
-        contents.reload();
+        void contents.loadFile(errorPagePath());
       }
+      return;
+    }
+    dialog.showErrorBox(
+      "界面进程异常退出",
+      `原因：${details.reason}\n日志：${paths.logDirectory}\n\n应用将尝试重新加载界面。`,
+    );
+    if (!contents.isDestroyed()) {
+      contents.reload();
     }
   });
   app.on("child-process-gone", (_event, details) => {
@@ -1114,6 +1159,9 @@ async function bootstrap(): Promise<void> {
   app.setAppUserModelId("com.agentinbox.desktop");
   applySystemPreferences(currentPreferences());
   reconcilePendingUpdate();
+  void pruneUpdateArtifactsAtStartup().catch((error: unknown) => {
+    logger.warn("清理更新产物失败", { error: String(error) });
+  });
 
   session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => {
     callback(false);

@@ -64,8 +64,17 @@ export class TaskController {
   }
 
   @Get(":id")
-  detail(@Param("id") id: string): Promise<TaskDetail> {
-    return this.tasks.detail(id);
+  detail(
+    @Param("id") id: string,
+    @Query("eventLimit") eventLimit?: string,
+    @Query("eventOffset") eventOffset?: string,
+  ): Promise<TaskDetail> {
+    const limit = parseEventCount(eventLimit, "eventLimit");
+    const offset = parseEventCount(eventOffset, "eventOffset");
+    return this.tasks.detail(id, {
+      ...(limit !== undefined ? { eventLimit: limit } : {}),
+      ...(offset !== undefined ? { eventOffset: offset } : {}),
+    });
   }
 
   @Patch(":id/priority")
@@ -95,6 +104,15 @@ export class TaskController {
   ): Promise<TaskArtifactRecord> {
     return this.tasks.verifyArtifact(artifactId, id);
   }
+}
+
+function parseEventCount(raw: string | undefined, name: string): number | undefined {
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) {
+    throw new PersistenceError("bad_request", `${name} 必须是数字`);
+  }
+  return value;
 }
 
 function parseFilters(

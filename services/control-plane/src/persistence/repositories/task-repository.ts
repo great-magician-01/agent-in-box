@@ -29,6 +29,34 @@ export interface TaskUpdatePatch {
   errorMessage?: string | null;
 }
 
+/** SQLite's default bind-parameter limit is 999; stay well below it. */
+export const SQLITE_BIND_CHUNK_SIZE = 500;
+
+function chunkIds(ids: readonly string[]): string[][] {
+  const unique = [...new Set(ids)];
+  const chunks: string[][] = [];
+  for (let index = 0; index < unique.length; index += SQLITE_BIND_CHUNK_SIZE) {
+    chunks.push(unique.slice(index, index + SQLITE_BIND_CHUNK_SIZE));
+  }
+  return chunks;
+}
+
+function toTaskEventRecord(row: {
+  id: number;
+  task_id: string;
+  type: string;
+  payload_json: string;
+  created_at: string;
+}): TaskEventRecord {
+  return {
+    id: row.id,
+    taskId: row.task_id,
+    type: row.type,
+    payload: JSON.parse(row.payload_json) as unknown,
+    createdAt: row.created_at,
+  };
+}
+
 function encodeCursor(row: { created_at: string; id: string }): string {
   return Buffer.from(`${row.created_at}\u0000${row.id}`, "utf8").toString("base64url");
 }
@@ -202,13 +230,90 @@ export class TaskRepository {
       .where("task_id", "=", taskId)
       .orderBy("id", "asc")
       .execute();
-    return rows.map((row) => ({
-      id: row.id,
-      taskId: row.task_id,
-      type: row.type,
-      payload: JSON.parse(row.payload_json) as unknown,
-      createdAt: row.created_at,
-    }));
+    return rows.map(toTaskEventRecord);
+  }
+
+  /**
+   * Newest-first page of a task timeline, returned in ascending id order.
+   * `offset` skips the newest rows so callers can page further back in time.
+   */
+  async listEventPage(
+    taskId: string,
+    page: { limit: number; offset: number },
+    executor: DatabaseExecutor = this.db,
+  ): Promise<{ events: TaskEventRecord[]; hasMore: boolean }> {
+    const rows = await executor
+      .selectFrom("task_events")
+      .selectAll()
+      .where("task_id", "=", taskId)
+      .orderBy("id", "desc")
+      .limit(page.limit + 1)
+      .offset(page.offset)
+      .execute();
+    const hasMore = rows.length > page.limit;
+    return { events: rows.slice(0, page.limit).reverse().map(toTaskEventRecord), hasMore };
+  }
+
+  /**
+   * Minimal task routing context for notification/event fan-out. Rows are
+   * returned in the caller's order only when the caller dedupes; the map key
+   * is the task id.
+   */
+  async listTaskContexts(
+    taskIds: readonly string[],
+    executor: DatabaseExecutor = this.db,
+  ): Promise<Array<{ id: string; projectId: string; vmId: string }>> {
+    if (taskIds.length === 0) return [];
+    const contexts: Array<{ id: string; projectId: string; vmId: string }> = [];
+    for (const chunk of chunkIds(taskIds)) {
+      const rows = await executor
+        .selectFrom("tasks")
+        .select(["id", "project_id", "vm_id"])
+        .where("id", "in", chunk)
+        .execute();
+      for (const row of rows) {
+        contexts.push({ id: row.id, projectId: row.project_id, vmId: row.vm_id });
+      }
+    }
+    return contexts;
+  }
+
+  async listTaskStatuses(
+    taskIds: readonly string[],
+    executor: DatabaseExecutor = this.db,
+  ): Promise<Array<{ id: string; status: string }>> {
+    if (taskIds.length === 0) return [];
+    const rows: Array<{ id: string; status: string }> = [];
+    for (const chunk of chunkIds(taskIds)) {
+      rows.push(
+        ...(await executor
+          .selectFrom("tasks")
+          .select(["id", "status"])
+          .where("id", "in", chunk)
+          .execute()),
+      );
+    }
+    return rows;
+  }
+
+  async listQueuedForVms(
+    vmIds: readonly string[],
+    executor: DatabaseExecutor = this.db,
+  ): Promise<TaskRecord[]> {
+    if (vmIds.length === 0) return [];
+    const tasks: TaskRecord[] = [];
+    for (const chunk of chunkIds(vmIds)) {
+      const rows = await executor
+        .selectFrom("tasks")
+        .selectAll()
+        .where("vm_id", "in", chunk)
+        .where("status", "=", "queued")
+        .orderBy("created_at", "asc")
+        .orderBy("id", "asc")
+        .execute();
+      tasks.push(...rows.map(toTaskRecord));
+    }
+    return tasks;
   }
 
   async listDependencies(
@@ -230,11 +335,16 @@ export class TaskRepository {
     executor: DatabaseExecutor = this.db,
   ): Promise<Array<{ taskId: string; dependencyTaskId: string }>> {
     if (taskIds.length === 0) return [];
-    const rows = await executor
-      .selectFrom("task_dependencies")
-      .select(["task_id", "dependency_task_id"])
-      .where("task_id", "in", [...taskIds])
-      .execute();
+    const rows: Array<{ task_id: string; dependency_task_id: string }> = [];
+    for (const chunk of chunkIds(taskIds)) {
+      rows.push(
+        ...(await executor
+          .selectFrom("task_dependencies")
+          .select(["task_id", "dependency_task_id"])
+          .where("task_id", "in", chunk)
+          .execute()),
+      );
+    }
     return rows.map((row) => ({ taskId: row.task_id, dependencyTaskId: row.dependency_task_id }));
   }
 

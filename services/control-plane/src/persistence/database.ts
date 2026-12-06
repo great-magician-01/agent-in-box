@@ -6,6 +6,7 @@ import {
   SqliteDriver,
   type DatabaseConnection,
   type SqliteDialectConfig,
+  type TransactionSettings,
 } from "kysely";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
@@ -22,8 +23,17 @@ export interface OpenDatabaseOptions {
 // because the snapshot is already stale. Taking the write lock up front with
 // BEGIN IMMEDIATE lets busy_timeout serialize writers instead of aborting.
 class ImmediateSqliteDriver extends SqliteDriver {
-  override async beginTransaction(connection: DatabaseConnection): Promise<void> {
-    await connection.executeQuery(CompiledQuery.raw("begin immediate"));
+  override async beginTransaction(
+    connection: DatabaseConnection,
+    settings?: TransactionSettings,
+  ): Promise<void> {
+    // A read-only transaction must stay deferred so it takes a read snapshot
+    // instead of the write lock. Everything else keeps BEGIN IMMEDIATE.
+    // Both kinds run on the one Kysely instance, whose connection mutex keeps
+    // a read transaction and a write transaction from ever overlapping on
+    // this single SQLite connection.
+    const sql = settings?.accessMode === "read only" ? "begin deferred" : "begin immediate";
+    await connection.executeQuery(CompiledQuery.raw(sql));
   }
 }
 
@@ -42,6 +52,13 @@ class ImmediateSqliteDialect extends SqliteDialect {
 
 export class AppDatabase {
   readonly sqlite: BetterSqlite3.Database;
+  /**
+   * The single Kysely instance for this database. Read-only snapshots use
+   * `db.transaction().setAccessMode("read only")`, which the driver starts as
+   * a deferred transaction; never open a second Kysely instance over this
+   * connection, because two instances do not share the connection mutex and
+   * their transactions would nest on one SQLite connection.
+   */
   readonly db: Kysely<DatabaseSchema>;
   readonly filename: string;
 

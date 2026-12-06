@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { OutboxRepository } from "../persistence/repositories/outbox-repository";
 import { CatalogRepository } from "../persistence/repositories/catalog-repository";
 import { TaskRepository } from "../persistence/repositories/task-repository";
+import { WorkerRepository } from "../persistence/repositories/worker-repository";
 import { TaskService } from "../persistence/services/task-service";
 import { createTestContext, type TestContext } from "../persistence/testing/fixtures";
 import { ProjectService } from "./project.service";
@@ -244,5 +245,62 @@ describe("ProjectService", () => {
     );
     const outbox = await ctx.app.db.selectFrom("outbox").selectAll().execute();
     expect(outbox.some((row) => row.topic === "project.changed")).toBe(true);
+  });
+
+  it("lists projects with batched queries that match the per-project view", async () => {
+    const tasks = new TaskService(
+      ctx.app.db,
+      new TaskRepository(ctx.app.db),
+      new OutboxRepository(ctx.app.db),
+    );
+    const workers = new WorkerRepository(ctx.app.db);
+    const second = await projects.create({ name: "Batched second project" });
+    await projects.bind(second.project.id, {
+      vmId: ctx.vmId,
+      guestWorkspacePath: "/home/worker/batched",
+    });
+    await workers.createWorker({
+      projectId: ctx.projectId,
+      vmId: ctx.vmId,
+      conversationId: ctx.conversationId,
+      engineType: "pi",
+      engineVersion: "1.5.1",
+      capabilitySet: [],
+    });
+    await tasks.create({
+      projectId: ctx.projectId,
+      vmId: ctx.vmId,
+      originConversationId: ctx.conversationId,
+      objective: "active project list task",
+      idempotencyKey: "project-list-active",
+    });
+    await tasks.create({
+      projectId: second.project.id,
+      vmId: ctx.vmId,
+      objective: "active second project task",
+      idempotencyKey: "project-list-second",
+    });
+
+    const listed = await projects.list(true);
+    const expected = await ctx.app.db.selectFrom("projects").select("id").execute();
+    expect(listed).toHaveLength(expected.length);
+    for (const view of listed) {
+      const detail = await projects.get(view.project.id);
+      expect(view).toEqual({
+        project: detail.project,
+        bindings: detail.bindings,
+        conversationCount: detail.conversationCount,
+        activeTaskCount: detail.activeTaskCount,
+        activeWorkerCount: detail.activeWorkerCount,
+      });
+    }
+    const secondView = listed.find((view) => view.project.id === second.project.id);
+    expect(secondView?.activeTaskCount).toBe(1);
+    expect(secondView?.bindings[0]?.sharedActiveTaskCount).toBe(2);
+    expect(secondView?.bindings[0]?.queueDepth).toBe(1);
+
+    const active = await projects.list();
+    expect(active.length).toBeGreaterThan(0);
+    expect(active.every((view) => view.project.archivedAt === null)).toBe(true);
   });
 });

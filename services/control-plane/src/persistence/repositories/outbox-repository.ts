@@ -85,6 +85,20 @@ export class OutboxRepository {
     return Number(result.numDeletedRows ?? 0);
   }
 
+  /**
+   * Drops dead-letter rows: unpublished messages that exhausted their retries
+   * before `before`. Published history is pruned separately.
+   */
+  async pruneFailed(before: string, executor: DatabaseExecutor = this.db): Promise<number> {
+    const result = await executor
+      .deleteFrom("outbox")
+      .where("published_at", "is", null)
+      .where("attempts", ">=", 5)
+      .where("created_at", "<", before)
+      .executeTakeFirst();
+    return Number(result.numDeletedRows ?? 0);
+  }
+
   async markPublished(
     ids: readonly number[],
     publishedAt: string,

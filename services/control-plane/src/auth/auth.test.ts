@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { sql } from "kysely";
 import { createTestContext, type TestContext } from "../persistence/testing/fixtures";
 import { PersistenceError } from "../persistence/errors";
 import {
@@ -74,6 +75,32 @@ describe("AuthService", () => {
     await expect(auth.login({ accessKey: "wrong-key-value" })).rejects.toMatchObject({
       code: "unauthorized",
     });
+  });
+
+  it("writes last_seen_at at most once per minute per session", async () => {
+    const login = await auth.login({ accessKey: readKey() });
+    const cookie = sessionCookieHeader({ token: login.token, maxAgeSeconds: 3600 });
+    await sql`
+      create table if not exists auth_seen_probe (id integer primary key, count integer not null)
+    `.execute(ctx.app.db);
+    await sql`insert or replace into auth_seen_probe (id, count) values (1, 0)`.execute(ctx.app.db);
+    await sql`
+      create trigger if not exists auth_seen_probe_trigger after update on auth_sessions
+      begin
+        update auth_seen_probe set count = count + 1 where id = 1;
+      end
+    `.execute(ctx.app.db);
+    const updates = async (): Promise<number> => {
+      const result = await sql<{ count: number }>`
+        select count from auth_seen_probe where id = 1
+      `.execute(ctx.app.db);
+      return Number(result.rows[0]?.count ?? -1);
+    };
+
+    for (let index = 0; index < 4; index += 1) {
+      await expect(auth.authenticateRequest({ cookie })).resolves.not.toBeNull();
+    }
+    expect(await updates()).toBe(1);
   });
 
   it("accepts the access key as a Bearer credential without CSRF state", async () => {

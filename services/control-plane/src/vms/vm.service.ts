@@ -63,6 +63,12 @@ export class VmService {
   private readonly guestFetch: typeof fetch;
   private readonly guestTimeoutMs: number;
   private readonly logger = new Logger(VmService.name);
+  /**
+   * A single in-flight supervisor list call. Opening one QMP connection per VM
+   * is expensive and several panels poll the same list at once; concurrent
+   * callers share this promise and it is dropped the moment it settles.
+   */
+  private supervisorListInFlight: Promise<SupervisorVmState[]> | null = null;
 
   constructor(
     private readonly database: DatabaseService,
@@ -90,7 +96,7 @@ export class VmService {
     let states = new Map<string, SupervisorVmState>();
     let availability: SupervisorAvailability = { available: true, message: null };
     try {
-      states = new Map((await this.supervisor.list()).map((state) => [state.id, state]));
+      states = new Map((await this.supervisorStates()).map((state) => [state.id, state]));
     } catch (error) {
       availability = {
         available: false,
@@ -112,6 +118,16 @@ export class VmService {
             "Supervisor 中缺少 VM 元数据",
             revision,
           );
+        } else if (runtime.stale === true) {
+          // The supervisor could not refresh and returned its last persisted
+          // view. It must not be persisted as a new observation; the database
+          // row stays authoritative and only shapes this response.
+          runtime = {
+            ...runtime,
+            powerState: row.power_state as VmPowerState,
+            guestHealth: row.guest_health as GuestHealthState,
+          };
+          if (!this.isCurrent(row.id, revision)) runtime = null;
         } else {
           runtime = await this.withGuestHealth(runtime);
           await this.persistState(
@@ -447,6 +463,16 @@ export class VmService {
   /** Monotonic per-VM request ordering for late supervisor responses. */
   private readonly revisions = new Map<string, number>();
 
+  /** Joins the in-flight supervisor list call instead of starting a new one. */
+  private supervisorStates(): Promise<SupervisorVmState[]> {
+    if (this.supervisorListInFlight) return this.supervisorListInFlight;
+    const pending = this.supervisor.list().finally(() => {
+      if (this.supervisorListInFlight === pending) this.supervisorListInFlight = null;
+    });
+    this.supervisorListInFlight = pending;
+    return pending;
+  }
+
   private nextRevision(id: string): number {
     const next = (this.revisions.get(id) ?? 0) + 1;
     this.revisions.set(id, next);
@@ -498,16 +524,24 @@ export class VmService {
     }
     const now = nowIso();
     const changed = current.power_state !== powerState;
+    const nextLastStartedAt =
+      powerState === "running" && current.power_state !== "running" ? now : current.last_started_at;
+    // The UI polls every couple of seconds; an unchanged observation must not
+    // rewrite the row (or open a transaction) at all.
+    if (
+      current.power_state === powerState &&
+      current.guest_health === guestHealth &&
+      current.last_started_at === nextLastStartedAt
+    ) {
+      return;
+    }
     await this.db.transaction().execute(async (trx) => {
       await trx
         .updateTable("vm_instances")
         .set({
           power_state: powerState,
           guest_health: guestHealth,
-          last_started_at:
-            powerState === "running" && current.power_state !== "running"
-              ? now
-              : current.last_started_at,
+          last_started_at: nextLastStartedAt,
         })
         .where("id", "=", id)
         .execute();

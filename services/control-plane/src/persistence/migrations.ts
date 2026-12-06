@@ -1945,6 +1945,50 @@ const migrations: Record<string, MigrationDefinition> = {
       await db.schema.alterTable("router_sessions").dropColumn("active_turn_id").execute();
     },
   },
+  "019_conversation_message_idempotency": {
+    async up(db: Kysely<DatabaseSchema>): Promise<void> {
+      // Replayed Worker prompts must not duplicate chat history. SQLite treats
+      // NULLs as distinct in a unique index, so rows written before this
+      // migration (and non-idempotent appends) are unaffected.
+      await db.schema
+        .alterTable("conversation_messages")
+        .addColumn("idempotency_key", "text")
+        .execute();
+      await sql`
+        create unique index if not exists conversation_messages_idempotency_key_unique
+        on conversation_messages(idempotency_key)
+      `.execute(db);
+    },
+
+    async down(db: Kysely<DatabaseSchema>): Promise<void> {
+      await sql`drop index if exists conversation_messages_idempotency_key_unique`.execute(db);
+      await db.schema.alterTable("conversation_messages").dropColumn("idempotency_key").execute();
+    },
+  },
+  "020_control_plane_query_indexes": {
+    async up(db: Kysely<DatabaseSchema>): Promise<void> {
+      // Covers project conversation lookups, per-task message/trace reads and
+      // pending approval scans without changing row semantics.
+      await sql`
+        create index if not exists conversations_project_last_message_idx
+        on conversations(project_id, last_message_at)
+      `.execute(db);
+      await sql`
+        create index if not exists conversation_messages_task_role_idx
+        on conversation_messages(task_id, role)
+      `.execute(db);
+      await sql`
+        create index if not exists cua_approvals_task_status_idx
+        on cua_approvals(task_id, status)
+      `.execute(db);
+    },
+
+    async down(db: Kysely<DatabaseSchema>): Promise<void> {
+      await sql`drop index if exists cua_approvals_task_status_idx`.execute(db);
+      await sql`drop index if exists conversation_messages_task_role_idx`.execute(db);
+      await sql`drop index if exists conversations_project_last_message_idx`.execute(db);
+    },
+  },
 };
 
 /** Migration ids in the order the runner applies them. */

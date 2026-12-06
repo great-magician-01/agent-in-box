@@ -12,6 +12,7 @@ import {
 } from "./cua.controller";
 import { CuaExecutionService } from "./cua-execution.service";
 import { CuaPolicyService } from "./cua-policy.service";
+import { CuaRetentionService } from "./cua-retention.service";
 import { CuaTokenService } from "./cua-token.service";
 
 @Module({
@@ -28,6 +29,7 @@ import { CuaTokenService } from "./cua-token.service";
     CuaTokenService,
     CuaExecutionService,
     CuaBrokerService,
+    CuaRetentionService,
   ],
   exports: [
     CuaPolicyService,

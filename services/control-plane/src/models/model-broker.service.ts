@@ -15,6 +15,7 @@ import type { ModelRequestRecord, ModelRequestUsage } from "@agent-in-box/protoc
 import { PersistenceError } from "../persistence/errors";
 import type { DatabaseSchema } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
+import { retentionCutoff, TERMINAL_TASK_STATUSES } from "../persistence/retention";
 import { KYSELY } from "../persistence/tokens";
 import { assertSafeOutboundUrl, fetchSafeOutbound } from "../security/outbound";
 import type { ModelCredentialProvider } from "./credential-provider";
@@ -35,6 +36,12 @@ export interface ModelBrokerOptions {
   maxBodyBytes?: number;
   requestTimeoutMs?: number;
   maxAttempts?: number;
+  /** Global in-flight request cap, independent of the per-token cap. */
+  maxConcurrentRequests?: number;
+  /** Global in-flight request-body bytes cap. */
+  maxInFlightBytes?: number;
+  /** Retention window for completed model_requests rows. */
+  retentionIntervalMs?: number;
 }
 
 interface RequestState {
@@ -59,6 +66,12 @@ export class ModelBrokerService implements OnModuleInit, OnModuleDestroy {
   private readonly maxBodyBytes: number;
   private readonly requestTimeoutMs: number;
   private readonly maxAttempts: number;
+  private readonly maxConcurrentRequests: number;
+  private readonly maxInFlightBytes: number;
+  private readonly retentionIntervalMs: number;
+  private inFlightRequests = 0;
+  private inFlightBytes = 0;
+  private retentionTimer: NodeJS.Timeout | null = null;
   private listening = false;
 
   constructor(
@@ -78,6 +91,9 @@ export class ModelBrokerService implements OnModuleInit, OnModuleDestroy {
     this.maxBodyBytes = options.maxBodyBytes ?? 32 * 1024 * 1024;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 180_000;
     this.maxAttempts = Math.max(1, Math.min(3, options.maxAttempts ?? 2));
+    this.maxConcurrentRequests = Math.max(1, options.maxConcurrentRequests ?? 8);
+    this.maxInFlightBytes = Math.max(1, options.maxInFlightBytes ?? 256 * 1024 * 1024);
+    this.retentionIntervalMs = Math.max(60_000, options.retentionIntervalMs ?? 60 * 60_000);
     this.server = createServer((request, response) => {
       void this.handle(request, response).catch(async (error: unknown) => {
         await this.writeUnhandledError(response, error);
@@ -101,9 +117,39 @@ export class ModelBrokerService implements OnModuleInit, OnModuleDestroy {
       });
     });
     this.listening = true;
+    this.retentionTimer = setInterval(() => void this.pruneOldRequests(), this.retentionIntervalMs);
+    this.retentionTimer.unref();
+  }
+
+  /**
+   * model_requests only records broker telemetry. Terminal rows older than the
+   * shared retention window are pruned; rows bound to a live task stay because
+   * the task is then not terminal.
+   */
+  async pruneOldRequests(now: Date = new Date()): Promise<number> {
+    const cutoff = retentionCutoff(now);
+    const result = await this.db
+      .deleteFrom("model_requests")
+      .where("created_at", "<", cutoff)
+      .where((expression) =>
+        expression.or([
+          expression("task_id", "is", null),
+          expression.exists(
+            expression
+              .selectFrom("tasks")
+              .select("tasks.id")
+              .whereRef("tasks.id", "=", "model_requests.task_id")
+              .where("tasks.status", "in", [...TERMINAL_TASK_STATUSES]),
+          ),
+        ]),
+      )
+      .executeTakeFirst();
+    return Number(result.numDeletedRows ?? 0);
   }
 
   async onModuleDestroy(): Promise<void> {
+    if (this.retentionTimer) clearInterval(this.retentionTimer);
+    this.retentionTimer = null;
     for (const controller of this.activeControllers) controller.abort();
     for (const socket of this.sockets) socket.destroy();
     if (this.listening) {
@@ -172,10 +218,36 @@ export class ModelBrokerService implements OnModuleInit, OnModuleDestroy {
       this.json(response, 429, errorBody("rate_limited", "该 Worker 的并发模型请求已达上限"));
       return;
     }
+    if (this.inFlightRequests >= this.maxConcurrentRequests) {
+      this.json(
+        response,
+        503,
+        errorBody("broker_overloaded", "Model Broker 同时处理的请求已达上限，请稍后重试"),
+      );
+      return;
+    }
     this.activeByToken.set(token.id, active);
+    this.inFlightRequests += 1;
+    let reservedBytes = 0;
     try {
-      await this.proxy(token, endpoint, request, response);
+      // The body is already bounded by maxBodyBytes. Buffering it once here lets
+      // the in-flight byte budget use the exact size instead of the header,
+      // which a client can understate.
+      const body = await readRequest(request, this.maxBodyBytes);
+      if (this.inFlightBytes + body.byteLength > this.maxInFlightBytes) {
+        this.json(
+          response,
+          503,
+          errorBody("broker_overloaded", "Model Broker 在途请求体已达上限，请稍后重试"),
+        );
+        return;
+      }
+      reservedBytes = body.byteLength;
+      this.inFlightBytes += reservedBytes;
+      await this.proxy(token, endpoint, request, response, body);
     } finally {
+      this.inFlightRequests = Math.max(0, this.inFlightRequests - 1);
+      this.inFlightBytes = Math.max(0, this.inFlightBytes - reservedBytes);
       const remaining = Math.max(0, (this.activeByToken.get(token.id) ?? 1) - 1);
       if (remaining === 0) this.activeByToken.delete(token.id);
       else this.activeByToken.set(token.id, remaining);
@@ -187,8 +259,8 @@ export class ModelBrokerService implements OnModuleInit, OnModuleDestroy {
     endpoint: "chat/completions" | "messages",
     request: IncomingMessage,
     response: ServerResponse,
+    body: Buffer,
   ): Promise<void> {
-    const body = await readRequest(request, this.maxBodyBytes);
     const parsed = JSON.parse(body.toString("utf8")) as Record<string, unknown>;
     if (parsed.model !== token.model) {
       throw new PersistenceError("forbidden", "请求模型不在该短期令牌的允许范围内");
@@ -268,7 +340,9 @@ export class ModelBrokerService implements OnModuleInit, OnModuleDestroy {
           upstream = await this.fetchImpl(`${provider.baseUrl}/${endpoint}`, {
             method: "POST",
             headers,
-            body: new Uint8Array(body),
+            // The Buffer is already a Uint8Array; undici accepts it as-is, so
+            // the 32 MiB body is never copied into a second Uint8Array.
+            body: body as unknown as BodyInit,
             redirect: "error",
             signal: controller.signal,
           });

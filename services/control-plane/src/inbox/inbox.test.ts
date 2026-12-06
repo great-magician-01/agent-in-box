@@ -69,6 +69,40 @@ describe("InboxService", () => {
     });
   });
 
+  it("hides a file before unlinking it and retries a failed unlink", async () => {
+    const record = await upload("locked.txt", "kept");
+    const storedPath = path.join(directory, `${record.id}-locked.txt`);
+    fs.rmSync(storedPath, { force: true });
+    fs.mkdirSync(storedPath);
+    fs.writeFileSync(path.join(storedPath, "child.txt"), "still here");
+
+    const removed = await inbox.remove(record.id);
+    expect(removed.id).toBe(record.id);
+    expect(await inbox.list()).toHaveLength(0);
+    const softDeleted = await ctx.app.db
+      .selectFrom("inbox_files")
+      .select(["id", "deleted_at"])
+      .where("id", "=", record.id)
+      .executeTakeFirst();
+    expect(softDeleted?.deleted_at).not.toBeNull();
+
+    fs.rmSync(storedPath, { recursive: true, force: true });
+    await ctx.app.db
+      .updateTable("inbox_files")
+      .set({ deleted_at: "2020-01-01T00:00:00.000Z" })
+      .where("id", "=", record.id)
+      .execute();
+    const purged = await inbox.purgeDeleted();
+    expect(purged.rowsRemoved).toBe(1);
+    expect(
+      await ctx.app.db
+        .selectFrom("inbox_files")
+        .select("id")
+        .where("id", "=", record.id)
+        .executeTakeFirst(),
+    ).toBeUndefined();
+  });
+
   it("never allows traversal outside the inbox directory", async () => {
     const record = await upload("../../etc/passwd", "safe");
     expect(record.originalName).toBe("passwd");

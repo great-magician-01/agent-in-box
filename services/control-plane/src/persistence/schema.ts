@@ -245,6 +245,8 @@ export interface ConversationMessagesTable {
   mode: string;
   content: string;
   created_at: string;
+  /** Deduplicates replayed appends; NULL rows never conflict. */
+  idempotency_key: string | null;
 }
 
 export interface ProjectPoliciesTable {

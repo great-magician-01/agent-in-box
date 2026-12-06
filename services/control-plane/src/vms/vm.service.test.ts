@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SupervisorVmState, VmPowerState } from "@agent-in-box/protocol";
+import { sql } from "kysely";
 import { storageLayout } from "@agent-in-box/config";
 import { ImageService } from "../images/image.service";
 import { AppDatabase } from "../persistence/database";
@@ -163,6 +164,90 @@ describe("VmService", () => {
       diskGb: resources.diskGb ?? 20,
     });
   }
+
+  it("shares one in-flight supervisor list call between concurrent requests", async () => {
+    await createVm();
+    const list = vi.mocked(supervisor.list);
+    list.mockClear();
+    const original = list.getMockImplementation();
+    if (!original) throw new Error("supervisor.list mock is missing");
+    let release: (() => void) | null = null;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    list.mockImplementationOnce(async () => {
+      await gate;
+      return original();
+    });
+
+    const first = service.list();
+    const second = service.list();
+    // Let both requests reach the supervisor call while it is still in flight.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release!();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+
+    // Both panels joined the same in-flight call; the follow-up request starts
+    // a fresh one because the promise is dropped as soon as it settles.
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(firstResult.items).toHaveLength(1);
+    expect(secondResult.items).toHaveLength(1);
+    expect(firstResult.supervisor.available).toBe(true);
+    await service.list();
+    expect(list).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not update vm_instances when a poll observes the same state twice", async () => {
+    await createVm();
+    await sql`
+      create table if not exists vm_update_probe (id integer primary key, count integer not null)
+    `.execute(app.db);
+    await sql`insert or replace into vm_update_probe (id, count) values (1, 0)`.execute(app.db);
+    await sql`
+      create trigger if not exists vm_update_probe_trigger after update on vm_instances
+      begin
+        update vm_update_probe set count = count + 1 where id = 1;
+      end
+    `.execute(app.db);
+    const updates = async (): Promise<number> => {
+      const result = await sql<{ count: number }>`
+        select count from vm_update_probe where id = 1
+      `.execute(app.db);
+      return Number(result.rows[0]?.count ?? -1);
+    };
+
+    await service.list();
+    const afterFirst = await updates();
+    await service.list();
+    const afterSecond = await updates();
+
+    // Same power state and guest health: the second poll must be read-only.
+    expect(afterSecond).toBe(afterFirst);
+  });
+
+  it("keeps the persisted state when the supervisor returns a stale entry", async () => {
+    const created = await createVm();
+    const id = created.vm.id;
+    await app.db
+      .updateTable("vm_instances")
+      .set({ power_state: "running", guest_health: "healthy" })
+      .where("id", "=", id)
+      .execute();
+    const stale = states.get(id);
+    if (!stale) throw new Error("supervisor state missing");
+    // The Go side could not refresh and returned its last persisted view.
+    states.set(id, { ...stale, powerState: "stopped", guestHealth: "unknown", stale: true });
+
+    const listed = await service.list();
+    expect(listed.items[0]?.vm.powerState).toBe("running");
+    expect(listed.items[0]?.vm.guestHealth).toBe("healthy");
+    const row = await app.db
+      .selectFrom("vm_instances")
+      .select(["power_state", "guest_health"])
+      .where("id", "=", id)
+      .executeTakeFirst();
+    expect(row).toMatchObject({ power_state: "running", guest_health: "healthy" });
+  });
 
   it("creates independent stopped overlays from an Available Linux image", async () => {
     const first = await createVm();

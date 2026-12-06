@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { Inject, Injectable, type OnModuleInit } from "@nestjs/common";
+import { Inject, Injectable, type OnModuleDestroy, type OnModuleInit } from "@nestjs/common";
 import type { Kysely } from "kysely";
 import type { LocalAuthSessionView, LocalAuthUser, LocalUserRole } from "@agent-in-box/protocol";
 import { KYSELY } from "../persistence/tokens";
@@ -18,6 +18,11 @@ const SESSION_TOKEN_BYTES = 32;
 const MAX_LOGIN_FAILURES = 5;
 const LOGIN_BLOCK_MS = 30_000;
 const MAX_LABEL_LENGTH = 80;
+/** Authentication writes last_seen_at at most once per minute per session. */
+const LAST_SEEN_WRITE_INTERVAL_MS = 60_000;
+/** Local admin rows change rarely; a short cache removes one read per request. */
+const LOCAL_USER_CACHE_TTL_MS = 15_000;
+const SESSION_PURGE_INTERVAL_MS = 60 * 60_000;
 
 export interface AuthOptions {
   accessKeyPath: string;
@@ -106,11 +111,16 @@ export function clearedSessionCookieHeader(): string {
 }
 
 @Injectable()
-export class AuthService implements OnModuleInit {
+export class AuthService implements OnModuleInit, OnModuleDestroy {
   private readonly sessionTtlMs: number;
   private readonly now: () => Date;
   private readonly randomBytes: (size: number) => Buffer;
   private readonly loginFailures = new Map<string, { count: number; blockedUntil: number }>();
+  /** In-memory last_seen_at write times keyed by session id. */
+  private readonly lastSeenWrites = new Map<string, number>();
+  private cachedUser: { user: LocalAuthUser; expiresAt: number } | null = null;
+  private purgeTimer: NodeJS.Timeout | null = null;
+  private readonly sessionRevokers = new Set<(sessionId: string) => void>();
 
   constructor(
     @Inject(KYSELY) private readonly db: Kysely<DatabaseSchema>,
@@ -124,6 +134,41 @@ export class AuthService implements OnModuleInit {
   async onModuleInit(): Promise<void> {
     this.ensureAccessKey();
     await this.purgeExpiredSessions();
+    this.purgeTimer = setInterval(() => {
+      void this.purgeExpiredSessions().catch(() => 0);
+    }, SESSION_PURGE_INTERVAL_MS);
+    this.purgeTimer.unref();
+  }
+
+  onModuleDestroy(): void {
+    if (this.purgeTimer) clearInterval(this.purgeTimer);
+    this.purgeTimer = null;
+  }
+
+  /**
+   * Registers a listener called when a session stops being valid (logout or key
+   * rotation) so long-lived connections can be closed. Returning a function
+   * unsubscribes. A callback keeps AuthService free of an EventsService import.
+   */
+  onSessionRevoked(listener: (sessionId: string) => void): () => void {
+    this.sessionRevokers.add(listener);
+    return () => this.sessionRevokers.delete(listener);
+  }
+
+  private notifySessionRevoked(sessionId: string): void {
+    this.lastSeenWrites.delete(sessionId);
+    for (const listener of [...this.sessionRevokers]) {
+      try {
+        listener(sessionId);
+      } catch {
+        // A broken listener must not fail the logout itself.
+      }
+    }
+  }
+
+  /** Drops the cached local admin row after a user mutation. */
+  invalidateUserCache(): void {
+    this.cachedUser = null;
   }
 
   accessKeyPath(): string {
@@ -155,8 +200,16 @@ export class AuthService implements OnModuleInit {
     if (keepSessionId && keepSessionId !== "access-key") {
       query = query.where("id", "!=", keepSessionId);
     }
+    // Collect the doomed ids before deleting: they are needed to close the
+    // matching event streams, which a row count alone cannot tell us.
+    const doomed = await (keepSessionId && keepSessionId !== "access-key"
+      ? this.db.selectFrom("auth_sessions").select("id").where("id", "!=", keepSessionId).execute()
+      : this.db.selectFrom("auth_sessions").select("id").execute());
     const result = await query.executeTakeFirst();
-    return { rotatedAt, revokedSessions: Number(result.numDeletedRows ?? 0) };
+    const revoked = Number(result.numDeletedRows ?? 0);
+    for (const row of doomed) this.notifySessionRevoked(row.id);
+    if (revoked > 0) this.invalidateUserCache();
+    return { rotatedAt, revokedSessions: revoked };
   }
 
   async login(input: {
@@ -254,13 +307,20 @@ export class AuthService implements OnModuleInit {
     const now = this.now();
     if (row.expires_at <= now.toISOString()) {
       await this.db.deleteFrom("auth_sessions").where("id", "=", id).execute();
+      this.lastSeenWrites.delete(id);
       return null;
     }
-    await this.db
-      .updateTable("auth_sessions")
-      .set({ last_seen_at: now.toISOString() })
-      .where("id", "=", id)
-      .execute();
+    // Every authenticated request used to write this row; one write per minute
+    // per session is enough for "last seen" and removes the read amplification.
+    const lastWrite = this.lastSeenWrites.get(id) ?? 0;
+    if (now.getTime() - lastWrite >= LAST_SEEN_WRITE_INTERVAL_MS) {
+      this.lastSeenWrites.set(id, now.getTime());
+      await this.db
+        .updateTable("auth_sessions")
+        .set({ last_seen_at: now.toISOString() })
+        .where("id", "=", id)
+        .execute();
+    }
     return {
       id,
       user: await this.resolveUser(),
@@ -289,6 +349,7 @@ export class AuthService implements OnModuleInit {
       return;
     }
     await this.db.deleteFrom("auth_sessions").where("id", "=", sessionId).execute();
+    this.notifySessionRevoked(sessionId);
   }
 
   async purgeExpiredSessions(): Promise<number> {
@@ -349,19 +410,25 @@ export class AuthService implements OnModuleInit {
   }
 
   private async resolveUser(): Promise<LocalAuthUser> {
+    const now = this.now().getTime();
+    if (this.cachedUser && this.cachedUser.expiresAt > now) {
+      return this.cachedUser.user;
+    }
     const row = await this.db
       .selectFrom("local_users")
       .selectAll()
       .where("role", "=", "admin")
       .orderBy("created_at", "asc")
       .executeTakeFirst();
-    return row
+    const user: LocalAuthUser = row
       ? {
           id: row.id,
           displayName: row.display_name,
           role: row.role as LocalUserRole,
         }
       : { id: "local-admin", displayName: "本机管理员", role: "admin" };
+    this.cachedUser = { user, expiresAt: now + LOCAL_USER_CACHE_TTL_MS };
+    return user;
   }
 
   private isBlocked(source: string): boolean {

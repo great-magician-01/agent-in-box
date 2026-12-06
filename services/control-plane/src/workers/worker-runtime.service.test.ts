@@ -1,5 +1,5 @@
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   WorkerEngineEvent,
   WorkerInput,
@@ -386,6 +386,101 @@ describe("WorkerRuntimeService", () => {
       .where("task_id", "=", prompted.taskId)
       .executeTakeFirst();
     expect(execution).toMatchObject({ worker_id: created.worker.id, requires_observation: 1 });
+  });
+
+  it("does not write the Worker row while the VM queue is empty", async () => {
+    const harness = await createHarness();
+    active = harness;
+    const created = await harness.service.create({
+      projectId: harness.ctx.projectId,
+      vmId: harness.ctx.vmId,
+    });
+    const claimIdle = vi.spyOn(harness.workers, "claimIdle");
+    const releaseClaim = vi.spyOn(harness.workers, "releaseClaim");
+    // Several ticks at 300ms: an idle Worker with nothing queued must stay
+    // completely read-only.
+    await delay(800);
+    expect(claimIdle).not.toHaveBeenCalled();
+    expect(releaseClaim).not.toHaveBeenCalled();
+
+    // The read-only gate must not block a real claim: prompt() enqueues a task
+    // and claims it through the same path.
+    const prompted = await harness.service.prompt(created.worker.id, {
+      text: "queued after the gate",
+    });
+    await waitFor(
+      async () =>
+        (await harness.workers.getWorker(created.worker.id))?.currentTaskId === prompted.taskId,
+      "worker claim",
+    );
+    expect(claimIdle).toHaveBeenCalled();
+  }, 20_000);
+
+  it("reuses the task and the user message when a prompt idempotency key is retried", async () => {
+    const harness = await createHarness();
+    active = harness;
+    const created = await harness.service.create({
+      projectId: harness.ctx.projectId,
+      vmId: harness.ctx.vmId,
+    });
+    const first = await harness.service.prompt(
+      created.worker.id,
+      { text: "只发送一次" },
+      "retry-key-1",
+    );
+    await waitFor(
+      async () => (await harness.workers.getWorker(created.worker.id))?.status === "idle",
+      "idle worker",
+    );
+    const second = await harness.service.prompt(
+      created.worker.id,
+      { text: "只发送一次" },
+      "retry-key-1",
+    );
+
+    expect(second.taskId).toBe(first.taskId);
+    const users = (await harness.service.messages(created.worker.id)).filter(
+      (message) => message.role === "user",
+    );
+    expect(users.map((message) => message.content)).toEqual(["只发送一次"]);
+    const tasks = await harness.ctx.app.db.selectFrom("tasks").select("id").execute();
+    expect(tasks).toHaveLength(1);
+  });
+
+  it("backfills the missing user message when the task exists but the message write was lost", async () => {
+    const harness = await createHarness();
+    active = harness;
+    const created = await harness.service.create({
+      projectId: harness.ctx.projectId,
+      vmId: harness.ctx.vmId,
+    });
+    // Simulates a crash after task creation but before the message was written:
+    // the same idempotency key is retried through prompt().
+    await harness.tasks.create({
+      projectId: harness.ctx.projectId,
+      vmId: harness.ctx.vmId,
+      originConversationId: created.worker.conversationId,
+      objective: "补写消息",
+      idempotencyKey: `worker:${created.worker.id}:crash-key`,
+    });
+    const prompted = await harness.service.prompt(
+      created.worker.id,
+      { text: "补写消息" },
+      "crash-key",
+    );
+    await waitFor(
+      async () =>
+        (await harness.service.messages(created.worker.id)).some(
+          (message) => message.role === "user",
+        ),
+      "backfilled user message",
+    );
+    const users = (await harness.service.messages(created.worker.id)).filter(
+      (message) => message.role === "user",
+    );
+    expect(users.map((message) => message.content)).toEqual(["补写消息"]);
+    const task = await harness.tasks.get(prompted.taskId);
+    expect(task?.objective).toBe("补写消息");
   });
 
   it("renews the execution lease while tool events keep the RPC heartbeat fresh", async () => {

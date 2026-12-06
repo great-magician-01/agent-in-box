@@ -18,17 +18,20 @@ let server: http.Server;
 let port: number;
 let tasks: TaskService;
 let sessionCookie: string;
+let sessionId: string;
+let auth: AuthService;
 let authDirectory: string;
 const sockets = new Set<WebSocket>();
 
 beforeEach(async () => {
   ctx = await createTestContext();
   authDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "agent-in-box-events-auth-"));
-  const auth = new AuthService(ctx.app.db, {
+  auth = new AuthService(ctx.app.db, {
     accessKeyPath: path.join(authDirectory, "web-access-key"),
   });
   await auth.onModuleInit();
   const login = await auth.login({ accessKey: auth.ensureAccessKey() });
+  sessionId = login.session.id;
   sessionCookie = `${SESSION_COOKIE_NAME}=${login.token}`;
   const outbox = new OutboxRepository(ctx.app.db);
   tasks = new TaskService(ctx.app.db, new TaskRepository(ctx.app.db), outbox);
@@ -108,6 +111,38 @@ describe("EventsService", () => {
     await waitFor(() => messages.some((event) => event.type === "ready"));
     expect(messages.find((event) => event.type === "ready")?.eventCursor).toBeGreaterThan(0);
     expect((await tasks.board()).tasks).toHaveLength(1);
+  });
+
+  it("marks notification.created as published without broadcasting it", async () => {
+    const messages: Array<Record<string, unknown>> = [];
+    await connect(undefined, messages);
+    await waitFor(() => messages.some((message) => message.type === "ready"));
+    const outbox = new OutboxRepository(ctx.app.db);
+    await outbox.append(
+      "notification.created",
+      { notificationId: "notice-1" },
+      new Date().toISOString(),
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await events.publishPending();
+
+    // The notification center polls; an invalidate here reloaded the whole UI.
+    expect(messages.some((message) => message.topic === "notification.created")).toBe(false);
+    const row = await ctx.app.db
+      .selectFrom("outbox")
+      .select(["published_at"])
+      .where("topic", "=", "notification.created")
+      .executeTakeFirst();
+    expect(row?.published_at).toBeTruthy();
+  });
+
+  it("closes the event stream when its session is revoked", async () => {
+    const socket = await connect();
+    const closed = once(socket, "close") as Promise<[number, string]>;
+    await auth.logout(sessionId);
+    const [code] = await closed;
+    expect(code).toBe(4401);
   });
 
   it("rejects non-loopback browser origins", async () => {

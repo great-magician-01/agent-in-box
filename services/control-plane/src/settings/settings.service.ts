@@ -1,4 +1,5 @@
-import { Inject, Injectable } from "@nestjs/common";
+import { Inject, Injectable, Optional } from "@nestjs/common";
+import { AuthService } from "../auth/auth.service";
 import type { Kysely } from "kysely";
 import type {
   LocalUserRecord,
@@ -235,7 +236,11 @@ export function normalizeWorkerLifecyclePolicy(raw: unknown): WorkerLifecyclePol
 
 @Injectable()
 export class SettingsService {
-  constructor(@Inject(KYSELY) private readonly db: Kysely<DatabaseSchema>) {}
+  constructor(
+    @Inject(KYSELY) private readonly db: Kysely<DatabaseSchema>,
+    // Optional so tests can construct the service with only the database.
+    @Optional() private readonly auth?: AuthService,
+  ) {}
 
   async getJson<T>(key: string, executor: DatabaseExecutor = this.db): Promise<T | undefined> {
     const row = await executor
@@ -352,6 +357,16 @@ export class SettingsService {
   async upsertLocalAdmin(
     displayName: string,
     executor: DatabaseExecutor = this.db,
+  ): Promise<LocalUserRecord> {
+    const user = await this.writeLocalAdmin(displayName, executor);
+    // AuthService caches the admin row; drop it so a rename is visible at once.
+    this.auth?.invalidateUserCache();
+    return user;
+  }
+
+  private async writeLocalAdmin(
+    displayName: string,
+    executor: DatabaseExecutor,
   ): Promise<LocalUserRecord> {
     const existing = await executor
       .selectFrom("local_users")

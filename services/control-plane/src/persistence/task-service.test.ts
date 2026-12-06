@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { normalizePageRequest } from "@agent-in-box/protocol";
 import { IdempotencyConflictError, InvalidTransitionError } from "./errors";
 import { AppDatabase } from "./database";
@@ -9,6 +9,7 @@ import { OutboxRepository } from "./repositories/outbox-repository";
 import { TaskRepository } from "./repositories/task-repository";
 import { CatalogRepository } from "./repositories/catalog-repository";
 import { WorkerRepository } from "./repositories/worker-repository";
+import { ConversationRepository } from "./repositories/conversation-repository";
 import { TaskService, type CreateTaskInput } from "./services/task-service";
 import { createTestContext, type TestContext } from "./testing/fixtures";
 
@@ -28,9 +29,13 @@ afterEach(async () => {
 });
 
 function createService(app: AppDatabase, dir: string): TaskService {
-  return new TaskService(app.db, new TaskRepository(app.db), new OutboxRepository(app.db), {
-    artifactRoot: path.join(dir, "artifacts"),
-  });
+  return new TaskService(
+    app.db,
+    new TaskRepository(app.db),
+    new OutboxRepository(app.db),
+    { artifactRoot: path.join(dir, "artifacts") },
+    new ConversationRepository(app.db),
+  );
 }
 
 function taskInput(objective = "Open the browser and verify the page"): CreateTaskInput {
@@ -458,6 +463,248 @@ describe("TaskService", () => {
     expect((await service.get(task.id))?.attemptCount).toBe(1);
     expect((await service.create(taskInput())).created).toBe(false);
     expect((await service.board()).tasks.filter((item) => item.status === "running")).toHaveLength(
+      1,
+    );
+  });
+
+  it("pushes board filters into SQL while keeping queue positions VM-wide", async () => {
+    await setVmRunning();
+    const catalog = new CatalogRepository(ctx.app.db);
+    const otherProject = await catalog.createProject({ name: "Board filter project" });
+    await catalog.bindVm({
+      projectId: otherProject.id,
+      vmId: ctx.vmId,
+      guestWorkspacePath: "/home/worker/filter",
+      isPrimary: true,
+    });
+    const otherConversation = await catalog.createConversation({
+      kind: "project",
+      projectId: otherProject.id,
+      title: "Filter conversation",
+    });
+    const worker = await new WorkerRepository(ctx.app.db).createWorker({
+      projectId: ctx.projectId,
+      vmId: ctx.vmId,
+      conversationId: ctx.conversationId,
+      engineType: "pi",
+      engineVersion: "1.5.1",
+      capabilitySet: [],
+    });
+    const own = (
+      await service.create({
+        ...taskInput("own priority"),
+        idempotencyKey: "board-filter-own",
+        priority: 1,
+      })
+    ).task;
+    await service.create({
+      ...taskInput("other priority"),
+      projectId: otherProject.id,
+      originConversationId: otherConversation.id,
+      idempotencyKey: "board-filter-other",
+      priority: 50,
+    });
+    await ctx.app.db
+      .updateTable("tasks")
+      .set({ assigned_worker_id: worker.id })
+      .where("id", "=", own.id)
+      .execute();
+
+    const byProject = await service.board({ projectId: ctx.projectId });
+    expect(byProject.tasks.map((task) => task.id)).toEqual([own.id]);
+    // The higher-priority task of another project still occupies slot 1.
+    expect(byProject.tasks[0]?.queuePosition).toBe(2);
+
+    const byWorker = await service.board({ workerId: worker.id });
+    expect(byWorker.tasks.map((task) => task.id)).toEqual([own.id]);
+
+    const byStatus = await service.board({ vmId: ctx.vmId, statuses: ["queued"] });
+    expect(byStatus.tasks).toHaveLength(2);
+    expect(byStatus.tasks.find((task) => task.id === own.id)?.queuePosition).toBe(2);
+    expect(await service.board({ projectId: "missing-project" })).toMatchObject({ tasks: [] });
+  });
+
+  it("reads the board and detail as read-only transactions on the main connection", async () => {
+    const { task } = await service.create(taskInput());
+    const original = ctx.app.db.transaction.bind(ctx.app.db);
+    const modes: string[] = [];
+    const transaction = vi.spyOn(ctx.app.db, "transaction").mockImplementation(() => {
+      const builder = original();
+      const setAccessMode = builder.setAccessMode.bind(builder);
+      builder.setAccessMode = (mode) => {
+        modes.push(mode);
+        return setAccessMode(mode);
+      };
+      return builder;
+    });
+
+    await service.board();
+    await service.detail(task.id);
+
+    expect(transaction).toHaveBeenCalledTimes(2);
+    expect(modes).toEqual(["read only", "read only"]);
+    transaction.mockRestore();
+  });
+
+  it("keeps a read-only transaction and a write transaction from nesting on one connection", async () => {
+    const read = ctx.app.db
+      .transaction()
+      .setAccessMode("read only")
+      .execute(async (trx) => {
+        await trx.selectFrom("tasks").selectAll().execute();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        await trx.selectFrom("tasks").selectAll().execute();
+      });
+    const write = ctx.app.db.transaction().execute(async (trx) => {
+      await trx
+        .updateTable("vm_instances")
+        .set({ power_state: "running" })
+        .where("id", "=", ctx.vmId)
+        .execute();
+    });
+
+    await expect(Promise.all([read, write])).resolves.toHaveLength(2);
+  });
+
+  it("does not open a write transaction for steady-state reconciliation or claims", async () => {
+    await setVmRunning();
+    const { task } = await service.create(taskInput());
+    const transaction = vi.spyOn(ctx.app.db, "transaction");
+
+    expect(await service.reconcileVm(ctx.vmId)).toEqual([]);
+    expect(transaction).not.toHaveBeenCalled();
+
+    expect((await service.claimNext(ctx.vmId))?.id).toBe(task.id);
+    transaction.mockClear();
+    // The execution slot is now busy: nothing to reconcile and no claim.
+    expect(await service.claimNext(ctx.vmId)).toBeNull();
+    expect(transaction).not.toHaveBeenCalled();
+    transaction.mockRestore();
+  });
+
+  it("pages task detail events from newest to oldest with truncation", async () => {
+    const { task } = await service.create(taskInput());
+    for (let index = 0; index < 5; index += 1) {
+      await service.recordWorkerEvent(task.id, `worker.step_${index}`, { index });
+    }
+    const all = await service.detail(task.id);
+    expect(all.events).toHaveLength(6);
+    expect(all.eventsTruncated).toBe(false);
+    expect(all.eventsNextOffset).toBeNull();
+    expect(all.events.map((event) => event.id)).toEqual(
+      [...all.events.map((event) => event.id)].sort((left, right) => left - right),
+    );
+
+    const first = await service.detail(task.id, { eventLimit: 2 });
+    expect(first.events.map((event) => event.id)).toEqual(
+      all.events.slice(-2).map((event) => event.id),
+    );
+    expect(first.eventsTruncated).toBe(true);
+    expect(first.eventsNextOffset).toBe(2);
+
+    const second = await service.detail(task.id, { eventLimit: 2, eventOffset: 2 });
+    expect(second.events.map((event) => event.id)).toEqual(
+      all.events.slice(-4, -2).map((event) => event.id),
+    );
+    expect(second.eventsTruncated).toBe(true);
+    expect(second.eventsNextOffset).toBe(4);
+
+    const last = await service.detail(task.id, { eventLimit: 2, eventOffset: 4 });
+    expect(last.events.map((event) => event.id)).toEqual(
+      all.events.slice(0, 2).map((event) => event.id),
+    );
+    expect(last.eventsTruncated).toBe(false);
+    expect(last.eventsNextOffset).toBeNull();
+    await expect(service.detail(task.id, { eventOffset: -1 })).rejects.toThrow("非负整数");
+  });
+
+  it("claims once when two connections race for the same queue head", async () => {
+    await setVmRunning();
+    const { task } = await service.create(taskInput());
+    const secondApp = AppDatabase.open({ filename: path.join(ctx.dir, "test.sqlite") });
+    // The loser must give up quickly instead of blocking the event loop for the
+    // production busy timeout while the winner finishes its claim.
+    secondApp.sqlite.pragma("busy_timeout = 100");
+    try {
+      const second = createService(secondApp, ctx.dir);
+      const [left, right] = await Promise.all([
+        service.claimNext(ctx.vmId),
+        second.claimNext(ctx.vmId),
+      ]);
+      const winners = [left, right].filter((value) => value !== null);
+      expect(winners).toHaveLength(1);
+      expect(winners[0]?.id).toBe(task.id);
+      expect((await service.get(task.id))?.attemptCount).toBe(1);
+      expect((await service.get(task.id))?.status).toBe("running");
+    } finally {
+      await secondApp.close();
+    }
+  });
+
+  it("does not persist the completion result in task.status_changed events", async () => {
+    await setVmRunning();
+    const { task } = await service.create(taskInput());
+    await service.claimNext(ctx.vmId);
+    const result = { report: "x".repeat(2_000) };
+    await service.complete(task.id, { summary: "done", result });
+
+    const events = await taskRepository.listEvents(task.id);
+    const changed = events.filter((event) => event.type === "task.status_changed").at(-1);
+    const payload = changed?.payload as { task: Record<string, unknown> };
+    expect(payload.task.id).toBe(task.id);
+    expect(payload.task.status).toBe("completed");
+    expect(payload.task.latestSummary).toBe("done");
+    expect("result" in payload.task).toBe(false);
+    expect((await service.detail(task.id)).task.result).toEqual(result);
+  });
+
+  it("writes the initial message in the task transaction and dedupes replays", async () => {
+    const worker = await new WorkerRepository(ctx.app.db).createWorker({
+      projectId: ctx.projectId,
+      vmId: ctx.vmId,
+      conversationId: ctx.conversationId,
+      engineType: "pi",
+      engineVersion: "1.5.1",
+      capabilitySet: [],
+    });
+    const input: CreateTaskInput = {
+      ...taskInput("prompt with message"),
+      initialMessage: {
+        conversationId: ctx.conversationId,
+        taskId: null,
+        role: "user",
+        kind: "prompt",
+        content: "prompt with message",
+        idempotencyKey: "initial-message-1",
+      },
+    };
+    const first = await service.create(input);
+    const replay = await service.create(input);
+    expect(replay.created).toBe(false);
+    const messages = await ctx.app.db.selectFrom("conversation_messages").selectAll().execute();
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({
+      task_id: first.task.id,
+      worker_id: worker.id,
+      role: "user",
+      mode: "prompt",
+    });
+
+    await expect(
+      service.create({
+        ...taskInput("failing"),
+        idempotencyKey: "initial-message-failing",
+        dependsOn: ["missing-dependency"],
+        initialMessage: {
+          conversationId: ctx.conversationId,
+          taskId: null,
+          role: "user",
+          kind: "prompt",
+          content: "failing",
+        },
+      }),
+    ).rejects.toThrow("依赖任务不存在");
+    expect(await ctx.app.db.selectFrom("conversation_messages").selectAll().execute()).toHaveLength(
       1,
     );
   });

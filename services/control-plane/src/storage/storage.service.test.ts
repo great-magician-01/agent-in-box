@@ -1,4 +1,14 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -185,6 +195,41 @@ describe("storage lock", () => {
     const lock = await fixture.service.acquireLock("recovered");
     expect(lock.info.operation).toBe("recovered");
     await lock.release();
+  });
+
+  it("treats an old malformed lock record as stale", async () => {
+    const fixture = await createFixture();
+    await mkdir(path.dirname(fixture.lockPath), { recursive: true });
+    await writeFile(fixture.lockPath, "{truncated");
+    const old = new Date(Date.now() - 11 * 60 * 1000);
+    await utimes(fixture.lockPath, old, old);
+
+    const lock = await fixture.service.acquireLock("recovered-corrupt");
+    expect(lock.info.operation).toBe("recovered-corrupt");
+    await lock.release();
+  });
+
+  it("keeps rejecting a fresh lock with missing fields", async () => {
+    const fixture = await createFixture();
+    await mkdir(path.dirname(fixture.lockPath), { recursive: true });
+    await writeFile(fixture.lockPath, JSON.stringify({ owner: "half-written" }));
+
+    await expect(fixture.service.acquireLock("blocked")).rejects.toBeInstanceOf(StorageLockedError);
+  });
+
+  it("force-releases a lock through the explicit operator path", async () => {
+    const fixture = await createFixture();
+    const first = await fixture.service.acquireLock("manual-hold");
+
+    const result = await fixture.service.forceUnlock();
+    expect(result.released).toBe(true);
+    expect(result.previous?.operation).toBe("manual-hold");
+    expect(await fixture.service.getLockInfo()).toBeNull();
+    await first.release();
+
+    const second = await fixture.service.acquireLock("after-force");
+    expect(second.info.operation).toBe("after-force");
+    await second.release();
   });
 });
 

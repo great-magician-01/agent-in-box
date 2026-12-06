@@ -1197,6 +1197,12 @@ export interface SupervisorVmState {
   guestHealth: GuestHealthState;
   lastError: string;
   updatedAt: IsoTimestamp;
+  /**
+   * True when the supervisor could not refresh this VM within its budget and
+   * returned the last persisted state instead. Callers must not treat a stale
+   * entry as a fresh observation (for example by persisting it as an error).
+   */
+  stale?: boolean;
 }
 
 export interface VmCreateRequest {
@@ -1712,6 +1718,13 @@ export interface TaskDetail {
   dependencies: TaskRecord[];
   events: TaskEventRecord[];
   artifacts: TaskArtifactRecord[];
+  /** True when older events exist beyond the returned page. */
+  eventsTruncated: boolean;
+  /**
+   * Offset for the next older events page (`eventOffset` query parameter);
+   * null when the returned page already reaches the oldest event.
+   */
+  eventsNextOffset: number | null;
 }
 
 export interface TaskArtifactInput {
@@ -1909,6 +1922,14 @@ export interface TaskTraceView {
   screenshots: CuaScreenshotRecord[];
   approvals: CuaApprovalRecord[];
   humanVerifications: HumanVerificationRecord[];
+  /** True when older entries exist beyond the returned page. */
+  truncated: boolean;
+  /**
+   * Offset for the next older page (`offset` query parameter); null when the
+   * returned page already reaches the oldest entry. Paging is newest-first by
+   * offset and every array is returned oldest-first for display.
+   */
+  nextOffset: number | null;
 }
 
 export type CuaCompletionEvidence =

@@ -52,6 +52,10 @@ import { DatabaseService } from "../persistence/database.service";
 import { OutboxRepository } from "../persistence/repositories/outbox-repository";
 import { WorkerArchiveRepository } from "../persistence/repositories/worker-archive-repository";
 import { WorkerRepository } from "../persistence/repositories/worker-repository";
+import {
+  ConversationRepository,
+  type AppendConversationMessageInput,
+} from "../persistence/repositories/conversation-repository";
 import type { DatabaseSchema } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
 import { KYSELY } from "../persistence/tokens";
@@ -63,7 +67,7 @@ import { CuaExecutionService } from "../computer-use/cua-execution.service";
 import { CuaTokenService } from "../computer-use/cua-token.service";
 import { LeaseRepository } from "../persistence/repositories/lease-repository";
 import { LeaseService } from "../persistence/services/lease-service";
-import { TaskService } from "../persistence/services/task-service";
+import { TaskService, type CreateTaskInput } from "../persistence/services/task-service";
 import { SettingsService } from "../settings/settings.service";
 import { SupervisorClient } from "../vms/supervisor.client";
 import { GuestService } from "../vms/guest.service";
@@ -72,6 +76,11 @@ import { PluginDevelopmentService } from "../plugins/plugin-development.service"
 import { WorkerRegistryService } from "./worker-registry.service";
 
 export const WORKER_RUNTIME_OPTIONS = Symbol("AGENT_IN_BOX_WORKER_RUNTIME_OPTIONS");
+
+/** Event streams refresh last_active_at at most once per interval. */
+const TOUCH_INTERVAL_MS = 5000;
+/** Parallel Workers serviced per tick; a slow Guest RPC must not stall the rest. */
+const WORKER_TICK_CONCURRENCY = 8;
 
 export interface WorkerGuestTarget {
   workerId: string;
@@ -241,6 +250,10 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
   private ticking = false;
   private stopped = false;
   private lastIdleCheckAt = 0;
+  /** Last last_active_at write per Worker, so text deltas stop writing every event. */
+  private readonly lastTouchAt = new Map<string, number>();
+  /** Workers with a reconcile/claim in flight; one Worker never runs both. */
+  private readonly busyWorkers = new Set<string>();
 
   constructor(
     @Inject(KYSELY) private readonly db: Kysely<DatabaseSchema>,
@@ -264,6 +277,10 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     @Optional() @Inject(WORKER_RUNTIME_OPTIONS) options: WorkerRuntimeOptions = {},
     @Optional() private readonly plugins?: PluginService,
     @Optional() private readonly development?: PluginDevelopmentService,
+    // Appended last so existing positional construction in tests keeps working.
+    @Optional()
+    @Inject(ConversationRepository)
+    private readonly conversations?: ConversationRepository,
   ) {
     this.tickIntervalMs = Math.max(250, options.tickIntervalMs ?? 750);
     this.heartbeatIntervalMs = Math.max(1000, options.heartbeatIntervalMs ?? 10_000);
@@ -530,16 +547,37 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
       );
     }
     const text = validatePromptText(input?.text);
-    const task = await this.tasks.create({
+    const requestKey = idempotencyKey?.trim() || randomUUID();
+    const messageKey = `worker-message:${workerId}:${requestKey}`;
+    // The task and its user message are created in one transaction under stable
+    // idempotency keys. A retry after "task created, message missing" appends the
+    // message exactly once instead of duplicating it or losing it.
+    const createInput: CreateTaskInput = {
       projectId: worker.projectId,
       vmId: worker.vmId,
       originConversationId: worker.conversationId,
       objective: text,
-      idempotencyKey: `worker:${workerId}:${idempotencyKey?.trim() || randomUUID()}`,
-    });
-    await this.appendMessage(worker, task.task.id, "user", "prompt", text);
-    await this.workers.touch(workerId);
-    await this.tick();
+      idempotencyKey: `worker:${workerId}:${requestKey}`,
+      initialMessage: {
+        conversationId: worker.conversationId,
+        taskId: null,
+        role: "user",
+        kind: "prompt",
+        content: text,
+        idempotencyKey: messageKey,
+        workerId: worker.id,
+      },
+    };
+    const task = await this.tasks.create(createInput);
+    if (task.created) {
+      // Same key as initialMessage: whichever path wrote it first, the other is
+      // a no-op.
+      await this.appendMessage(worker, task.task.id, "user", "prompt", text, messageKey);
+    }
+    await this.touchWorker(workerId, true);
+    // Claim only this Worker: the HTTP call must not wait for a full tick over
+    // every other Worker.
+    await this.claimWorkerOnce(workerId);
     return { taskId: task.task.id, worker: await this.get(workerId) };
   }
 
@@ -844,20 +882,11 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
       storageRoot: vm.storageRoot,
     };
     let connection = this.connectorFactory(target);
-    const token = await this.tokens.issue({
-      workerId,
-      vmId: worker.vmId,
-      sessionId: "pending",
-      providerId: model.provider.id,
-      model: model.model.id,
-      taskId: null,
-    });
-    const cuaToken = await this.cuaTokens.issue({
-      workerId,
-      vmId: worker.vmId,
-      sessionId: "pending",
-      taskId: null,
-    });
+    const { token, cuaToken } = await this.issueResumeTokens(
+      worker,
+      model.provider.id,
+      model.model.id,
+    );
     try {
       const development =
         worker.developmentMode === true
@@ -979,6 +1008,44 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
       await this.workers.updateRuntime(workerId, {
         status: "failed",
         lastErrorCode: "worker_resume_failed",
+        lastErrorMessage: errorMessage(error),
+      });
+      throw new PersistenceError("unavailable", `Worker 会话恢复失败：${errorMessage(error)}`);
+    }
+  }
+
+  /**
+   * Issues both tokens for resume. A CUA token failure used to leave the model
+   * token valid and the Worker stuck in "restoring" until a control-plane
+   * restart; now it revokes the issued token and marks the Worker failed.
+   */
+  private async issueResumeTokens(worker: WorkerRecord, providerId: string, modelId: string) {
+    try {
+      const token = await this.tokens.issue({
+        workerId: worker.id,
+        vmId: worker.vmId,
+        sessionId: "pending",
+        providerId,
+        model: modelId,
+        taskId: null,
+      });
+      try {
+        const cuaToken = await this.cuaTokens.issue({
+          workerId: worker.id,
+          vmId: worker.vmId,
+          sessionId: "pending",
+          taskId: null,
+        });
+        return { token, cuaToken };
+      } catch (error) {
+        await this.tokens.revoke(token.context.id, "worker_resume_failed").catch(() => undefined);
+        throw error;
+      }
+    } catch (error) {
+      await this.workers.updateRuntime(worker.id, {
+        status: "failed",
+        currentTaskId: null,
+        lastErrorCode: "worker_resume_token_failed",
         lastErrorMessage: errorMessage(error),
       });
       throw new PersistenceError("unavailable", `Worker 会话恢复失败：${errorMessage(error)}`);
@@ -1698,7 +1765,9 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     const expectedTaskId = active.taskId;
     const expectedAttempt = active.executionAttempt;
     const expectedTurnId = active.turnId;
-    await this.workers.touch(workerId);
+    // text_delta is throttled: idle archival only needs last_active_at to be
+    // roughly current, while tool and turn events always refresh it.
+    await this.touchWorker(workerId, event.type !== "text_delta");
     // Re-check ownership after the await: the session may have been reused for
     // a retry, and an event from the old turn must not tear down the new one.
     if (this.active.get(workerId) !== active) return;
@@ -2087,16 +2156,19 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     this.ticking = true;
     try {
       const workers = await this.workers.listForTick(500);
-      for (const worker of workers) {
+      // Bounded concurrency instead of a serial loop: one Guest RPC that blocks
+      // for 15s no longer delays token/lease renewal for every other Worker.
+      // per-worker calls stay serialized through busyWorkers.
+      await forEachWithConcurrency(workers, WORKER_TICK_CONCURRENCY, async (worker) => {
         const active = this.active.get(worker.id);
-        if (!active) continue;
+        if (!active) return;
         try {
-          await this.reconcileActive(worker, active);
+          await this.withWorkerGuard(worker.id, () => this.reconcileActive(worker, active));
         } catch (error) {
           this.logger.warn(`Worker ${worker.id} reconcile failed: ${errorMessage(error)}`);
         }
-      }
-      for (const worker of workers) {
+      });
+      await forEachWithConcurrency(workers, WORKER_TICK_CONCURRENCY, async (worker) => {
         const active = this.active.get(worker.id);
         if (
           worker.status !== "idle" ||
@@ -2104,20 +2176,53 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
           active?.turnId ||
           active?.contextInjection
         ) {
-          continue;
+          return;
         }
         try {
-          await this.claimAndRun(worker);
+          await this.withWorkerGuard(worker.id, () => this.claimAndRun(worker));
         } catch (error) {
           this.logger.warn(`Worker ${worker.id} claim failed: ${errorMessage(error)}`);
         }
-      }
+      });
       await this.autoArchiveIdle();
     } catch (error) {
       this.logger.error(`Worker tick failed: ${errorMessage(error)}`);
     } finally {
       this.ticking = false;
     }
+  }
+
+  /** Runs an operation only when nothing else is touching the same Worker row. */
+  private async withWorkerGuard(workerId: string, operation: () => Promise<void>): Promise<void> {
+    if (this.busyWorkers.has(workerId)) return;
+    this.busyWorkers.add(workerId);
+    try {
+      await operation();
+    } finally {
+      this.busyWorkers.delete(workerId);
+    }
+  }
+
+  /** Claims at most one task for one Worker; used by prompt() instead of a tick. */
+  private async claimWorkerOnce(workerId: string): Promise<void> {
+    if (this.stopped) return;
+    const worker = await this.workers.getWorker(workerId);
+    if (!worker || worker.status !== "idle") return;
+    const active = this.active.get(workerId);
+    if (!active || active.taskId || active.turnId || active.contextInjection) return;
+    try {
+      await this.withWorkerGuard(workerId, () => this.claimAndRun(worker));
+    } catch (error) {
+      this.logger.warn(`Worker ${workerId} claim failed: ${errorMessage(error)}`);
+    }
+  }
+
+  private async touchWorker(workerId: string, force = false): Promise<void> {
+    const now = this.now().getTime();
+    const last = this.lastTouchAt.get(workerId) ?? 0;
+    if (!force && now - last < TOUCH_INTERVAL_MS) return;
+    this.lastTouchAt.set(workerId, now);
+    await this.workers.touch(workerId, new Date(now).toISOString());
   }
 
   private async reconcileActive(worker: WorkerRecord, active: ActiveWorker): Promise<void> {
@@ -2234,6 +2339,9 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
       .where("id", "=", worker.vmId)
       .executeTakeFirst();
     if (vm?.power_state !== "running") return;
+    // Read-only queue gate: an idle Worker on an empty queue used to rewrite its
+    // own row (running → idle) every 750ms tick. One EXISTS replaces all of it.
+    if (!(await this.hasQueuedTask(worker.vmId))) return;
     // Claim the Worker row before claiming a task. Archive transitions from
     // idle to archiving with the same precondition, so exactly one wins.
     if (!(await this.workers.claimIdle(worker.id))) return;
@@ -2334,6 +2442,17 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private async hasQueuedTask(vmId: string): Promise<boolean> {
+    const row = await this.db
+      .selectFrom("tasks")
+      .select("id")
+      .where("vm_id", "=", vmId)
+      .where("status", "=", "queued")
+      .limit(1)
+      .executeTakeFirst();
+    return Boolean(row);
+  }
+
   /**
    * A task resumed after human verification starts a fresh Worker turn. Tell
    * the model to observe again instead of replaying pre-verification actions.
@@ -2367,7 +2486,8 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     if (existing) return;
     const task = await this.tasks.get(taskId);
     if (!task) return;
-    await this.appendMessage(worker, taskId, "user", "prompt", task.objective);
+    // Deterministic key: a retry of this backfill cannot insert a second copy.
+    await this.appendMessage(worker, taskId, "user", "prompt", task.objective, `prompt:${taskId}`);
   }
 
   private async appendMessage(
@@ -2376,30 +2496,84 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     role: "user" | "assistant",
     mode: ConversationMessageRecord["mode"],
     content: string,
+    idempotencyKey: string = randomUUID(),
   ): Promise<void> {
     const now = nowIso();
+    const input: AppendConversationMessageInput = {
+      conversationId: worker.conversationId,
+      taskId,
+      role,
+      kind: mode,
+      content,
+      idempotencyKey,
+      workerId: worker.id,
+    };
+    // appendConversationMessage dedupes on idempotencyKey, so a retried steer or
+    // follow-up cannot insert the same user message twice.
+    const inserted = this.conversations
+      ? (await this.conversations.appendConversationMessage(input)).inserted
+      : await this.insertConversationMessage(input, now);
+    if (!inserted) return;
+    await this.outbox.append("worker.message", { workerId: worker.id, taskId, role }, now);
+  }
+
+  /** Fallback for tests that construct the runtime without repositories. */
+  private async insertConversationMessage(
+    input: AppendConversationMessageInput,
+    now: string,
+  ): Promise<boolean> {
+    const idempotencyKey =
+      typeof input.idempotencyKey === "string" && input.idempotencyKey.trim()
+        ? input.idempotencyKey.trim()
+        : null;
+    if (idempotencyKey) {
+      const existing = await this.db
+        .selectFrom("conversation_messages")
+        .select("id")
+        .where("idempotency_key", "=", idempotencyKey)
+        .executeTakeFirst();
+      if (existing) return false;
+    }
     await this.db.transaction().execute(async (trx) => {
       await trx
         .insertInto("conversation_messages")
         .values({
           id: randomUUID(),
-          conversation_id: worker.conversationId,
-          worker_id: worker.id,
-          task_id: taskId,
-          role,
-          mode,
-          content: content.slice(0, 100_000),
+          conversation_id: input.conversationId,
+          worker_id: input.workerId ?? "local",
+          task_id: input.taskId,
+          role: input.role,
+          mode: input.kind,
+          content: input.content.slice(0, 100_000),
           created_at: now,
+          idempotency_key: idempotencyKey,
         })
         .execute();
       await trx
         .updateTable("conversations")
         .set({ last_message_at: now })
-        .where("id", "=", worker.conversationId)
+        .where("id", "=", input.conversationId)
         .execute();
     });
-    await this.outbox.append("worker.message", { workerId: worker.id, taskId, role }, now);
+    return true;
   }
+}
+
+async function forEachWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  run: (item: T) => Promise<void>,
+): Promise<void> {
+  let index = 0;
+  const lanes = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+    while (true) {
+      const current = index;
+      index += 1;
+      if (current >= items.length) return;
+      await run(items[current]!);
+    }
+  });
+  await Promise.all(lanes);
 }
 
 function normalizeResumeMode(value: unknown): WorkerResumeMode {

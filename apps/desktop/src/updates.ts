@@ -104,6 +104,34 @@ export interface UpdateDownloadReady {
   version: string;
   notes: string | null;
   sha256: string;
+  /** Bytes written at download time; a size change means the file is no longer the verified one. */
+  sizeBytes: number;
+}
+
+/**
+ * Reads a response body as text and aborts as soon as the byte budget is
+ * exceeded, so an oversized or hostile feed can never be buffered in full.
+ */
+async function readTextLimited(response: Response, maxBytes: number): Promise<string> {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let total = 0;
+  let text = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        throw new Error("更新 Manifest 过大");
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  return text + decoder.decode();
 }
 
 export function isValidUpdateUrl(raw: string): boolean {
@@ -268,6 +296,37 @@ export class UpdateManager {
     return this.ready;
   }
 
+  /**
+   * Keeps an already downloaded installer only when it still matches the
+   * signed manifest for this platform and the file on disk is intact. A
+   * re-check must not throw away a usable package, and a changed manifest must
+   * not leave a stale one installable.
+   */
+  private async retainReadyIfValid(parsed: NormalizedUpdate | null): Promise<boolean> {
+    const ready = this.ready;
+    if (!ready) return false;
+    if (
+      !parsed ||
+      parsed.version !== ready.version ||
+      parsed.sha256 !== ready.sha256 ||
+      compareVersions(ready.version, this.options.currentVersion) <= 0
+    ) {
+      this.ready = null;
+      return false;
+    }
+    try {
+      const info = await fs.promises.stat(ready.installerPath);
+      if (!info.isFile() || info.size !== ready.sizeBytes) {
+        this.ready = null;
+        return false;
+      }
+    } catch {
+      this.ready = null;
+      return false;
+    }
+    return true;
+  }
+
   getAvailable(): NormalizedUpdate | null {
     return this.available;
   }
@@ -278,7 +337,6 @@ export class UpdateManager {
     this.state = "checking";
     this.error = null;
     this.progress = null;
-    this.ready = null;
     try {
       if (!this.options.publicKey) {
         throw new Error("更新签名公钥未配置，已禁用自动更新");
@@ -298,10 +356,11 @@ export class UpdateManager {
       if (!response.ok) {
         throw new Error(`更新源返回 HTTP ${response.status}`);
       }
-      const body = await response.text();
-      if (body.length > MAX_MANIFEST_BYTES) {
+      const declared = Number(response.headers.get("content-length") ?? Number.NaN);
+      if (Number.isFinite(declared) && declared > MAX_MANIFEST_BYTES) {
         throw new Error("更新 Manifest 过大");
       }
+      const body = await readTextLimited(response, MAX_MANIFEST_BYTES);
       const manifest = verifyUpdateEnvelope(JSON.parse(body) as unknown, this.options.publicKey);
       const parsed = parseUpdateManifest(manifest, {
         currentVersion: this.options.currentVersion,
@@ -309,12 +368,15 @@ export class UpdateManager {
         ...(this.options.arch ? { arch: this.options.arch } : {}),
       });
       this.checkedAt = this.now().toISOString();
+      // A downloaded installer survives a re-check only while it still matches
+      // the signed manifest and the file on disk is intact.
+      const retained = await this.retainReadyIfValid(parsed);
       if (compareVersions(parsed.version, this.options.currentVersion) <= 0) {
         this.available = null;
-        this.state = "up_to_date";
+        this.state = retained ? "ready" : "up_to_date";
       } else {
         this.available = parsed;
-        this.state = "available";
+        this.state = retained ? "ready" : "available";
       }
     } catch (error) {
       this.state = "error";
@@ -427,6 +489,7 @@ export class UpdateManager {
         version: update.version,
         notes: update.notes,
         sha256: digest,
+        sizeBytes: received,
       };
       this.state = "ready";
       this.progress = 1;

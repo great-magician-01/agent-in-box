@@ -15,9 +15,9 @@ concurrency:
 
 jobs:
   check:
-    name: Check and smoke (${{ matrix.os }})
+    name: Check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -77,72 +77,6 @@ jobs:
         if: runner.os == 'Linux'
         run: go test -race ./...
 
-      - name: Run phase 2 service smoke test
-        run: pnpm smoke:phase2:run
-
-      - name: Run phase 3 service smoke test
-        run: pnpm smoke:phase3:run
-        env:
-          AGENT_IN_BOX_PHASE3_RESULT: ${{ runner.temp }}/phase3-smoke.json
-
-      - name: Run phase 4 service smoke test
-        run: pnpm smoke:phase4:run
-        env:
-          AGENT_IN_BOX_PHASE4_RESULT: ${{ runner.temp }}/phase4-smoke.json
-
-      - name: Run phase 5 project and task service smoke test
-        run: pnpm smoke:phase5:run
-        env:
-          AGENT_IN_BOX_PHASE5_RESULT: ${{ runner.temp }}/phase5-smoke.json
-
-      - name: Run phase 6 Worker and Model Broker smoke test
-        run: pnpm smoke:phase6:run
-        env:
-          AGENT_IN_BOX_PHASE6_RESULT: ${{ runner.temp }}/phase6-smoke.json
-
-      - name: Run phase 7 Computer Use, policy and completion smoke test
-        run: pnpm smoke:phase7:run
-        env:
-          AGENT_IN_BOX_PHASE7_RESULT: ${{ runner.temp }}/phase7-smoke.json
-
-      - name: Run phase 8 Router, registry and archive smoke test
-        run: pnpm smoke:phase8:run
-        env:
-          AGENT_IN_BOX_PHASE8_RESULT: ${{ runner.temp }}/phase8-smoke.json
-
-      - name: Run phase 9 resource, sharing and sync smoke test
-        run: pnpm smoke:phase9:run
-        env:
-          AGENT_IN_BOX_PHASE9_RESULT: ${{ runner.temp }}/phase9-smoke.json
-
-      - name: Run phase 10 Feishu and QQ bot smoke test
-        run: pnpm smoke:phase10:run
-        env:
-          AGENT_IN_BOX_PHASE10_RESULT: ${{ runner.temp }}/phase10-smoke.json
-
-      - name: Run phase 11 local Web auth, notifications and inbox smoke test
-        run: pnpm smoke:phase11:run
-        env:
-          AGENT_IN_BOX_PHASE11_RESULT: ${{ runner.temp }}/phase11-smoke.json
-
-      - name: Run phase 12 security, recovery and performance smoke test
-        run: pnpm smoke:phase12:run
-        env:
-          AGENT_IN_BOX_PHASE12_RESULT: ${{ runner.temp }}/phase12-smoke.json
-
-      - name: Run phase 13 Windows Guest and mixed-OS smoke test
-        run: pnpm smoke:phase13:run
-        env:
-          AGENT_IN_BOX_PHASE13_RESULT: ${{ runner.temp }}/phase13-smoke.json
-
-      - name: Package Linux guest runtime assets
-        run: pnpm package:guest-runtime
-
-      - name: Run phase 14 model profiles, observer and provisioning smoke test
-        run: pnpm smoke:phase14:run
-        env:
-          AGENT_IN_BOX_PHASE14_RESULT: ${{ runner.temp }}/phase14-smoke.json
-
       - name: Validate Windows Guest PowerShell and unattend assets
         if: runner.os == 'Windows'
         shell: pwsh
@@ -159,11 +93,159 @@ jobs:
           }
           [xml](Get-Content -Raw images/windows/unattend/autounattend.xml.example) | Out-Null
 
-      - name: Upload service smoke results
-        if: success()
+      # The service smoke jobs reuse this output instead of rebuilding every
+      # package and the control plane in each of them.
+      - name: Upload build output for the smoke jobs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: service-smoke-${{ runner.os }}
-          path: ${{ runner.temp }}/phase*-smoke.json
+          name: build-${{ matrix.os }}
+          path: |
+            apps/desktop/dist
+            apps/web/dist
+            services/control-plane/dist
+            packages/agent-runtime/dist
+            packages/bot-connector/dist
+            packages/computer-use/dist
+            packages/config/dist
+            packages/domain/dist
+            packages/plugin-runtime/dist
+            packages/protocol/dist
+            packages/ui/dist
           if-no-files-found: error
+          retention-days: 1
+
+  smoke:
+    name: Smoke ${{ matrix.group }} (${{ matrix.os }})
+    needs: check
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        group: [a, b, c, d, e]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@7088e561eb65bb68695d245aa206f005ef30921d # v4.1.0
+        with:
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download build output
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: build-${{ matrix.os }}
+          path: .
+
+      # Safety net: rebuild when the artifact did not arrive, so a packaging
+      # problem in the check job cannot take every smoke job down with it.
+      - name: Build control plane when the artifact is unavailable
+        if: ${{ hashFiles('services/control-plane/dist/main.js') == '' }}
+        run: pnpm build:packages && pnpm --filter @agent-in-box/control-plane build
+
+      - name: Run phase 2 service smoke test
+        if: matrix.group == 'a'
+        run: pnpm smoke:phase2:run
+
+      - name: Run phase 3 service smoke test
+        if: matrix.group == 'a'
+        run: pnpm smoke:phase3:run
+        env:
+          AGENT_IN_BOX_PHASE3_RESULT: ${{ runner.temp }}/phase3-smoke.json
+
+      - name: Run phase 4 service smoke test
+        if: matrix.group == 'a'
+        run: pnpm smoke:phase4:run
+        env:
+          AGENT_IN_BOX_PHASE4_RESULT: ${{ runner.temp }}/phase4-smoke.json
+
+      - name: Run phase 5 project and task service smoke test
+        if: matrix.group == 'b'
+        run: pnpm smoke:phase5:run
+        env:
+          AGENT_IN_BOX_PHASE5_RESULT: ${{ runner.temp }}/phase5-smoke.json
+
+      - name: Run phase 6 Worker and Model Broker smoke test
+        if: matrix.group == 'b'
+        run: pnpm smoke:phase6:run
+        env:
+          AGENT_IN_BOX_PHASE6_RESULT: ${{ runner.temp }}/phase6-smoke.json
+
+      - name: Run phase 7 Computer Use, policy and completion smoke test
+        if: matrix.group == 'b'
+        run: pnpm smoke:phase7:run
+        env:
+          AGENT_IN_BOX_PHASE7_RESULT: ${{ runner.temp }}/phase7-smoke.json
+
+      - name: Run phase 8 Router, registry and archive smoke test
+        if: matrix.group == 'c'
+        run: pnpm smoke:phase8:run
+        env:
+          AGENT_IN_BOX_PHASE8_RESULT: ${{ runner.temp }}/phase8-smoke.json
+
+      - name: Run phase 9 resource, sharing and sync smoke test
+        if: matrix.group == 'c'
+        run: pnpm smoke:phase9:run
+        env:
+          AGENT_IN_BOX_PHASE9_RESULT: ${{ runner.temp }}/phase9-smoke.json
+
+      - name: Run phase 10 Feishu and QQ bot smoke test
+        if: matrix.group == 'c'
+        run: pnpm smoke:phase10:run
+        env:
+          AGENT_IN_BOX_PHASE10_RESULT: ${{ runner.temp }}/phase10-smoke.json
+
+      - name: Run phase 11 local Web auth, notifications and inbox smoke test
+        if: matrix.group == 'd'
+        run: pnpm smoke:phase11:run
+        env:
+          AGENT_IN_BOX_PHASE11_RESULT: ${{ runner.temp }}/phase11-smoke.json
+
+      - name: Run phase 12 security, recovery and performance smoke test
+        if: matrix.group == 'd'
+        run: pnpm smoke:phase12:run
+        env:
+          AGENT_IN_BOX_PHASE12_RESULT: ${{ runner.temp }}/phase12-smoke.json
+
+      - name: Run phase 13 Windows Guest and mixed-OS smoke test
+        if: matrix.group == 'd'
+        run: pnpm smoke:phase13:run
+        env:
+          AGENT_IN_BOX_PHASE13_RESULT: ${{ runner.temp }}/phase13-smoke.json
+
+      - name: Package Linux guest runtime assets
+        if: matrix.group == 'e'
+        run: pnpm package:guest-runtime
+
+      - name: Run phase 14 model profiles, observer and provisioning smoke test
+        if: matrix.group == 'e'
+        run: pnpm smoke:phase14:run
+        env:
+          AGENT_IN_BOX_PHASE14_RESULT: ${{ runner.temp }}/phase14-smoke.json
+
+      - name: Upload service smoke results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: service-smoke-${{ matrix.group }}-${{ matrix.os }}
+          path: ${{ runner.temp }}/phase*-smoke.json
+          if-no-files-found: warn
           retention-days: 7

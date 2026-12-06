@@ -25,6 +25,8 @@ type fakeProvider struct {
 
 	states       map[string]vmprovider.VmState
 	stateErrors  map[string]error
+	peekErrors   map[string]error
+	peekLookups  []string
 	createErr    error
 	startErr     error
 	stopErr      error
@@ -45,6 +47,7 @@ func newFakeProvider() *fakeProvider {
 	return &fakeProvider{
 		states:      map[string]vmprovider.VmState{},
 		stateErrors: map[string]error{},
+		peekErrors:  map[string]error{},
 		consoleURL:  "vnc://127.0.0.1:5901",
 	}
 }
@@ -138,6 +141,20 @@ func (f *fakeProvider) GetVmState(_ context.Context, vmID string) (vmprovider.Vm
 		return vmprovider.VmState{}, vmprovider.ErrNotFound
 	}
 	f.reconciled = append(f.reconciled, vmID)
+	return state, nil
+}
+
+func (f *fakeProvider) PeekPersistedState(_ context.Context, vmID string) (vmprovider.VmState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.peekLookups = append(f.peekLookups, vmID)
+	if err := f.peekErrors[vmID]; err != nil {
+		return vmprovider.VmState{}, err
+	}
+	state, ok := f.states[vmID]
+	if !ok {
+		return vmprovider.VmState{}, vmprovider.ErrNotFound
+	}
 	return state, nil
 }
 

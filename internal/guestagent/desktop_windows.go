@@ -10,7 +10,6 @@ import (
 	"math"
 	"runtime"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -81,7 +80,24 @@ const (
 )
 
 type windowsDesktop struct {
-	mu sync.Mutex
+	// mu is a capacity-1 semaphore instead of a sync.Mutex so a waiter can
+	// abandon it when its context expires. A stuck GDI call cannot be
+	// cancelled, but an input request queued behind it must still time out.
+	mu chan struct{}
+}
+
+// lock waits for the desktop semaphore or the caller's deadline.
+func (d *windowsDesktop) lock(ctx context.Context) error {
+	select {
+	case d.mu <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (d *windowsDesktop) unlock() {
+	<-d.mu
 }
 
 type windowsInput struct {
@@ -132,7 +148,7 @@ func newDesktop(display string) (Desktop, error) {
 	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
 		return nil, fmt.Errorf("Windows guest desktop requires a 64-bit build (got %s)", runtime.GOARCH)
 	}
-	d := &windowsDesktop{}
+	d := &windowsDesktop{mu: make(chan struct{}, 1)}
 	d.enableDpiAwareness()
 	if _, _, _, _, err := screenMetrics(); err != nil {
 		return nil, err
@@ -260,8 +276,10 @@ func (d *windowsDesktop) requireInteractive() error {
 }
 
 func (d *windowsDesktop) Screenshot(ctx context.Context) (image.Image, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	if err := d.lock(ctx); err != nil {
+		return nil, err
+	}
+	defer d.unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -337,8 +355,10 @@ func (d *windowsDesktop) Screenshot(ctx context.Context) (image.Image, error) {
 }
 
 func (d *windowsDesktop) Input(ctx context.Context, request InputRequest) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	if err := d.lock(ctx); err != nil {
+		return err
+	}
+	defer d.unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}

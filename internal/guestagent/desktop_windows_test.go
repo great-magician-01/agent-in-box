@@ -4,9 +4,11 @@ package guestagent
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestWindowsChordPlan(t *testing.T) {
@@ -35,6 +37,26 @@ func TestWheelClicks(t *testing.T) {
 		if actual := wheelClicks(delta); actual != expected {
 			t.Fatalf("wheelClicks(%v) = %d, want %d", delta, actual, expected)
 		}
+	}
+}
+
+func TestWindowsDesktopLockHonorsContext(t *testing.T) {
+	desktop := &windowsDesktop{mu: make(chan struct{}, 1)}
+	// Simulate a GDI call that is stuck while holding the desktop semaphore.
+	desktop.mu <- struct{}{}
+	t.Cleanup(func() { <-desktop.mu })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	if _, err := desktop.Screenshot(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("screenshot waiting for a stuck desktop did not time out: %v", err)
+	}
+	if err := desktop.Input(ctx, InputRequest{Type: "wait", Milliseconds: 1}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("input waiting for a stuck desktop did not time out: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Fatalf("lock wait ignored the context deadline for %v", elapsed)
 	}
 }
 

@@ -1,31 +1,30 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import net, { type AddressInfo } from "node:net";
-import os from "node:os";
+import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { smokeAccessKey } from "./smoke-auth.mjs";
+import {
+  controlPlaneEnv,
+  createBearerHeaders,
+  createChecks,
+  createTemporaryRoot,
+  delay,
+  freePort,
+  repositoryRoot,
+  resolveResultPath,
+  startControlPlane as startControlPlaneProcess,
+  stopChild,
+  writeJsonFile,
+} from "./smoke-lib.mts";
 
-interface CheckResult {
-  name: string;
-  passed: boolean;
-  detail?: string;
-}
-
-const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const temporary = await mkdtemp(path.join(os.tmpdir(), "agent-in-box-phase11-"));
+const repository = repositoryRoot();
+const temporary = await createTemporaryRoot("agent-in-box-phase11-");
 const configDirectory = path.join(temporary, "config");
-const resultPath =
-  process.env.AGENT_IN_BOX_PHASE11_RESULT?.trim() ||
-  path.join(
-    repository,
-    "tests/phase11/results",
-    `${new Date().toISOString().slice(0, 10)}-smoke.json`,
-  );
-const checks: CheckResult[] = [];
+const resultPath = resolveResultPath("AGENT_IN_BOX_PHASE11_RESULT", "phase11");
+const { checks, passed } = createChecks();
 const children: ChildProcess[] = [];
 const startedAt = new Date().toISOString();
 const controlPlanePort = await freePort();
@@ -38,85 +37,32 @@ const watchdog = setTimeout(() => {
   process.exit(2);
 }, 180_000);
 
-function passed(name: string, detail?: string): void {
-  checks.push({ name, passed: true, ...(detail ? { detail } : {}) });
-  console.log(`PASS: ${name}${detail ? ` — ${detail}` : ""}`);
-}
-
-function delay(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
-}
-
-async function freePort(): Promise<number> {
-  const server = net.createServer();
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const port = (server.address() as AddressInfo).port;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return port;
-}
-
-async function stopChild(child: ChildProcess | undefined, timeoutMs = 15_000): Promise<void> {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const exited = once(child, "exit");
-  child.kill("SIGTERM");
-  const done = await Promise.race([exited.then(() => true), delay(timeoutMs).then(() => false)]);
-  if (!done && child.exitCode === null && child.signalCode === null) {
-    child.kill("SIGKILL");
-    await once(child, "exit");
-  }
-}
-
-function controlPlaneEnv(): NodeJS.ProcessEnv {
-  return {
-    ...process.env,
-    CONTROL_PLANE_HOST: "127.0.0.1",
-    CONTROL_PLANE_PORT: String(controlPlanePort),
-    AGENT_IN_BOX_DATA_ROOT: temporary,
-    AGENT_IN_BOX_CONFIG_DIR: configDirectory,
-    AGENT_IN_BOX_WEB_ROOT: path.join(repository, "apps", "web", "dist"),
-    AGENT_IN_BOX_NOTIFICATION_TICK_MS: "100",
-    AGENT_IN_BOX_INBOX_MAX_BYTES: "1024",
-    NODE_ENV: "test",
-  };
-}
-
 async function startControlPlane(): Promise<void> {
-  controlPlane = spawn(
-    process.execPath,
-    [path.join(repository, "services/control-plane/dist/main.js")],
-    {
-      cwd: repository,
-      env: controlPlaneEnv(),
-      stdio: ["ignore", "inherit", "inherit"],
-    },
-  );
+  controlPlane = await startControlPlaneProcess({
+    repository,
+    port: controlPlanePort,
+    env: controlPlaneEnv({
+      port: controlPlanePort,
+      dataRoot: temporary,
+      configDirectory,
+      webRoot: path.join(repository, "apps", "web", "dist"),
+      extra: {
+        AGENT_IN_BOX_NOTIFICATION_TICK_MS: "100",
+        AGENT_IN_BOX_INBOX_MAX_BYTES: "1024",
+        NODE_ENV: "test",
+      },
+    }),
+    stdio: ["ignore", "inherit", "inherit"],
+    healthErrorMessage: "control plane did not become healthy",
+  });
   children.push(controlPlane);
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    if (controlPlane.exitCode !== null) {
-      throw new Error(`control-plane exited early with ${controlPlane.exitCode}`);
-    }
-    try {
-      const response = await fetch(`${baseUrl}/api/v1/health`, {
-        signal: AbortSignal.timeout(1000),
-      });
-      if (response.ok) return;
-    } catch {
-      // Retry.
-    }
-    await delay(100);
-  }
-  throw new Error("control plane did not become healthy");
 }
 
 function accessKey(): string {
   return smokeAccessKey(configDirectory);
 }
 
-function bearerHeaders(extra: Record<string, string> = {}): Record<string, string> {
-  return { authorization: `Bearer ${accessKey()}`, ...extra };
-}
+const bearerHeaders = createBearerHeaders(accessKey);
 
 async function request(
   route: string,
@@ -548,8 +494,7 @@ try {
     },
     note: "真实控制平面、SQLite、静态 Web 构建、HTTP/WS 和文件流；没有执行真实浏览器/Electron 人工可用性、Windows NSIS 安装、真实更新源或远程 Relay 验收。",
   };
-  await mkdir(path.dirname(resultPath), { recursive: true });
-  await writeFile(resultPath, `${JSON.stringify(result, null, 2)}\n`);
+  await writeJsonFile(resultPath, result);
   console.log(`Phase 11 smoke passed ${checks.length} checks. Result: ${resultPath}`);
 } finally {
   clearTimeout(watchdog);

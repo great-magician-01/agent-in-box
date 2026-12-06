@@ -1,92 +1,60 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { spawn } from "node:child_process";
 import { smokeAuthHeaders } from "./smoke-auth.mjs";
+import {
+  controlPlaneEnv,
+  createTemporaryRoot,
+  repositoryRoot,
+  startControlPlane as startControlPlaneProcess,
+  stopChild,
+} from "./smoke-lib.mts";
 
-const root = path.resolve(import.meta.dirname, "..");
+const root = repositoryRoot();
 const port = Number(process.env.SMOKE_PORT ?? "3981");
 const baseUrl = `http://127.0.0.1:${port}`;
-const temporary = mkdtempSync(path.join(os.tmpdir(), "agent-in-box-smoke-"));
+const temporary = await createTemporaryRoot("agent-in-box-smoke-");
 const configDirectory = path.join(temporary, "config");
 const homeDirectory = path.join(temporary, "home");
 const targetRoot = path.join(temporary, "目标 数据 目录");
 let child = null;
 let log = "";
 
-function controlPlaneEnv() {
-  return {
-    ...process.env,
-    HOME: homeDirectory,
-    USERPROFILE: homeDirectory,
-    LOCALAPPDATA: path.join(homeDirectory, "AppData", "Local"),
-    XDG_CONFIG_HOME: path.join(homeDirectory, ".config"),
-    XDG_DATA_HOME: path.join(homeDirectory, ".local", "share"),
-    AGENT_IN_BOX_CONFIG_DIR: configDirectory,
-    CONTROL_PLANE_HOST: "127.0.0.1",
-    CONTROL_PLANE_PORT: String(port),
-    AGENT_IN_BOX_WEB_ROOT: path.join(root, "apps", "web", "dist"),
-    NODE_ENV: "test",
-  };
+function controlPlaneEnvForScript() {
+  return controlPlaneEnv({
+    port,
+    configDirectory,
+    extra: {
+      HOME: homeDirectory,
+      USERPROFILE: homeDirectory,
+      LOCALAPPDATA: path.join(homeDirectory, "AppData", "Local"),
+      XDG_CONFIG_HOME: path.join(homeDirectory, ".config"),
+      XDG_DATA_HOME: path.join(homeDirectory, ".local", "share"),
+      AGENT_IN_BOX_WEB_ROOT: path.join(root, "apps", "web", "dist"),
+      NODE_ENV: "test",
+    },
+  });
 }
 
 async function startControlPlane() {
-  child = spawn(
-    process.execPath,
-    [path.join(root, "services", "control-plane", "dist", "main.js")],
-    {
-      cwd: root,
-      env: controlPlaneEnv(),
-      stdio: ["ignore", "pipe", "pipe"],
+  child = await startControlPlaneProcess({
+    repository: root,
+    port,
+    env: controlPlaneEnvForScript(),
+    onOutput: (chunk) => {
+      log += chunk;
     },
-  );
-  child.stdout.setEncoding("utf8");
-  child.stderr.setEncoding("utf8");
-  child.stdout.on("data", (chunk) => {
-    log += chunk;
+    healthTimeoutMs: 20_000,
+    healthIntervalMs: 250,
+    healthErrorMessage: "control-plane did not become healthy",
   });
-  child.stderr.on("data", (chunk) => {
-    log += chunk;
-  });
-
-  const deadline = Date.now() + 20_000;
-  while (Date.now() < deadline) {
-    if (child.exitCode !== null) {
-      throw new Error(`control-plane exited early with ${child.exitCode}\n${log}`);
-    }
-    try {
-      const response = await fetch(`${baseUrl}/api/v1/health`, {
-        signal: AbortSignal.timeout(1000),
-      });
-      if (response.ok) {
-        return;
-      }
-    } catch {
-      // Retry until the deadline.
-    }
-    await new Promise((resolve) => setTimeout(resolve, 250));
-  }
-  throw new Error(`control-plane did not become healthy\n${log}`);
 }
 
 async function stopControlPlane() {
-  if (!child || child.exitCode !== null) {
-    child = null;
-    return;
-  }
+  if (!child) return;
   const stopping = child;
   child = null;
-  const exited = new Promise((resolve) => stopping.once("exit", resolve));
-  stopping.kill("SIGTERM");
-  const result = await Promise.race([
-    exited.then(() => "exited"),
-    new Promise((resolve) => setTimeout(() => resolve("timeout"), 5000)),
-  ]);
-  if (result === "timeout" && stopping.exitCode === null) {
-    stopping.kill("SIGKILL");
-    await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 2000))]);
-  }
+  await stopChild(stopping, 5000, { killTimeoutMs: 2000 });
 }
 
 async function json(method, route, body) {

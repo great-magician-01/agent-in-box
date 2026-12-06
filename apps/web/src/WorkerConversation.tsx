@@ -29,7 +29,6 @@ export function WorkerConversation({
 }: WorkerConversationProps): React.JSX.Element {
   const [worker, setWorker] = useState<WorkerView | null>(null);
   const [messages, setMessages] = useState<ConversationMessageRecord[]>([]);
-  const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmAbort, setConfirmAbort] = useState(false);
@@ -70,7 +69,6 @@ export function WorkerConversation({
     loadRequest.current += 1;
     setWorker(null);
     setMessages([]);
-    setText("");
     setBusy(false);
     setError(null);
     setConfirmAbort(false);
@@ -95,12 +93,12 @@ export function WorkerConversation({
     [load],
   );
 
-  async function submit(): Promise<void> {
-    if (!workerId || !text.trim() || !worker || busy) return;
+  async function submit(submittedText: string): Promise<boolean> {
+    if (!workerId || !submittedText.trim() || !worker || busy) return false;
     const targetWorkerId = workerId;
     const epoch = contextEpoch.current;
     const operation = ++operationEpoch.current;
-    const submittedText = text.trim();
+    const value = submittedText.trim();
     const status = worker.worker.status;
     const isCurrent = (): boolean =>
       contextEpoch.current === epoch && operationEpoch.current === operation;
@@ -108,20 +106,21 @@ export function WorkerConversation({
     setError(null);
     try {
       if (status === "running") {
-        await api.workerSteer(targetWorkerId, { text: submittedText });
+        await api.workerSteer(targetWorkerId, { text: value });
       } else if (status === "idle") {
-        await api.workerPrompt(targetWorkerId, { text: submittedText });
+        await api.workerPrompt(targetWorkerId, { text: value });
       } else {
-        await api.workerFollowUp(targetWorkerId, { text: submittedText });
+        await api.workerFollowUp(targetWorkerId, { text: value });
       }
-      if (!isCurrent()) return;
-      setText("");
+      if (!isCurrent()) return false;
       await load();
-      if (!isCurrent()) return;
+      if (!isCurrent()) return false;
       jumpToLatest();
       onChanged?.();
+      return true;
     } catch (cause) {
       if (isCurrent()) setError(errorMessage(cause));
+      return false;
     } finally {
       if (isCurrent()) setBusy(false);
     }
@@ -197,44 +196,15 @@ export function WorkerConversation({
   }
 
   const composer = (
-    <div className={connected ? "composer" : "composer disabled"}>
-      <textarea
-        aria-label="消息"
-        rows={compact ? 2 : 3}
-        value={text}
-        maxLength={4000}
-        onChange={(event) => setText(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-            event.preventDefault();
-            if (!busy && connected && text.trim()) void submit();
-          }
-        }}
-        placeholder={
-          !connected
-            ? "执行环境连接后即可发送消息"
-            : running
-              ? "补充要求，发送后立即指导当前任务"
-              : "描述要在 VM 桌面完成的任务"
-        }
-        disabled={busy || !connected}
-      />
-      <div className="composer-bar">
-        <span className="spacer" />
-        <span className="composer-hint">Enter 发送 · Shift + Enter 换行</span>
-        {running ? <MoreMenu items={abortItems} label="执行操作" /> : null}
-        <button
-          type="button"
-          className="send"
-          aria-label="发送"
-          title="发送"
-          disabled={busy || !connected || !text.trim()}
-          onClick={() => void submit()}
-        >
-          <Send aria-hidden="true" />
-        </button>
-      </div>
-    </div>
+    <WorkerComposer
+      key={workerId}
+      connected={connected}
+      running={running}
+      compact={compact}
+      busy={busy}
+      abortItems={abortItems}
+      onSubmit={submit}
+    />
   );
 
   return (
@@ -335,6 +305,72 @@ export function WorkerConversation({
         }}
         onCancel={() => setConfirmAbort(false)}
       />
+    </div>
+  );
+}
+
+function WorkerComposer({
+  connected,
+  running,
+  compact,
+  busy,
+  abortItems,
+  onSubmit,
+}: {
+  connected: boolean;
+  running: boolean;
+  compact: boolean;
+  busy: boolean;
+  abortItems: MoreMenuItem[];
+  onSubmit(text: string): Promise<boolean>;
+}): React.JSX.Element {
+  // The draft is local: typing no longer rerenders the message timeline.
+  const [text, setText] = useState("");
+
+  async function submit(): Promise<void> {
+    const value = text.trim();
+    if (!value || busy || !connected) return;
+    if (await onSubmit(value)) setText("");
+  }
+
+  return (
+    <div className={connected ? "composer" : "composer disabled"}>
+      <textarea
+        aria-label="消息"
+        rows={compact ? 2 : 3}
+        value={text}
+        maxLength={4000}
+        onChange={(event) => setText(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            void submit();
+          }
+        }}
+        placeholder={
+          !connected
+            ? "执行环境连接后即可发送消息"
+            : running
+              ? "补充要求，发送后立即指导当前任务"
+              : "描述要在 VM 桌面完成的任务"
+        }
+        disabled={busy || !connected}
+      />
+      <div className="composer-bar">
+        <span className="spacer" />
+        <span className="composer-hint">Enter 发送 · Shift + Enter 换行</span>
+        {running ? <MoreMenu items={abortItems} label="执行操作" /> : null}
+        <button
+          type="button"
+          className="send"
+          aria-label="发送"
+          title="发送"
+          disabled={busy || !connected || !text.trim()}
+          onClick={() => void submit()}
+        >
+          <Send aria-hidden="true" />
+        </button>
+      </div>
     </div>
   );
 }

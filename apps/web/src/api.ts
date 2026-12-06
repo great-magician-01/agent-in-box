@@ -283,12 +283,25 @@ export function subscribeImageEvents(
 
 export const TASK_EVENTS_PATH = "/api/v1/events/ws";
 
+/**
+ * Server invalidations are hints, not exact change records. Listeners may
+ * declare the topics they care about; a listener without topics still receives
+ * every invalidation (backwards compatible with servers that omit topics).
+ */
+export type TaskStreamTopic = string;
+
 interface TaskStreamListener {
   onInvalidate: () => void;
   onStateChange?: (state: TaskStreamState) => void;
+  topics?: ReadonlySet<TaskStreamTopic>;
 }
 
+/** Invalidations within one window are coalesced into a single listener call. */
+export const TASK_STREAM_DEBOUNCE_MS = 250;
+
 const taskStreamListeners = new Set<TaskStreamListener>();
+const pendingInvalidations = new Set<TaskStreamListener>();
+let taskStreamInvalidateTimer: number | null = null;
 let taskStreamSocket: WebSocket | null = null;
 let taskStreamRetryTimer: number | null = null;
 let taskStreamRetryMs = 1000;
@@ -297,6 +310,61 @@ let taskStreamState: TaskStreamState = "reconnecting";
 function broadcastTaskStreamState(state: TaskStreamState): void {
   taskStreamState = state;
   for (const listener of taskStreamListeners) listener.onStateChange?.(state);
+}
+
+/** "tasks" and "task" describe the same family for matching purposes. */
+function canonicalTopic(topic: string): string {
+  const lower = topic.trim().toLowerCase();
+  return lower.endsWith("s") ? lower.slice(0, -1) : lower;
+}
+
+function listenerWantsTopics(
+  listener: TaskStreamListener,
+  topics: readonly TaskStreamTopic[] | null,
+): boolean {
+  if (!listener.topics || listener.topics.size === 0 || topics === null || topics.length === 0) {
+    return true;
+  }
+  for (const topic of topics) {
+    const canonical = canonicalTopic(topic);
+    for (const wanted of listener.topics) {
+      const normalized = canonicalTopic(wanted);
+      if (canonical === normalized || canonical.startsWith(normalized + ".")) return true;
+    }
+  }
+  return false;
+}
+
+function flushPendingInvalidations(): void {
+  if (taskStreamInvalidateTimer !== null) {
+    window.clearTimeout(taskStreamInvalidateTimer);
+    taskStreamInvalidateTimer = null;
+  }
+  const listeners = [...pendingInvalidations];
+  pendingInvalidations.clear();
+  for (const listener of listeners) {
+    if (taskStreamListeners.has(listener)) listener.onInvalidate();
+  }
+}
+
+function queueTaskStreamInvalidation(
+  topics: readonly TaskStreamTopic[] | null,
+  options: { immediate?: boolean } = {},
+): void {
+  for (const listener of taskStreamListeners) {
+    if (listenerWantsTopics(listener, topics)) pendingInvalidations.add(listener);
+  }
+  if (pendingInvalidations.size === 0) return;
+  if (options.immediate) {
+    // A fresh connection or a full-sync hint must not wait for the debounce.
+    flushPendingInvalidations();
+    return;
+  }
+  if (taskStreamInvalidateTimer !== null) return;
+  taskStreamInvalidateTimer = window.setTimeout(() => {
+    taskStreamInvalidateTimer = null;
+    flushPendingInvalidations();
+  }, TASK_STREAM_DEBOUNCE_MS);
 }
 
 function scheduleTaskStreamReconnect(): void {
@@ -317,15 +385,24 @@ function connectTaskStream(): void {
   socket.onopen = () => {
     taskStreamRetryMs = 1000;
     broadcastTaskStreamState("live");
-    for (const listener of taskStreamListeners) listener.onInvalidate();
+    // Reconnects may have missed hints, so always run one full refresh.
+    queueTaskStreamInvalidation(null, { immediate: true });
   };
   socket.onmessage = (message: MessageEvent) => {
     if (typeof message.data !== "string") return;
     try {
-      const event = JSON.parse(message.data) as { type?: unknown };
-      if (event.type === "invalidate") {
-        for (const listener of taskStreamListeners) listener.onInvalidate();
+      const event = JSON.parse(message.data) as {
+        type?: unknown;
+        topic?: unknown;
+        topics?: unknown;
+      };
+      if (event.type !== "invalidate") return;
+      if (Array.isArray(event.topics)) {
+        const topics = event.topics.filter((item): item is string => typeof item === "string");
+        queueTaskStreamInvalidation(topics.length > 0 ? topics : null);
+        return;
       }
+      queueTaskStreamInvalidation(typeof event.topic === "string" ? [event.topic] : null);
     } catch {
       // Invalid hints are ignored; the next reconnect always performs full sync.
     }
@@ -347,21 +424,29 @@ function connectTaskStream(): void {
 export function subscribeTaskEvents(
   onInvalidate: () => void,
   onStateChange?: (state: TaskStreamState) => void,
+  options: { topics?: readonly TaskStreamTopic[] } = {},
 ): () => void {
   const listener: TaskStreamListener = {
     onInvalidate,
     ...(onStateChange ? { onStateChange } : {}),
+    ...(options.topics && options.topics.length > 0 ? { topics: new Set(options.topics) } : {}),
   };
   taskStreamListeners.add(listener);
   onStateChange?.(taskStreamState);
   connectTaskStream();
   return () => {
     taskStreamListeners.delete(listener);
+    pendingInvalidations.delete(listener);
     if (taskStreamListeners.size === 0) {
       if (taskStreamRetryTimer !== null) {
         window.clearTimeout(taskStreamRetryTimer);
         taskStreamRetryTimer = null;
       }
+      if (taskStreamInvalidateTimer !== null) {
+        window.clearTimeout(taskStreamInvalidateTimer);
+        taskStreamInvalidateTimer = null;
+      }
+      pendingInvalidations.clear();
       const socket = taskStreamSocket;
       taskStreamSocket = null;
       socket?.close();
@@ -676,7 +761,21 @@ export const api = {
     apiFetch<RouterToolCallRecord[]>(`/api/v1/router/tool-calls?limit=${limit}`),
   taskBoard: (filters: TaskListFilters = {}) =>
     apiFetch<TaskBoardSnapshot>(`/api/v1/tasks/board${taskBoardQuery(filters)}`),
-  taskDetail: (id: string) => apiFetch<TaskDetail>(`/api/v1/tasks/${encodeURIComponent(id)}`),
+  taskDetail: (
+    id: string,
+    input: { eventLimit?: number; eventOffset?: number; signal?: AbortSignal } = {},
+  ) => {
+    const query = new URLSearchParams();
+    if (input.eventLimit !== undefined) query.set("eventLimit", String(input.eventLimit));
+    if (input.eventOffset !== undefined && input.eventOffset > 0) {
+      query.set("eventOffset", String(input.eventOffset));
+    }
+    const encoded = query.toString();
+    return apiFetch<TaskDetail>(
+      `/api/v1/tasks/${encodeURIComponent(id)}${encoded ? `?${encoded}` : ""}`,
+      input.signal ? { signal: input.signal } : {},
+    );
+  },
   createTask: (body: TaskCreateRequest, idempotencyKey: string) =>
     apiFetch<TaskCreateResult>("/api/v1/tasks", {
       method: "POST",
@@ -702,8 +801,19 @@ export const api = {
       `/api/v1/tasks/${encodeURIComponent(taskId)}/artifacts/${encodeURIComponent(artifactId)}/verify`,
       { method: "POST" },
     ),
-  taskTrace: (taskId: string) =>
-    apiFetch<TaskTraceView>(`/api/v1/tasks/${encodeURIComponent(taskId)}/trace`),
+  taskTrace: (
+    taskId: string,
+    input: { limit?: number; offset?: number; signal?: AbortSignal } = {},
+  ) => {
+    const query = new URLSearchParams();
+    if (input.limit !== undefined) query.set("limit", String(input.limit));
+    if (input.offset !== undefined && input.offset > 0) query.set("offset", String(input.offset));
+    const encoded = query.toString();
+    return apiFetch<TaskTraceView>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/trace${encoded ? `?${encoded}` : ""}`,
+      input.signal ? { signal: input.signal } : {},
+    );
+  },
   approvals: (taskId?: string) =>
     apiFetch<CuaApprovalRecord[]>(
       `/api/v1/approvals${taskId ? `?taskId=${encodeURIComponent(taskId)}` : ""}`,

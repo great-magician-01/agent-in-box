@@ -70,7 +70,6 @@ export function WorkerPanel({
       project.bindings[0]?.vm.id ??
       "",
   );
-  const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [loadingWorkers, setLoadingWorkers] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -124,7 +123,6 @@ export function WorkerPanel({
     setWorkersProjectId(null);
     setSelectedWorkerId(null);
     setMessages([]);
-    setText("");
     setResumeNotice(null);
     setSwitchNotice(null);
     setError(null);
@@ -200,7 +198,6 @@ export function WorkerPanel({
     if (previousWorkerId.current === selectedWorkerId) return;
     previousWorkerId.current = selectedWorkerId;
     setMessages([]);
-    setText("");
     setResumeNotice(null);
     setSwitchNotice(null);
     setError(null);
@@ -242,14 +239,16 @@ export function WorkerPanel({
     selected !== null && !connected && ["archived", "failed"].includes(selected.worker.status);
 
   const run = useCallback(
-    async (operation: () => Promise<unknown>): Promise<void> => {
+    async (operation: () => Promise<unknown>): Promise<boolean> => {
       setBusy(true);
       setError(null);
       try {
         await operation();
         onChanged();
+        return true;
       } catch (cause) {
         setError(errorMessage(cause));
+        return false;
       } finally {
         setBusy(false);
       }
@@ -313,13 +312,16 @@ export function WorkerPanel({
     }
   }
 
-  async function submit(mode: "prompt" | "steer" | "follow_up"): Promise<void> {
-    if (!selected || !text.trim()) return;
-    await run(async () => {
-      if (mode === "prompt") await api.workerPrompt(selected.worker.id, { text: text.trim() });
-      if (mode === "steer") await api.workerSteer(selected.worker.id, { text: text.trim() });
-      if (mode === "follow_up") await api.workerFollowUp(selected.worker.id, { text: text.trim() });
-      setText("");
+  async function submit(
+    mode: "prompt" | "steer" | "follow_up",
+    submittedText: string,
+  ): Promise<boolean> {
+    if (!selected || !submittedText.trim()) return false;
+    const value = submittedText.trim();
+    return run(async () => {
+      if (mode === "prompt") await api.workerPrompt(selected.worker.id, { text: value });
+      if (mode === "steer") await api.workerSteer(selected.worker.id, { text: value });
+      if (mode === "follow_up") await api.workerFollowUp(selected.worker.id, { text: value });
     });
   }
 
@@ -578,90 +580,17 @@ export function WorkerPanel({
                 )}
               </div>
 
-              <label className="field">
-                <span>任务描述</span>
-                <textarea
-                  rows={3}
-                  value={text}
-                  maxLength={4000}
-                  onChange={(event) => setText(event.target.value)}
-                  placeholder="描述要在虚拟机桌面上完成的任务"
-                  disabled={busy || !connected}
-                />
-              </label>
-
-              <div className="worker-composer">
-                {canResume ? (
-                  <>
-                    <button
-                      type="button"
-                      className="secondary sm"
-                      disabled={busy}
-                      onClick={() => void resumeWorker(selected?.worker.id ?? "", "auto")}
-                    >
-                      恢复会话
-                    </button>
-                    <button
-                      type="button"
-                      className="ghost sm"
-                      disabled={busy}
-                      onClick={() => void resumeWorker(selected?.worker.id ?? "", "summary")}
-                    >
-                      按摘要恢复
-                    </button>
-                  </>
-                ) : null}
-                <button
-                  type="button"
-                  className="secondary sm"
-                  disabled={busy || !running || !text.trim()}
-                  onClick={() => void submit("steer")}
-                >
-                  插入当前回合
-                </button>
-                <button
-                  type="button"
-                  className="secondary sm"
-                  disabled={busy || !connected || !text.trim()}
-                  onClick={() => void submit("follow_up")}
-                >
-                  加入后续回合
-                </button>
-                <span className="spacer" />
-                <MoreMenu
-                  label="Worker 危险操作"
-                  items={[
-                    {
-                      id: "abort",
-                      label: "中止当前回合",
-                      description: "停止正在进行的桌面操作",
-                      icon: Square,
-                      danger: true,
-                      disabled: busy || !connected || !running,
-                      onSelect: () => setConfirmKind("abort"),
-                    },
-                    {
-                      id: "archive",
-                      label: "归档 Worker 会话",
-                      description: "保留归档，可随时恢复",
-                      icon: Archive,
-                      danger: true,
-                      disabled: busy || !connected || running,
-                      onSelect: () => setConfirmKind("archive"),
-                    },
-                  ]}
-                />
-                <button
-                  type="button"
-                  className="send-btn"
-                  aria-label={running ? "Worker 正在执行" : "发送任务"}
-                  title={running ? "Worker 正在执行" : "发送任务"}
-                  disabled={busy || !canPrompt || !text.trim()}
-                  onClick={() => void submit("prompt")}
-                >
-                  <Send aria-hidden="true" />
-                </button>
-              </div>
+              <WorkerTaskComposer
+                key={projectId + ":" + (selected?.worker.id ?? "")}
+                connected={connected}
+                running={running}
+                canPrompt={canPrompt}
+                canResume={canResume}
+                busy={busy}
+                onSubmit={submit}
+                onResume={(mode) => void resumeWorker(selected?.worker.id ?? "", mode)}
+                onConfirm={setConfirmKind}
+              />
 
               <p className="muted xs">
                 插入当前回合会进入正在运行的回合；后续回合在下一回合加入。取消任务由任务看板触发，Worker
@@ -689,6 +618,124 @@ export function WorkerPanel({
         onCancel={() => setConfirmKind(null)}
       />
     </section>
+  );
+}
+
+function WorkerTaskComposer({
+  connected,
+  running,
+  canPrompt,
+  canResume,
+  busy,
+  onSubmit,
+  onResume,
+  onConfirm,
+}: {
+  connected: boolean;
+  running: boolean;
+  canPrompt: boolean;
+  canResume: boolean;
+  busy: boolean;
+  onSubmit(mode: "prompt" | "steer" | "follow_up", text: string): Promise<boolean>;
+  onResume(mode: "auto" | "summary"): void;
+  onConfirm(kind: "abort" | "archive"): void;
+}): React.JSX.Element {
+  // Draft text is local so typing does not rerender the message history.
+  const [text, setText] = useState("");
+
+  async function submit(mode: "prompt" | "steer" | "follow_up"): Promise<void> {
+    const value = text.trim();
+    if (!value || busy) return;
+    if (await onSubmit(mode, value)) setText("");
+  }
+
+  return (
+    <>
+      <label className="field">
+        <span>任务描述</span>
+        <textarea
+          rows={3}
+          value={text}
+          maxLength={4000}
+          onChange={(event) => setText(event.target.value)}
+          placeholder="描述要在虚拟机桌面上完成的任务"
+          disabled={busy || !connected}
+        />
+      </label>
+
+      <div className="worker-composer">
+        {canResume ? (
+          <>
+            <button
+              type="button"
+              className="secondary sm"
+              disabled={busy}
+              onClick={() => onResume("auto")}
+            >
+              恢复会话
+            </button>
+            <button
+              type="button"
+              className="ghost sm"
+              disabled={busy}
+              onClick={() => onResume("summary")}
+            >
+              按摘要恢复
+            </button>
+          </>
+        ) : null}
+        <button
+          type="button"
+          className="secondary sm"
+          disabled={busy || !running || !text.trim()}
+          onClick={() => void submit("steer")}
+        >
+          插入当前回合
+        </button>
+        <button
+          type="button"
+          className="secondary sm"
+          disabled={busy || !connected || !text.trim()}
+          onClick={() => void submit("follow_up")}
+        >
+          加入后续回合
+        </button>
+        <span className="spacer" />
+        <MoreMenu
+          label="Worker 危险操作"
+          items={[
+            {
+              id: "abort",
+              label: "中止当前回合",
+              description: "停止正在进行的桌面操作",
+              icon: Square,
+              danger: true,
+              disabled: busy || !connected || !running,
+              onSelect: () => onConfirm("abort"),
+            },
+            {
+              id: "archive",
+              label: "归档 Worker 会话",
+              description: "保留归档，可随时恢复",
+              icon: Archive,
+              danger: true,
+              disabled: busy || !connected || running,
+              onSelect: () => onConfirm("archive"),
+            },
+          ]}
+        />
+        <button
+          type="button"
+          className="send-btn"
+          aria-label={running ? "Worker 正在执行" : "发送任务"}
+          title={running ? "Worker 正在执行" : "发送任务"}
+          disabled={busy || !canPrompt || !text.trim()}
+          onClick={() => void submit("prompt")}
+        >
+          <Send aria-hidden="true" />
+        </button>
+      </div>
+    </>
   );
 }
 

@@ -15,6 +15,7 @@ import {
   ListChecks,
   MessageSquare,
   Monitor,
+  RefreshCw,
   Route,
   ShieldAlert,
   X,
@@ -296,15 +297,26 @@ export function NotificationCenter({
           title="通知"
           sub="任务、审批、Worker、虚拟机和系统消息"
           actions={
-            <button
-              type="button"
-              className="primary"
-              disabled={busy || unreadCount === 0}
-              onClick={() => void run(state.markAllRead)}
-            >
-              <CheckCheck aria-hidden="true" />
-              {busy ? "处理中…" : "全部标为已读"}
-            </button>
+            <>
+              <button
+                type="button"
+                className="secondary"
+                disabled={busy}
+                onClick={() => void run(state.reload)}
+              >
+                <RefreshCw aria-hidden="true" />
+                刷新
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy || unreadCount === 0}
+                onClick={() => void run(state.markAllRead)}
+              >
+                <CheckCheck aria-hidden="true" />
+                {busy ? "处理中…" : "全部标为已读"}
+              </button>
+            </>
           }
         />
 

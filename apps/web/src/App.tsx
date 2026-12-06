@@ -155,6 +155,7 @@ export function App(): React.JSX.Element {
     if (auth.state !== "anonymous" || !bridge) return;
     let attempts = 0;
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       attempts += 1;
       if (attempts > 60) {
         window.clearInterval(timer);
@@ -247,6 +248,8 @@ function AuthenticatedApp({
   const [pendingRestart, setPendingRestart] = useState<PendingRestart | null>(null);
   const [restartBusy, setRestartBusy] = useState(false);
   const [restartMessage, setRestartMessage] = useState<string | null>(null);
+  const [syncWarning, setSyncWarning] = useState<string | null>(null);
+  const refreshInFlight = useRef(false);
   const [route, setRoute] = useState<AppRoute>(() => parseRoute(window.location.hash));
   const view = route.view;
   const compactShell = useMediaQuery("(max-width: 900px)");
@@ -403,15 +406,29 @@ function AuthenticatedApp({
   const notifications = useNotificationCenter(bridge, () => navigate("notifications"));
 
   const refresh = useCallback(async (silent = false): Promise<HealthResponse | null> => {
+    // The reconnect loop ticks every 3s; a slow request must not stack a
+    // second health probe on top of the first.
+    if (refreshInFlight.current) return null;
+    refreshInFlight.current = true;
     if (!silent) {
       setConnection((current) => (current.state === "online" ? current : { state: "loading" }));
     }
     try {
       const health = await api.health();
-      const [nextOnboarding, nextRuntime] = await Promise.all([api.onboarding(), api.runtime()]);
+      // Health alone decides connectivity. Onboarding/runtime are auxiliary
+      // snapshots and can fail independently while the plane is up.
       setConnection({ state: "online", health });
-      setOnboarding(nextOnboarding);
-      setRuntime(nextRuntime);
+      const [nextOnboarding, nextRuntime] = await Promise.allSettled([
+        api.onboarding(),
+        api.runtime(),
+      ]);
+      if (nextOnboarding.status === "fulfilled") setOnboarding(nextOnboarding.value);
+      if (nextRuntime.status === "fulfilled") setRuntime(nextRuntime.value);
+      setSyncWarning(
+        nextOnboarding.status === "rejected" || nextRuntime.status === "rejected"
+          ? "已连接本地服务，但部分配置未能刷新；稍后会自动重试。"
+          : null,
+      );
       setPendingRestart((current) =>
         current && health.startedAt !== current.previousStartedAt ? null : current,
       );
@@ -419,6 +436,8 @@ function AuthenticatedApp({
     } catch (error) {
       setConnection({ state: "offline", message: errorMessage(error) });
       return null;
+    } finally {
+      refreshInFlight.current = false;
     }
   }, []);
 
@@ -431,6 +450,15 @@ function AuthenticatedApp({
       void refresh(true);
     }
   }, [desktopStatus?.controlPlane.state, refresh]);
+
+  useEffect(() => {
+    function onVisibility(): void {
+      // Polling pauses while hidden; refresh once as soon as the tab returns.
+      if (!document.hidden) void refresh(true);
+    }
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [refresh]);
 
   useEffect(() => {
     if (!onboarding?.restartRequired || pendingRestart) {
@@ -447,6 +475,7 @@ function AuthenticatedApp({
 
   useEffect(() => {
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       if (connection.state === "offline") {
         void refresh(true);
         return;
@@ -671,6 +700,11 @@ function AuthenticatedApp({
           </div>
         )}
         {desktopError && <div className="notice">桌面桥接异常：{desktopError}</div>}
+        {syncWarning && (
+          <div className="notice small" role="status">
+            {syncWarning}
+          </div>
+        )}
 
         <main
           id="main-content"

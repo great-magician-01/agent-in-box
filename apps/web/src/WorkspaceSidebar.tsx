@@ -87,6 +87,8 @@ export function WorkspaceSidebar({
   const [theme, setTheme] = useState<ThemePreference>(() => getThemePreference());
   const loadInFlight = useRef(false);
   const loadQueued = useRef(false);
+  const expandedRef = useRef<Set<string>>(new Set());
+  const titlesRequest = useRef(0);
   const sidebarRef = useModalFocus<HTMLElement>(modal, onCollapse);
   const newSessionTriggerRef = useRef<HTMLButtonElement | null>(null);
   const newSessionMenuRef = useRef<HTMLDivElement | null>(null);
@@ -140,17 +142,6 @@ export function WorkspaceSidebar({
             if (current.size > 0) return current;
             return new Set(nextProjects.slice(0, 1).map((item) => item.project.id));
           });
-          // Conversation names live on the project detail, not on WorkerRecord.
-          const details = await Promise.all(
-            nextProjects.map((item) => api.project(item.project.id).catch(() => null)),
-          );
-          const titles = new Map<string, string>();
-          for (const detail of details) {
-            for (const conversation of detail?.conversations ?? []) {
-              titles.set(conversation.id, conversation.title || "新会话");
-            }
-          }
-          setConversationTitles(titles);
           setError(null);
         } catch (cause) {
           setError(errorMessage(cause));
@@ -161,17 +152,48 @@ export function WorkspaceSidebar({
     }
   }, []);
 
+  // Conversation names live on the project detail, not on WorkerRecord. Only
+  // expanded projects are fetched, so a large workspace stays at 2 requests
+  // per invalidation instead of 2 + N.
+  const loadTitles = useCallback(async (projectIds: readonly string[]): Promise<void> => {
+    const request = ++titlesRequest.current;
+    if (projectIds.length === 0) return;
+    const details = await Promise.all(
+      projectIds.map((projectId) => api.project(projectId).catch(() => null)),
+    );
+    if (request !== titlesRequest.current) return;
+    setConversationTitles((current) => {
+      const next = new Map(current);
+      for (const detail of details) {
+        for (const conversation of detail?.conversations ?? []) {
+          next.set(conversation.id, conversation.title || "新会话");
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    expandedRef.current = expanded;
+    if (expanded.size > 0) void loadTitles([...expanded]);
+  }, [expanded, loadTitles]);
+
   useEffect(() => {
     void load();
-  }, [load, revision]);
+    if (expandedRef.current.size > 0) void loadTitles([...expandedRef.current]);
+  }, [load, revision, loadTitles]);
 
   useEffect(
     () =>
       subscribeTaskEvents(
-        () => void load(),
+        () => {
+          void load();
+          void loadTitles([...expandedRef.current]);
+        },
         () => undefined,
+        { topics: ["task", "project", "worker"] },
       ),
-    [load],
+    [load, loadTitles],
   );
 
   function toggleProject(projectId: string): void {

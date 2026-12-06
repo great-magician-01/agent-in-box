@@ -46,10 +46,15 @@ export function WorkManager({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
+  const [projectVersion, setProjectVersion] = useState(0);
+  const [taskVersion, setTaskVersion] = useState(0);
   const [focusedConversationId, setFocusedConversationId] = useState<string | null>(null);
   const [focusedWorkerId, setFocusedWorkerId] = useState<string | null>(null);
   const [projectTab, setProjectTab] = useState<ProjectTab>("overview");
   const selectedProjectRef = useRef<string | null>(null);
+  const selectedTaskIdRef = useRef<string | null>(focusTaskId ?? null);
+  const projectSignatureRef = useRef<string | null>(null);
+  const taskSignatureRef = useRef<string | null>(null);
   const handledWorkerFocusRef = useRef<string | null>(null);
   const inFlightRef = useRef(false);
   const queuedRefreshRef = useRef(false);
@@ -79,8 +84,27 @@ export function WorkManager({
             selectedProjectRef.current = firstId;
             setSelectedProjectId(firstId);
           }
+          // Only a real change to the selected entities may cascade into
+          // detail refetches; plain polling must not.
+          const selectedId = selectedProjectRef.current;
+          const selectedProjectView = nextProjects.find((view) => view.project.id === selectedId);
+          const projectSignature = selectedProjectView?.project.updatedAt ?? null;
+          if (projectSignature !== projectSignatureRef.current) {
+            projectSignatureRef.current = projectSignature;
+            setProjectVersion((value) => value + 1);
+            setRevision((value) => value + 1);
+          }
+          const selectedTask = nextBoard.tasks.find(
+            (task) => task.id === selectedTaskIdRef.current,
+          );
+          const taskSignature = selectedTask
+            ? selectedTask.updatedAt + ":" + selectedTask.status
+            : null;
+          if (taskSignature !== taskSignatureRef.current) {
+            taskSignatureRef.current = taskSignature;
+            setTaskVersion((value) => value + 1);
+          }
           setError(null);
-          setRevision((value) => value + 1);
         } catch (cause) {
           setError(errorMessage(cause));
         }
@@ -107,6 +131,10 @@ export function WorkManager({
   useEffect(() => {
     setSelectedTaskId(focusTaskId ?? null);
   }, [focusTaskId]);
+
+  useEffect(() => {
+    selectedTaskIdRef.current = selectedTaskId;
+  }, [selectedTaskId]);
 
   const selectTask = useCallback(
     (taskId: string | null) => {
@@ -135,7 +163,7 @@ export function WorkManager({
     return () => {
       active = false;
     };
-  }, [selectedProjectId, revision]);
+  }, [selectedProjectId, projectVersion]);
 
   useEffect(() => {
     if (!selectedTaskId) {
@@ -144,7 +172,7 @@ export function WorkManager({
     }
     let active = true;
     void api
-      .taskDetail(selectedTaskId)
+      .taskDetail(selectedTaskId, { eventLimit: 200 })
       .then((detail) => {
         if (active) setTaskDetail(detail);
       })
@@ -154,7 +182,7 @@ export function WorkManager({
     return () => {
       active = false;
     };
-  }, [selectedTaskId, revision]);
+  }, [selectedTaskId, taskVersion]);
 
   const selectProject = useCallback((projectId: string) => {
     const changed = selectedProjectRef.current !== projectId;
@@ -262,7 +290,7 @@ export function WorkManager({
           selectedProject={selectedDetail}
           taskDetail={taskDetail}
           selectedTaskId={selectedTaskId}
-          revision={revision}
+          revision={taskVersion}
           onSelectTask={selectTask}
           onSelectProject={selectProject}
           onOpenConversation={openConversation}

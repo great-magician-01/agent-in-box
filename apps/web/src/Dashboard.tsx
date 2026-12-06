@@ -42,7 +42,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import type { AppView, SettingsSection } from "./routes";
-import { api, ApiRequestError } from "./api";
+import { api, ApiRequestError, subscribeTaskEvents } from "./api";
 import { Select } from "./Select";
 import { chooseDirectory, savePreferences } from "./desktop";
 import { WorkManager, type WorkView } from "./WorkManager";
@@ -285,17 +285,29 @@ export function Dashboard({
       setAutoArchive(nextSettings.workerLifecycle.autoArchiveEnabled);
       setIdleMinutes(String(Math.round(nextSettings.workerLifecycle.idleTimeoutMs / 60_000)));
 
+      // The board and VM list only feed the overview; settings pages must not
+      // pay for two aggregates on every visit or invalidation.
+      if (view !== "overview") return;
       const [taskResult, vmResult] = await Promise.allSettled([api.taskBoard(), api.vms()]);
-      setTasks(taskResult.status === "fulfilled" ? taskResult.value : null);
-      setVms(vmResult.status === "fulfilled" ? vmResult.value : null);
+      if (taskResult.status === "fulfilled") setTasks(taskResult.value);
+      if (vmResult.status === "fulfilled") setVms(vmResult.value);
     } catch (error) {
       setLoadError(errorMessage(error));
     }
-  }, [runtime.dataRoot]);
+  }, [runtime.dataRoot, view]);
 
   useEffect(() => {
     void reload();
   }, [reload]);
+
+  useEffect(() => {
+    if (view !== "overview") return;
+    // Debounced invalidations keep overview totals in step with task and VM
+    // mutations instead of freezing on the value read at startup.
+    return subscribeTaskEvents(() => void reload(), undefined, {
+      topics: ["task", "vm", "worker", "project", "resource"],
+    });
+  }, [view, reload]);
 
   useEffect(() => {
     if (!bridge) {

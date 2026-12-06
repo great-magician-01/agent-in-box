@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.0](https://github.com/great-magician-01/agent-in-box/compare/v0.2.0...v0.3.0) (2026-12-06)
+
+
+### Features
+
+* apply the project-wide optimization review ([d714545](https://github.com/great-magician-01/agent-in-box/commit/d714545da581703d1ce69fda4bb5ce1a0e2407b7))
+* **control-plane:** read-only snapshots, batched reconciliation and retention ([0de23f8](https://github.com/great-magician-01/agent-in-box/commit/0de23f88900dff86a9fe2f906a2c0c66399229c9))
+* **desktop:** keep verified downloads and prune update artifacts ([dea262a](https://github.com/great-magician-01/agent-in-box/commit/dea262abfe09ef33b4488868f8a64cfc552f94cd))
+* **go:** harden VM lifecycle crash windows and guest agent timeouts ([bf09113](https://github.com/great-magician-01/agent-in-box/commit/bf0911347383e768685dbe662355c1af1bb91674))
+* **web:** debounce invalidations, page traces lazily and guard polling ([a52a8df](https://github.com/great-magician-01/agent-in-box/commit/a52a8df696d367b0fb9910b77a9a083969c364b1))
+
+
+### Performance Improvements
+
+* bound long-running resource and memory growth ([62dde18](https://github.com/great-magician-01/agent-in-box/commit/62dde1864870e859c446c75d60f0ecc4dd77b8a0))
+* bound long-running resource and memory growth ([ddd2082](https://github.com/great-magician-01/agent-in-box/commit/ddd2082d229b29a941762ae6ea9ecd95d48a3749))
+
 ## [0.2.0](https://github.com/great-magician-01/agent-in-box/compare/v0.1.3...v0.2.0) (2026-12-04)
 
 

@@ -333,6 +333,7 @@ export function VmManager({
     host,
     hostReserveBytes,
     supervisorAvailable,
+    onCreateStart: () => setFeedback(null),
     onCreated: (created) => {
       setVms((current) =>
         current
@@ -343,6 +344,7 @@ export function VmManager({
           : current,
       );
       setCreateOpen(false);
+      setConsoles({});
       setSelectedVmId(created.vm.id);
       setDetailTab("overview");
       setFeedback({

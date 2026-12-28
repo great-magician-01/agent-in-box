@@ -30,6 +30,7 @@ const task: TaskRecord = {
   vmId: "vm-1",
   originConversationId: "conversation-1",
   assignedWorkerId: "worker-1",
+  targetWorkerId: null,
   parentTaskId: null,
   objective: "Verify the desktop",
   status: "running",

@@ -33,6 +33,7 @@ interface UseVmCreateFormInput {
   host: HostInspectionReport | null;
   hostReserveBytes: number;
   supervisorAvailable: boolean;
+  onCreateStart(): void;
   onCreated(created: VmInstanceView): void;
 }
 
@@ -98,6 +99,7 @@ export function useVmCreateForm(input: UseVmCreateFormInput): VmCreateFormContro
     if (!body) return;
     setCreateBusy(true);
     setCreateError(null);
+    input.onCreateStart();
     try {
       const created = await api.createVm(body);
       if (!mountedRef.current) return;

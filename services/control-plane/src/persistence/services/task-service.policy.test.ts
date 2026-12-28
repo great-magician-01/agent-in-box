@@ -17,6 +17,7 @@ function task(overrides: Partial<TaskRecord> = {}): TaskRecord {
     vmId: "vm-1",
     originConversationId: "conversation-1",
     assignedWorkerId: null,
+    targetWorkerId: null,
     parentTaskId: null,
     objective: "objective",
     status: "queued",

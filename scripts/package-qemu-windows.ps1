@@ -4,7 +4,7 @@
 # expected by the VM Supervisor and QemuToolchainManager.
 param(
   [string]$OutputDirectory = "release/qemu",
-  [string]$Version = "11.1.3"
+  [string]$Version = "11.1.4"
 )
 
 $ErrorActionPreference = "Stop"

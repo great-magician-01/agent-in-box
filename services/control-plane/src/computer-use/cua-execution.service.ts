@@ -1,18 +1,14 @@
-import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { Inject, Injectable, Logger, Optional } from "@nestjs/common";
 import { sql, type Kysely } from "kysely";
 import {
   assertActionFitsDisplay,
   computerActionSignature,
-  convertComputerActionCoordinates,
   validateComputerAction,
   type ComputerAction,
 } from "@agent-in-box/computer-use";
 import type {
   ComputerActionType,
-  CuaActionRecord,
   CuaActionStatus,
   CuaApprovalRecord,
   CuaCompleteRequest,
@@ -21,21 +17,17 @@ import type {
   CuaPolicy,
   CuaScreenshotKind,
   CuaScreenshotRecord,
-  GuestInputAction,
   GuestVerifyCheck,
   HumanVerificationRecord,
   TaskExecutionStateView,
   TaskRecord,
   TaskTraceView,
 } from "@agent-in-box/protocol";
-import { guestPathEqualsOrWithin, isSafeAbsoluteGuestPath } from "@agent-in-box/domain";
 import { toHumanVerificationRecord } from "../persistence/mappers";
 import { redactText } from "../security/redaction";
 import { PersistenceError } from "../persistence/errors";
 import type { DatabaseSchema } from "../persistence/schema";
 
-const MAX_TASK_SCREENSHOT_BYTES = 512 * 1024 * 1024;
-const MAX_SCREENSHOT_BYTES = 64 * 1024 * 1024;
 import { nowIso } from "../persistence/time";
 import { KYSELY } from "../persistence/tokens";
 import { LeaseRepository } from "../persistence/repositories/lease-repository";
@@ -44,6 +36,20 @@ import { GuestService } from "../vms/guest.service";
 import { ApprovalService } from "./approval.service";
 import { CuaPolicyService } from "./cua-policy.service";
 import type { CuaTokenContext } from "./cua-token.service";
+import {
+  approvalSummary,
+  convertActionForDisplay,
+  isHumanRequiredGuestError,
+  isWaitAction,
+  nextActionStreaks,
+  pathAllowed,
+  toActionRecord,
+  toGuestAction,
+  toScreenshotRecord,
+  validateActionId,
+  validateCompletion,
+} from "./cua-execution.policy";
+import { CuaScreenshotStore } from "./cua-screenshot-store";
 
 export const CUA_EXECUTION_OPTIONS = Symbol("AGENT_IN_BOX_CUA_EXECUTION_OPTIONS");
 
@@ -116,8 +122,6 @@ interface ExecutionPatch {
   outcome?: string | null;
 }
 
-const WAIT_ACTION = new Set<ComputerActionType>(["wait"]);
-
 @Injectable()
 export class CuaExecutionService {
   private readonly logger = new Logger(CuaExecutionService.name);
@@ -132,6 +136,7 @@ export class CuaExecutionService {
   private screenshotCacheBytes = 0;
   private readonly screenshotCacheByteLimit: number;
   private static readonly SCREENSHOT_CACHE_LIMIT = 16;
+  private readonly screenshots: CuaScreenshotStore;
 
   constructor(
     @Inject(KYSELY) private readonly db: Kysely<DatabaseSchema>,
@@ -146,6 +151,7 @@ export class CuaExecutionService {
     // Base64 strings live on the heap. Entry count alone allowed 16 maximum-size
     // screenshots to retain far more memory than intended.
     this.screenshotCacheByteLimit = Math.max(1, options.screenshotCacheBytes ?? 64 * 1024 * 1024);
+    this.screenshots = new CuaScreenshotStore(db, this.now);
   }
 
   async startExecution(input: {
@@ -374,7 +380,7 @@ export class CuaExecutionService {
       }
       const screenshotId =
         input.screenshotId ?? ("screenshotId" in action ? action.screenshotId : undefined);
-      if (!WAIT_ACTION.has(action.type) && !screenshotId) {
+      if (!isWaitAction(action.type) && !screenshotId) {
         await this.recordRejectedAction(
           binding,
           input,
@@ -385,7 +391,7 @@ export class CuaExecutionService {
       }
       const execution = await this.execution(binding.task.id);
       if (!execution) throw new PersistenceError("conflict", "任务没有执行状态记录");
-      if (execution.requiresObservation && !WAIT_ACTION.has(action.type)) {
+      if (execution.requiresObservation && !isWaitAction(action.type)) {
         await this.recordRejectedAction(
           binding,
           input,
@@ -421,7 +427,7 @@ export class CuaExecutionService {
         }
       }
 
-      const converted = await this.convertAction(action, binding, source);
+      const converted = convertActionForDisplay(action, source);
       const actionId = validateActionId(input.actionId) ?? randomUUID();
       const replay = await this.replayAction(actionId, binding, converted);
       if (replay) return replay;
@@ -877,20 +883,7 @@ export class CuaExecutionService {
     taskId: string,
     screenshotId: string,
   ): Promise<{ data: Buffer; record: CuaScreenshotRecord }> {
-    const row = await this.db
-      .selectFrom("cua_screenshots")
-      .selectAll()
-      .where("id", "=", screenshotId)
-      .where("task_id", "=", taskId)
-      .executeTakeFirst();
-    if (!row) throw new PersistenceError("not_found", "截图不存在或不属于该任务");
-    let data: Buffer;
-    try {
-      data = await readFile(row.file_path);
-    } catch {
-      throw new PersistenceError("not_found", "截图文件已不存在");
-    }
-    return { data, record: toScreenshotRecord(row) };
+    return this.screenshots.read(taskId, screenshotId);
   }
 
   async execution(taskId: string): Promise<TaskExecutionStateView | undefined> {
@@ -1167,11 +1160,14 @@ export class CuaExecutionService {
       .where("task_id", "=", afterBinding.task.id)
       .where("execution_attempt", "=", afterBinding.executionAttempt)
       .executeTakeFirst();
-    const duplicate =
-      unchanged && !WAIT_ACTION.has(action.type) && state?.last_action_signature === signature;
-    const duplicateStreak = duplicate ? (state?.duplicate_streak ?? 0) + 1 : 0;
-    const noProgressStreak =
-      unchanged && !WAIT_ACTION.has(action.type) ? (state?.no_progress_streak ?? 0) + 1 : 0;
+    const { duplicateStreak, noProgressStreak } = nextActionStreaks({
+      actionType: action.type,
+      unchanged,
+      previousSignature: state?.last_action_signature ?? null,
+      signature,
+      duplicateStreak: state?.duplicate_streak ?? 0,
+      noProgressStreak: state?.no_progress_streak ?? 0,
+    });
     await this.updateExecution(afterBinding, {
       action_count: (state?.action_count ?? 0) + 1,
       duplicate_streak: duplicateStreak,
@@ -1637,15 +1633,6 @@ export class CuaExecutionService {
     };
   }
 
-  private async convertAction(
-    action: ComputerAction,
-    binding: TaskBinding,
-    source: CuaScreenshotRecord | null,
-  ): Promise<ComputerAction> {
-    if (!source) return action;
-    return convertComputerActionCoordinates(action, source.width, source.height);
-  }
-
   private async screenshotRecord(
     taskId: string,
     screenshotId: string,
@@ -1691,69 +1678,7 @@ export class CuaExecutionService {
     dpi: number | null,
     scaleFactor: number | null,
   ): Promise<CuaScreenshotRecord> {
-    const bytes = Buffer.from(dataBase64, "base64");
-    if (bytes.byteLength === 0 || bytes.byteLength > MAX_SCREENSHOT_BYTES) {
-      throw new PersistenceError("validation_failed", "截图数据为空或超过大小限制");
-    }
-    const usage = await this.db
-      .selectFrom("cua_screenshots")
-      .select(sql<number>`coalesce(sum(size_bytes), 0)`.as("total"))
-      .where("task_id", "=", binding.task.id)
-      .executeTakeFirst();
-    if (Number(usage?.total ?? 0) + bytes.byteLength > MAX_TASK_SCREENSHOT_BYTES) {
-      throw new PersistenceError(
-        "conflict",
-        "该任务的截图证据已超过 512 MiB，请归档任务并重新开始",
-      );
-    }
-    const id = `${kind}-${randomUUID()}`;
-    const directory = path.join(binding.storageRoot, "trace", binding.task.id);
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    const filePath = path.join(directory, `${id}.png`);
-    const temporary = `${filePath}.${process.pid}.tmp`;
-    await writeFile(temporary, bytes, { mode: 0o600, flag: "wx" });
-    try {
-      await rename(temporary, filePath);
-    } catch (error) {
-      await rm(temporary, { force: true });
-      throw error;
-    }
-    const sha256 = createHash("sha256").update(bytes).digest("hex");
-    const capturedAt = this.now().toISOString();
-    await this.db
-      .insertInto("cua_screenshots")
-      .values({
-        id,
-        task_id: binding.task.id,
-        worker_id: binding.workerId,
-        vm_id: binding.vmId,
-        execution_attempt: binding.executionAttempt,
-        kind,
-        width,
-        height,
-        dpi,
-        scale_factor: scaleFactor,
-        sha256,
-        file_path: filePath,
-        size_bytes: bytes.byteLength,
-        captured_at: capturedAt,
-      })
-      .execute();
-    return {
-      id,
-      taskId: binding.task.id,
-      workerId: binding.workerId,
-      vmId: binding.vmId,
-      executionAttempt: binding.executionAttempt,
-      kind,
-      width,
-      height,
-      dpi,
-      scaleFactor,
-      sha256,
-      sizeBytes: bytes.byteLength,
-      capturedAt,
-    };
+    return this.screenshots.store(binding, kind, dataBase64, width, height, dpi, scaleFactor);
   }
 
   private async withTaskLock<T>(taskId: string, operation: () => Promise<T>): Promise<T> {
@@ -1779,185 +1704,4 @@ interface ActionRow {
   type: ComputerActionType;
   beforeScreenshotId: string | null;
   status: CuaActionStatus;
-}
-
-function validateActionId(value: unknown): string | null {
-  if (typeof value !== "string" || !value) return null;
-  return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value) && value.length <= 128 ? value : null;
-}
-
-function toGuestAction(action: ComputerAction): GuestInputAction {
-  const {
-    screenshotId: _screenshotId,
-    coordinateSpace: _coordinateSpace,
-    ...rest
-  } = action as ComputerAction & {
-    screenshotId?: string;
-    coordinateSpace?: string;
-  };
-  void _screenshotId;
-  void _coordinateSpace;
-  return rest as unknown as GuestInputAction;
-}
-
-function approvalSummary(task: TaskRecord, action: ComputerAction): string {
-  let detail: string = action.type;
-  if (action.type === "type_text")
-    detail = `type_text(${action.text.length} 字符，内容已隐藏，避免 OTP/密码进入通知)`;
-  if (action.type === "keypress") detail = `keypress(${action.keys.join("+")})`;
-  if (action.type === "click" || action.type === "move") {
-    detail = `${action.type}(${action.point.x},${action.point.y})`;
-  }
-  if (action.type === "drag") {
-    detail = `drag(${action.from.x},${action.from.y} -> ${action.to.x},${action.to.y})`;
-  }
-  return `任务「${task.objective.slice(0, 120)}」请求执行 ${detail}`.slice(0, 1000);
-}
-
-function validateCompletion(input: CuaCompleteRequest, policy: CuaPolicy): string | null {
-  if (typeof input !== "object" || input === null) return "完成请求必须是对象";
-  const summary = typeof input.summary === "string" ? input.summary.trim() : "";
-  if (!summary || summary.length > 4000) return "完成摘要必须为 1～4000 个字符";
-  if (!Array.isArray(input.evidence) || input.evidence.length === 0 || input.evidence.length > 8) {
-    return "完成必须包含 1～8 项独立证据";
-  }
-  if (!input.evidence.some((item) => item.type !== "screenshot")) {
-    return "截图只能作为辅助证据；请提供文件/进程校验，或请求人工验证目标状态";
-  }
-  if (!policy.credentials.allowInGuest && /api[_-]?key|secret|password/i.test(summary)) {
-    return "完成摘要不得包含凭据信息";
-  }
-  for (const item of input.evidence) {
-    if (typeof item !== "object" || item === null) return "证据项必须是对象";
-    if (item.type === "screenshot") {
-      if (typeof item.screenshotId !== "string" || !item.screenshotId)
-        return "截图证据缺少 screenshotId";
-      continue;
-    }
-    if (item.type === "file") {
-      if (!isSafeAbsoluteGuestPath(item.path))
-        return "文件证据必须使用安全的绝对 POSIX 或 Windows Guest 路径";
-      if (item.sha256 !== undefined && !/^[a-fA-F0-9]{64}$/.test(item.sha256))
-        return "文件证据 SHA-256 无效";
-      if (
-        item.sizeBytes !== undefined &&
-        (!Number.isInteger(item.sizeBytes) || item.sizeBytes < 0)
-      ) {
-        return "文件证据大小无效";
-      }
-      continue;
-    }
-    if (item.type === "process") {
-      if (typeof item.name !== "string" || !item.name.trim() || item.name.length > 64) {
-        return "进程证据名称无效";
-      }
-      continue;
-    }
-    return `不支持的证据类型：${String((item as { type?: unknown }).type)}`;
-  }
-  return null;
-}
-
-function pathAllowed(candidate: string, roots: string[]): boolean {
-  if (roots.length === 0) return false;
-  return roots.some((root) => guestPathEqualsOrWithin(candidate, root));
-}
-
-const HUMAN_REQUIRED_GUEST_CODES = new Set(["session_locked", "secure_desktop"]);
-
-function isHumanRequiredGuestError(error: unknown): boolean {
-  return (
-    error instanceof PersistenceError &&
-    typeof error.details === "object" &&
-    error.details !== null &&
-    HUMAN_REQUIRED_GUEST_CODES.has(
-      String((error.details as { guestCode?: unknown }).guestCode ?? ""),
-    )
-  );
-}
-
-function toScreenshotRecord(row: {
-  id: string;
-  task_id: string;
-  worker_id: string;
-  vm_id: string;
-  execution_attempt: number | null;
-  kind: string;
-  width: number;
-  height: number;
-  dpi: number | null;
-  scale_factor: number | null;
-  sha256: string;
-  size_bytes: number;
-  captured_at: string;
-}): CuaScreenshotRecord {
-  return {
-    id: row.id,
-    taskId: row.task_id,
-    workerId: row.worker_id,
-    vmId: row.vm_id,
-    executionAttempt: row.execution_attempt,
-    kind: row.kind as CuaScreenshotKind,
-    width: row.width,
-    height: row.height,
-    dpi: row.dpi,
-    scaleFactor: row.scale_factor,
-    sha256: row.sha256,
-    sizeBytes: row.size_bytes,
-    capturedAt: row.captured_at,
-  };
-}
-
-function toActionRecord(row: {
-  id: string;
-  task_id: string;
-  worker_id: string;
-  vm_id: string;
-  lease_id: string;
-  execution_attempt: number | null;
-  action_type: string;
-  action_json: string;
-  source_screenshot_id: string | null;
-  before_screenshot_id: string | null;
-  after_screenshot_id: string | null;
-  display_json: string;
-  status: string;
-  result_json: string | null;
-  error_code: string | null;
-  error_message: string | null;
-  approval_id: string | null;
-  created_at: string;
-  executed_at: string | null;
-  duration_ms: number | null;
-}): CuaActionRecord {
-  return {
-    id: row.id,
-    taskId: row.task_id,
-    workerId: row.worker_id,
-    vmId: row.vm_id,
-    leaseId: row.lease_id,
-    executionAttempt: row.execution_attempt,
-    type: row.action_type as ComputerActionType,
-    action: safeJson(row.action_json),
-    sourceScreenshotId: row.source_screenshot_id,
-    beforeScreenshotId: row.before_screenshot_id,
-    afterScreenshotId: row.after_screenshot_id,
-    display: safeJson(row.display_json) as CuaActionRecord["display"],
-    status: row.status as CuaActionStatus,
-    result: row.result_json ? safeJson(row.result_json) : null,
-    errorCode: row.error_code,
-    errorMessage: row.error_message,
-    approvalId: row.approval_id,
-    createdAt: row.created_at,
-    executedAt: row.executed_at,
-    durationMs: row.duration_ms,
-  };
-}
-
-function safeJson(value: string): unknown {
-  try {
-    return JSON.parse(value) as unknown;
-  } catch {
-    return null;
-  }
 }

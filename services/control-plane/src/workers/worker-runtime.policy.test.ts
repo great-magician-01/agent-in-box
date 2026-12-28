@@ -1,0 +1,135 @@
+import { describe, expect, it } from "vitest";
+import type { WorkerResumeEnvironment } from "@agent-in-box/protocol";
+import { PersistenceError } from "../persistence/errors";
+import {
+  assertImageCapableWorkerModel,
+  combineWorkerArchiveSummary,
+  createWorkerResumeEnvironment,
+  developmentSystemPrompt,
+  modelInputs,
+  normalizeResumeMode,
+  resumeBrief,
+  summarySystemPrompt,
+  systemPromptForOs,
+  validatePromptText,
+} from "./worker-runtime.policy";
+
+const environment: WorkerResumeEnvironment = {
+  vmId: "vm-1",
+  vmName: "Builder",
+  powerState: "running",
+  guestHealth: "healthy",
+  workspacePath: "/workspace",
+  activeTaskIds: ["task-1"],
+  recentTasks: [],
+  archivedAt: "2026-01-01T00:00:00.000Z",
+  archivedForMs: 120_000,
+  sharedVm: true,
+  sharedProjects: [{ id: "p2", name: "Shared", archived: false, activeTaskCount: 2 }],
+  changesSinceArchive: ["VM power changed"],
+  capturedAt: "2026-01-01T00:02:00.000Z",
+};
+
+describe("worker runtime policy", () => {
+  it("specializes prompts for the guest OS and development mode", () => {
+    const base = "Worker inside the guest VM";
+    expect(systemPromptForOs(base, "windows")).toBe("Worker inside the Windows VM");
+    expect(systemPromptForOs(base, "linux")).toBe("Worker inside the Linux VM");
+    expect(systemPromptForOs("custom", "windows")).toBe("custom");
+    expect(developmentSystemPrompt("base", false)).toBe("base");
+    expect(developmentSystemPrompt("base", true)).toContain("plugin_development_scaffold");
+  });
+
+  it("preserves legacy multimodal defaults and rejects text-only models", () => {
+    const legacy = { provider: { id: "p" }, model: { id: "m" } };
+    expect(modelInputs(legacy)).toEqual(["text", "image"]);
+    expect(() => assertImageCapableWorkerModel(legacy)).not.toThrow();
+    expect(() =>
+      assertImageCapableWorkerModel({ provider: { id: "p" }, model: { id: "m", input: ["text"] } }),
+    ).toThrow(PersistenceError);
+  });
+
+  it("validates resume modes and prompt text at the boundary", () => {
+    expect(normalizeResumeMode(undefined)).toBe("auto");
+    expect(normalizeResumeMode("native")).toBe("native");
+    expect(() => normalizeResumeMode("unknown")).toThrow("恢复模式");
+    expect(validatePromptText("  hello  ")).toBe("hello");
+    expect(() => validatePromptText("  ")).toThrow("1～100000");
+    expect(() => validatePromptText("x".repeat(100_001))).toThrow(PersistenceError);
+  });
+
+  it("bounds archive summaries and renders restored environment context", () => {
+    const prompt = summarySystemPrompt("base", "x".repeat(5000));
+    expect(prompt).toContain("semantic restore");
+    expect(prompt.length).toBeLessThan(4300);
+    const brief = resumeBrief("summary", environment, "native unavailable");
+    expect(brief).toContain("native unavailable");
+    expect(brief).toContain("Archived for 2 minutes");
+    expect(brief).toContain("Shared (2 active tasks)");
+    expect(brief).toContain("- VM power changed");
+  });
+  it("builds resume environment changes from loaded rows", () => {
+    const resume = createWorkerResumeEnvironment({
+      worker: { projectId: "p1", vmId: "vm-1", archivedAt: null },
+      workspacePath: "/workspace",
+      archive: {
+        createdAt: "2026-01-01T00:00:00.000Z",
+        restorePoint: {
+          vmPowerState: "stopped",
+          guestHealth: "unknown",
+          workspacePath: "/workspace",
+          taskIds: ["old"],
+          taskCount: 1,
+          latestTaskStatus: "completed",
+          lastMessageAt: null,
+          capturedAt: "2025-12-31T00:00:00.000Z",
+        },
+      },
+      vm: { name: "Builder", power_state: "running", guest_health: "healthy" },
+      tasks: [
+        {
+          id: "new-task",
+          status: "running",
+          created_at: "2026-01-02T00:00:00.000Z",
+          updated_at: "2026-01-02T00:00:00.000Z",
+          objective: "New objective",
+          latest_summary: null,
+        },
+      ],
+      sharedBindings: [{ id: "p2", name: "Shared", archived_at: null }],
+      sharedTasks: [
+        {
+          project_id: "p2",
+          status: "queued",
+          updated_at: "2026-01-02T00:00:00.000Z",
+          objective: "Shared task",
+        },
+      ],
+      ownActivities: [{ type: "task.status_changed", created_at: "2026-01-02T00:00:00.000Z" }],
+      sharedActivities: [],
+      now: new Date("2026-01-03T00:00:00.000Z"),
+      capturedAt: "2026-01-03T00:00:00.000Z",
+    });
+    expect(resume.activeTaskIds).toEqual(["new-task"]);
+    expect(resume.archivedForMs).toBe(2 * 24 * 60 * 60_000);
+    expect(resume.sharedProjects[0]?.activeTaskCount).toBe(1);
+    expect(resume.changesSinceArchive.join("\n")).toContain("电源状态从 stopped 变为 running");
+    expect(resume.changesSinceArchive.join("\n")).toContain("新增 1 个任务");
+    expect(resume.changesSinceArchive.join("\n")).toContain("task.status_changed×1");
+  });
+
+  it("combines archive summary sections in chronological conversation order", () => {
+    const summary = combineWorkerArchiveSummary({
+      guestSummary: " Guest state ",
+      restorePoint: null,
+      messages: [
+        { role: "assistant", content: "newest" },
+        { role: "user", content: "older" },
+      ],
+      tasks: [{ objective: "Verify", status: "completed", latest_summary: "done" }],
+    });
+    expect(summary).toContain("Guest state");
+    expect(summary).toContain("- [completed] Verify — done");
+    expect(summary.indexOf("User: older")).toBeLessThan(summary.indexOf("Worker: newest"));
+  });
+});

@@ -159,7 +159,7 @@ describe("console Lease cleanup", () => {
       first.resolve(consoleSession("vm-1", "lease-a"));
       await first.promise;
     });
-    await waitFor(() => expect(screen.getByText("关闭并释放 Lease")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("关闭控制台并交还控制权")).toBeTruthy());
 
     view.rerender(
       <ObserverSidebar
@@ -273,5 +273,105 @@ describe("Select inside a modal", () => {
     await waitFor(() => expect(screen.queryByRole("listbox")).toBeNull());
     expect(onClose).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(trigger);
+  });
+});
+
+describe("modal stack", () => {
+  it("closes only the topmost modal on Escape", async () => {
+    const onCloseOuter = vi.fn();
+    const onCloseInner = vi.fn();
+    const { useModalFocus } = await import("./useModalFocus");
+    function Stack(): React.JSX.Element {
+      const outer = useModalFocus<HTMLDivElement>(true, onCloseOuter);
+      const inner = useModalFocus<HTMLDivElement>(true, onCloseInner);
+      return (
+        <div ref={outer} tabIndex={-1}>
+          <div ref={inner} tabIndex={-1}>
+            <button type="button" data-dialog-close>
+              close
+            </button>
+          </div>
+        </div>
+      );
+    }
+    render(<Stack />);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onCloseInner).toHaveBeenCalledTimes(1);
+    expect(onCloseOuter).not.toHaveBeenCalled();
+  });
+});
+
+describe("ConfirmDialog while busy", () => {
+  it("ignores Escape, the backdrop and Cancel until the operation finishes", async () => {
+    const { ConfirmDialog } = await import("./ui");
+    const onCancel = vi.fn();
+    const onConfirm = vi.fn();
+    const view = render(
+      <ConfirmDialog
+        open
+        title="删除虚拟机？"
+        busy
+        busyLabel="正在删除…"
+        onConfirm={onConfirm}
+        onCancel={onCancel}
+      />,
+    );
+    fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent.mouseDown(document.querySelector(".dlg-backdrop") as Element);
+    const cancel = screen.getByRole("button", { name: "取消" }) as HTMLButtonElement;
+    fireEvent.click(cancel);
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(cancel.disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "正在删除…" })).toBeTruthy();
+
+    view.rerender(
+      <ConfirmDialog open title="删除虚拟机？" onConfirm={onConfirm} onCancel={onCancel} />,
+    );
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports a failure inside the dialog", async () => {
+    const { ConfirmDialog } = await import("./ui");
+    render(
+      <ConfirmDialog
+        open
+        title="恢复整机快照？"
+        error="恢复失败：虚拟机上仍有活动任务"
+        onConfirm={() => undefined}
+        onCancel={() => undefined}
+      />,
+    );
+    expect(screen.getByRole("alert").textContent).toContain("虚拟机上仍有活动任务");
+  });
+});
+
+describe("toast", () => {
+  it("is a safe no-op without a provider", async () => {
+    const { useToast } = await import("./ui");
+    const { result } = renderHook(() => useToast());
+    expect(() => result.current.success("已保存")).not.toThrow();
+    expect(() => result.current.error("保存失败")).not.toThrow();
+  });
+
+  it("shows a result and closes it on demand", async () => {
+    const { ToastProvider, useToast } = await import("./ui");
+    function Trigger(): React.JSX.Element {
+      const toast = useToast();
+      return (
+        <button type="button" onClick={() => toast.success("已投递 2 个文件")}>
+          go
+        </button>
+      );
+    }
+    render(
+      <ToastProvider>
+        <Trigger />
+      </ToastProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "go" }));
+    expect(screen.getByRole("status").textContent).toContain("已投递 2 个文件");
+    fireEvent.click(screen.getByRole("button", { name: "关闭提示" }));
+    expect(screen.queryByRole("status")).toBeNull();
   });
 });

@@ -32,6 +32,7 @@ export function WorkerConversation({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmAbort, setConfirmAbort] = useState(false);
+  const [abortError, setAbortError] = useState<string | null>(null);
   const contextEpoch = useRef(0);
   const loadRequest = useRef(0);
   const operationEpoch = useRef(0);
@@ -72,6 +73,7 @@ export function WorkerConversation({
     setBusy(false);
     setError(null);
     setConfirmAbort(false);
+    setAbortError(null);
     return () => {
       if (contextEpoch.current !== epoch) return;
       contextEpoch.current += 1;
@@ -126,25 +128,34 @@ export function WorkerConversation({
     }
   }
 
-  async function abort(): Promise<void> {
-    if (!workerId || busy) return;
+  async function abort(): Promise<boolean> {
+    if (!workerId || busy) return false;
     const targetWorkerId = workerId;
     const epoch = contextEpoch.current;
     const operation = ++operationEpoch.current;
     const isCurrent = (): boolean =>
       contextEpoch.current === epoch && operationEpoch.current === operation;
     setBusy(true);
-    setError(null);
+    setAbortError(null);
     try {
       await api.workerAbort(targetWorkerId);
-      if (!isCurrent()) return;
+      if (!isCurrent()) return false;
       await load();
-      if (!isCurrent()) return;
+      if (!isCurrent()) return false;
       onChanged?.();
+      return true;
     } catch (cause) {
-      if (isCurrent()) setError(errorMessage(cause));
+      if (isCurrent()) setAbortError(errorMessage(cause));
+      return false;
     } finally {
       if (isCurrent()) setBusy(false);
+    }
+  }
+
+  async function confirmAbortAction(): Promise<void> {
+    if (await abort()) {
+      setConfirmAbort(false);
+      setAbortError(null);
     }
   }
 
@@ -167,11 +178,14 @@ export function WorkerConversation({
     {
       id: "abort",
       label: "停止当前执行",
-      description: "Worker 会停在当前任务",
+      description: "停止正在进行的桌面操作",
       icon: Square,
       danger: true,
       disabled: busy,
-      onSelect: () => setConfirmAbort(true),
+      onSelect: () => {
+        setAbortError(null);
+        setConfirmAbort(true);
+      },
     },
   ];
 
@@ -299,11 +313,13 @@ export function WorkerConversation({
         confirmLabel="停止执行"
         danger
         busy={busy}
-        onConfirm={() => {
+        busyLabel="正在停止…"
+        error={abortError}
+        onConfirm={() => void confirmAbortAction()}
+        onCancel={() => {
           setConfirmAbort(false);
-          void abort();
+          setAbortError(null);
         }}
-        onCancel={() => setConfirmAbort(false)}
       />
     </div>
   );

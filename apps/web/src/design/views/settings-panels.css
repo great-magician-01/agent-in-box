@@ -131,6 +131,33 @@ body .sp-note {
   line-height: 1.55;
 }
 
+body .model-settings .card-b > .state-error,
+body .bot-manager .card-b > .state-error,
+body .model-settings .card-b > .notice,
+body .bot-manager .card-b > .notice {
+  margin: 10px 0;
+}
+
+body .bot-manager .sp-notice-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+body .bot-manager .sp-notice-row > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+body .bot-manager .sp-notice-row > .ibtn {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+}
+
 body .sp-info {
   display: flex;
   align-items: flex-start;

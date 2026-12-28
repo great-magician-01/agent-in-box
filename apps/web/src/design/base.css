@@ -841,16 +841,121 @@ body dd {
   color: #fff;
 }
 
-.toast {
-  display: inline-flex;
-  align-items: center;
+.toast-region {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
   gap: 8px;
-  padding: 10px 14px;
-  border-radius: 10px;
-  background: var(--text);
-  color: var(--bg);
+  width: min(380px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  color: var(--text);
   font-size: 13px;
+  line-height: 1.5;
   box-shadow: var(--shadow-md);
+}
+
+.toast > svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+}
+
+.toast.success > svg {
+  color: var(--ok);
+}
+
+.toast.info > svg {
+  color: var(--accent-text);
+}
+
+.toast.error {
+  border-color: var(--bad-border);
+  background: var(--bad-soft);
+}
+
+.toast.error > svg {
+  color: var(--bad);
+}
+
+.toast-text {
+  display: grid;
+  flex: 1 1 auto;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.toast-text strong {
+  font-weight: 600;
+}
+
+.toast-text span {
+  color: var(--text-2);
+}
+
+.toast-action {
+  flex: none;
+  align-self: center;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-text);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.toast-action:hover {
+  text-decoration: underline;
+}
+
+.toast-close {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.toast-close:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.toast-close svg {
+  width: 14px;
+  height: 14px;
+}
+
+@media (max-width: 560px) {
+  .toast-region {
+    right: 16px;
+    left: 16px;
+    width: auto;
+  }
 }
 
 .skel {

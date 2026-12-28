@@ -127,23 +127,35 @@ export function useNotificationCenter(
 
   const markRead = useCallback(
     async (id: string): Promise<void> => {
-      await api.markNotificationRead(id);
-      await reload();
+      try {
+        await api.markNotificationRead(id);
+        await reload();
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
     },
     [reload],
   );
 
   const dismiss = useCallback(
     async (id: string): Promise<void> => {
-      await api.dismissNotification(id);
-      await reload();
+      try {
+        await api.dismissNotification(id);
+        await reload();
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
     },
     [reload],
   );
 
   const markAllRead = useCallback(async (): Promise<void> => {
-    await api.markAllNotificationsRead();
-    await reload();
+    try {
+      await api.markAllNotificationsRead();
+      await reload();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }
   }, [reload]);
 
   useEffect(() => {
@@ -343,7 +355,7 @@ export function NotificationCenter({
         <PageBody className="notif-body" aria-live="polite">
           {state.error && (
             <ErrorState
-              title="通知没有刷新完成"
+              title="通知没有完成"
               message={state.error}
               onRetry={() => void state.reload()}
             />

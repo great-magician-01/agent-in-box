@@ -21,7 +21,8 @@ export function SnapshotRestoreDialog(props: SnapshotRestoreDialogProps): React.
       description={impact ? impact.warning : ""}
       confirmLabel="恢复整机快照"
       danger
-      busy={Boolean(impact && (impact.blocked || busy))}
+      busy={busy}
+      busyLabel="正在恢复快照…"
       onConfirm={onConfirm}
       onCancel={onCancel}
     >

@@ -1,7 +1,8 @@
 /* eslint-disable react-hooks/set-state-in-effect -- selected server records initialize edit forms */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ComputerActionType,
+  ConversationRecord,
   CuaPolicyView,
   ProjectBindingView,
   ProjectDetail,
@@ -9,6 +10,7 @@ import type {
   TaskBoardItem,
   TaskStatus,
   VmInstanceRecord,
+  WorkerView,
 } from "@agent-in-box/protocol";
 import {
   AlertTriangle,
@@ -43,6 +45,7 @@ import {
   PageBody,
   PageHead,
   ScrollArea,
+  useToast,
 } from "./ui";
 import { WorkerPanel } from "./WorkerPanel";
 
@@ -95,6 +98,10 @@ function cx(...values: Array<string | false | null | undefined>): string {
 
 function activityLabel(type: string): string {
   return ACTIVITY_LABELS[type] ?? "项目活动";
+}
+
+function primaryBindingOf(project: ProjectDetail): ProjectBindingView | null {
+  return project.bindings.find((item) => item.binding.isPrimary) ?? project.bindings[0] ?? null;
 }
 
 function taskTone(status: TaskStatus): string {
@@ -184,6 +191,10 @@ export function ProjectManager({
   const [createOpen, setCreateOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [unbindError, setUnbindError] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [workspace, setWorkspace] = useState(DEFAULT_LINUX_WORKSPACE);
@@ -194,7 +205,20 @@ export function ProjectManager({
   const [bindVmId, setBindVmId] = useState("");
   const [bindPath, setBindPath] = useState(DEFAULT_LINUX_WORKSPACE);
   const [bindPrimary, setBindPrimary] = useState(false);
-  const [conversationTitle, setConversationTitle] = useState("");
+  const [conversationDialogOpen, setConversationDialogOpen] = useState(false);
+  const [newConversationTitle, setNewConversationTitle] = useState("");
+  const [newConversationVmId, setNewConversationVmId] = useState("");
+  const [conversationDialogError, setConversationDialogError] = useState<string | null>(null);
+  const [conversationBusy, setConversationBusy] = useState(false);
+  const [sessionActionError, setSessionActionError] = useState<string | null>(null);
+  const [startingConversationId, setStartingConversationId] = useState<string | null>(null);
+  const [workers, setWorkers] = useState<WorkerView[]>([]);
+  const [workersError, setWorkersError] = useState<string | null>(null);
+  const [workersToken, setWorkersToken] = useState(0);
+  const [focusRequest, setFocusRequest] = useState<{
+    conversationId: string;
+    focusComposer: boolean;
+  } | null>(null);
   const [policyView, setPolicyView] = useState<CuaPolicyView | null>(null);
   const [policyLoading, setPolicyLoading] = useState(false);
   const [policyMaxSteps, setPolicyMaxSteps] = useState("80");
@@ -204,14 +228,17 @@ export function ProjectManager({
   const [policyRoots, setPolicyRoots] = useState("/home, /tmp, C:\\Users");
   const [projectConfirm, setProjectConfirm] = useState<"archive" | "delete" | null>(null);
   const [unbindTarget, setUnbindTarget] = useState<ProjectBindingView | null>(null);
-  const [focusConversationForm, setFocusConversationForm] = useState(false);
   const [scrollConversationId, setScrollConversationId] = useState<string | null>(null);
   const loadedProjectId = useRef<string | null>(null);
   const loadedPolicyProjectId = useRef<string | null>(null);
-  const conversationInputRef = useRef<HTMLInputElement | null>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const createDialogRef = useModalFocus<HTMLFormElement>(createOpen, () => setCreateOpen(false));
-  const editDialogRef = useModalFocus<HTMLFormElement>(editOpen, () => setEditOpen(false));
+  const toast = useToast();
+  const createDialogRef = useModalFocus<HTMLFormElement>(createOpen, closeCreateDialog);
+  const editDialogRef = useModalFocus<HTMLFormElement>(editOpen, closeEditDialog);
+  const conversationDialogRef = useModalFocus<HTMLFormElement>(
+    conversationDialogOpen,
+    closeConversationDialog,
+  );
 
   useEffect(() => {
     if (!detail) {
@@ -269,21 +296,52 @@ export function ProjectManager({
   }, [detail?.project.id]);
 
   useEffect(() => {
-    if (!focusConversationForm || selectedTab !== "sessions") return;
-    conversationInputRef.current?.focus();
-    setFocusConversationForm(false);
-  }, [focusConversationForm, selectedTab]);
-
-  useEffect(() => {
     if (!scrollConversationId || selectedTab !== "sessions") return;
     const frame = requestAnimationFrame(() => {
-      document
-        .getElementById("conversation-" + scrollConversationId)
-        ?.scrollIntoView({ behavior: "smooth", block: "center" });
+      const element = document.getElementById("conversation-" + scrollConversationId);
+      if (!element) return;
+      element.scrollIntoView({ behavior: "smooth", block: "center" });
       setScrollConversationId(null);
     });
     return () => cancelAnimationFrame(frame);
-  }, [scrollConversationId, selectedTab]);
+  }, [scrollConversationId, selectedTab, detail?.conversations.length]);
+
+  const detailProjectId = detail?.project.id ?? null;
+
+  useEffect(() => {
+    setWorkers([]);
+    setWorkersError(null);
+    setSessionActionError(null);
+    setFocusRequest(null);
+    setStartingConversationId(null);
+    setConversationDialogOpen(false);
+    setConversationDialogError(null);
+  }, [detailProjectId]);
+
+  useEffect(() => {
+    if (!detailProjectId) {
+      setWorkers([]);
+      return;
+    }
+    let active = true;
+    void api
+      .workers(detailProjectId)
+      .then((items) => {
+        if (!active) return;
+        setWorkers(items);
+        setWorkersError(null);
+      })
+      .catch((cause: unknown) => {
+        if (active) setWorkersError(errorMessageOf(cause));
+      });
+    return () => {
+      active = false;
+    };
+  }, [detailProjectId, revision, workersToken]);
+
+  const handleFocusConversationApplied = useCallback(() => {
+    setFocusRequest(null);
+  }, []);
 
   async function savePolicy(event: React.FormEvent): Promise<void> {
     event.preventDefault();
@@ -324,6 +382,8 @@ export function ProjectManager({
     ? bindVmId
     : (availableVms[0]?.id ?? "");
   const archived = detail?.project.archivedAt != null;
+  const primaryBinding = detail ? primaryBindingOf(detail) : null;
+  const primaryVmRunning = primaryBinding?.vm.powerState === "running";
   const projectTasks = useMemo(
     () => (detail ? tasks.filter((task) => task.projectId === detail.project.id) : []),
     [tasks, detail],
@@ -345,16 +405,19 @@ export function ProjectManager({
     setBindPath(defaultGuestWorkspace(vm.osFamily));
   }, [selectedBindVm, vms, bindPath]);
 
-  async function run<T>(action: () => Promise<T>): Promise<T | null> {
+  async function run<T>(
+    action: () => Promise<T>,
+    reportError: (message: string | null) => void = setErrorMessage,
+  ): Promise<T | null> {
     if (busy) return null;
     setBusy(true);
-    setErrorMessage(null);
+    reportError(null);
     try {
       const result = await action();
       await onChanged();
       return result;
     } catch (cause) {
-      setErrorMessage(errorMessageOf(cause));
+      reportError(errorMessageOf(cause));
       return null;
     } finally {
       setBusy(false);
@@ -363,52 +426,71 @@ export function ProjectManager({
 
   async function createProject(event: React.FormEvent): Promise<void> {
     event.preventDefault();
-    const created = await run(() =>
-      api.createProject({
-        name,
-        description,
-        workspaceConfig: { defaultGuestWorkspacePath: workspace },
-      }),
+    const created = await run(
+      () =>
+        api.createProject({
+          name,
+          description,
+          workspaceConfig: { defaultGuestWorkspacePath: workspace },
+        }),
+      setCreateError,
     );
     if (created) {
       setName("");
       setDescription("");
       setWorkspace(DEFAULT_LINUX_WORKSPACE);
       setCreateOpen(false);
+      setCreateError(null);
       onSelectTab("overview");
       onSelect(created.project.id);
+      toast.success("项目已创建");
     }
   }
 
   async function saveProject(event: React.FormEvent): Promise<void> {
     event.preventDefault();
     if (!detail) return;
-    const updated = await run(() =>
-      api.updateProject(detail.project.id, {
-        name: editName,
-        description: editDescription,
-        workspaceConfig: { defaultGuestWorkspacePath: editWorkspace },
-        agentConfig: { mcpEnabled: editMcpEnabled },
-      }),
+    const updated = await run(
+      () =>
+        api.updateProject(detail.project.id, {
+          name: editName,
+          description: editDescription,
+          workspaceConfig: { defaultGuestWorkspacePath: editWorkspace },
+          agentConfig: { mcpEnabled: editMcpEnabled },
+        }),
+      setEditError,
     );
-    if (updated) setEditOpen(false);
+    if (updated) {
+      setEditOpen(false);
+      setEditError(null);
+      toast.success("项目已保存");
+    }
   }
 
   async function archiveProject(): Promise<void> {
     if (!detail) return;
-    await run(() => api.archiveProject(detail.project.id));
-    setProjectConfirm(null);
+    const archived = await run(() => api.archiveProject(detail.project.id), setConfirmError);
+    if (archived) {
+      setProjectConfirm(null);
+      setConfirmError(null);
+      toast.success("项目已归档");
+    }
   }
 
   async function deleteProject(): Promise<void> {
     if (!detail) return;
-    await run(() => api.deleteProject(detail.project.id));
-    setProjectConfirm(null);
+    const deleted = await run(() => api.deleteProject(detail.project.id), setConfirmError);
+    if (deleted) {
+      setProjectConfirm(null);
+      setConfirmError(null);
+      toast.success("项目已删除");
+    }
   }
 
   async function restoreProject(): Promise<void> {
     if (!detail) return;
-    await run(() => api.restoreProject(detail.project.id));
+    const restored = await run(() => api.restoreProject(detail.project.id));
+    if (restored) toast.success("项目已恢复");
   }
 
   async function addBinding(event: React.FormEvent): Promise<void> {
@@ -427,23 +509,145 @@ export function ProjectManager({
     }
   }
 
-  async function addConversation(event: React.FormEvent): Promise<void> {
+  function openConversationDialog(): void {
+    if (archived || !detail) return;
+    const binding = primaryBindingOf(detail);
+    setNewConversationTitle("");
+    setNewConversationVmId(binding?.vm.id ?? "");
+    setConversationDialogError(null);
+    setConversationDialogOpen(true);
+  }
+
+  function closeConversationDialog(): void {
+    if (conversationBusy) return;
+    setConversationDialogOpen(false);
+    setConversationDialogError(null);
+  }
+
+  async function createConversation(event: React.FormEvent): Promise<void> {
     event.preventDefault();
+    if (!detail || conversationBusy) return;
+    const projectId = detail.project.id;
+    const title = newConversationTitle.trim() || "新会话";
+    const binding =
+      detail.bindings.find((item) => item.vm.id === newConversationVmId) ??
+      primaryBindingOf(detail);
+    setConversationBusy(true);
+    setConversationDialogError(null);
+    setSessionActionError(null);
+    let created: ConversationRecord;
+    try {
+      created = await api.createProjectConversation(projectId, title);
+    } catch (cause) {
+      setConversationDialogError(errorMessageOf(cause));
+      setConversationBusy(false);
+      return;
+    }
+    setConversationDialogOpen(false);
+    onSelectTab("sessions");
+    try {
+      if (binding && binding.vm.powerState === "running") {
+        try {
+          const worker = await api.createWorker({
+            projectId,
+            vmId: binding.vm.id,
+            conversationId: created.id,
+          });
+          setWorkers((current) => [
+            ...current.filter((item) => item.worker.id !== worker.worker.id),
+            worker,
+          ]);
+          setFocusRequest({ conversationId: created.id, focusComposer: true });
+          toast.success("会话已创建，Worker 已启动", { description: "可以在下方直接输入任务。" });
+        } catch (cause) {
+          const reason = errorMessageOf(cause);
+          toast.error("会话已创建；Worker 启动失败", {
+            description: reason + "。可在会话里重新启动 Worker。",
+          });
+          setScrollConversationId(created.id);
+        }
+      } else if (binding) {
+        toast.info("会话已创建；启动虚拟机后可在会话里启动 Worker", {
+          description: "虚拟机「" + binding.vm.name + "」当前未运行。",
+        });
+        setScrollConversationId(created.id);
+      } else {
+        toast.info("会话已创建", {
+          description: "项目还没有绑定虚拟机，请先在「设置」标签绑定虚拟机后再启动 Worker。",
+        });
+        setScrollConversationId(created.id);
+      }
+      await onChanged();
+    } catch (cause) {
+      setSessionActionError(errorMessageOf(cause));
+    } finally {
+      setConversationBusy(false);
+    }
+  }
+
+  function conversationHasWorker(conversationId: string): boolean {
+    return workers.some((item) => item.worker.conversationId === conversationId);
+  }
+
+  async function startConversationWorker(conversation: ConversationRecord): Promise<void> {
+    if (!detail || busy || startingConversationId || conversationBusy) return;
+    const binding = primaryBindingOf(detail);
+    if (!binding || binding.vm.powerState !== "running") return;
+    setStartingConversationId(conversation.id);
+    setSessionActionError(null);
+    try {
+      const created = await api.createWorker({
+        projectId: detail.project.id,
+        vmId: binding.vm.id,
+        conversationId: conversation.id,
+      });
+      setWorkers((current) => [
+        ...current.filter((item) => item.worker.id !== created.worker.id),
+        created,
+      ]);
+      setFocusRequest({ conversationId: conversation.id, focusComposer: false });
+      toast.success("已为会话「" + conversation.title + "」启动 Worker");
+      await onChanged();
+    } catch (cause) {
+      setSessionActionError(errorMessageOf(cause));
+    } finally {
+      setStartingConversationId(null);
+    }
+  }
+
+  function openConversation(conversationId: string): void {
     if (!detail) return;
-    const created = await run(() =>
-      api.createProjectConversation(detail.project.id, conversationTitle),
-    );
-    if (created) setConversationTitle("");
+    // "打开" only navigates. Starting a Worker stays an explicit action on the
+    // conversation row or in the Worker panel's callout.
+    onSelectTab("sessions");
+    setFocusRequest({ conversationId, focusComposer: false });
   }
 
   async function unbindVm(target: ProjectBindingView): Promise<void> {
     if (!detail) return;
-    await run(() => api.unbindProjectVm(detail.project.id, target.binding.id));
-    setUnbindTarget(null);
+    const removed = await run(
+      () => api.unbindProjectVm(detail.project.id, target.binding.id),
+      setUnbindError,
+    );
+    if (removed) {
+      setUnbindTarget(null);
+      setUnbindError(null);
+      toast.success("已解绑虚拟机「" + target.vm.name + "」");
+    }
+  }
+
+  function closeCreateDialog(): void {
+    setCreateOpen(false);
+    setCreateError(null);
+  }
+
+  function closeEditDialog(): void {
+    setEditOpen(false);
+    setEditError(null);
   }
 
   function openCreate(): void {
-    setErrorMessage(null);
+    setCreateError(null);
     setCreateOpen(true);
   }
 
@@ -453,19 +657,35 @@ export function ProjectManager({
     setEditDescription(detail.project.description);
     setEditWorkspace(detail.project.workspaceConfig.defaultGuestWorkspacePath);
     setEditMcpEnabled(detail.project.agentConfig.mcpEnabled);
-    setErrorMessage(null);
+    setEditError(null);
     setEditOpen(true);
   }
 
-  function startConversation(): void {
-    if (archived) return;
-    onSelectTab("sessions");
-    setFocusConversationForm(true);
+  function requestProjectConfirm(kind: "archive" | "delete"): void {
+    setConfirmError(null);
+    setProjectConfirm(kind);
   }
 
-  function openConversation(conversationId: string): void {
-    onSelectTab("sessions");
-    setScrollConversationId(conversationId);
+  function requestUnbind(target: ProjectBindingView): void {
+    setUnbindError(null);
+    setUnbindTarget(target);
+  }
+
+  function selectProjectItem(projectId: string): void {
+    const changed = projectId !== selectedProjectId;
+    if (changed) onSelectTab("overview");
+    setErrorMessage(null);
+    onSelect(projectId);
+    if (!changed) return;
+    if (
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(max-width: 1000px)").matches
+    ) {
+      requestAnimationFrame(() => {
+        document.getElementById("project-detail")?.scrollIntoView({ block: "start" });
+      });
+    }
   }
 
   function handleProjectKeyDown(event: React.KeyboardEvent<HTMLDivElement>): void {
@@ -536,11 +756,7 @@ export function ProjectManager({
                   key={view.project.id}
                   aria-current={selected ? "page" : undefined}
                   className={cx("proj-item", selected && "active")}
-                  onClick={() => {
-                    if (!selected) onSelectTab("overview");
-                    setErrorMessage(null);
-                    onSelect(view.project.id);
-                  }}
+                  onClick={() => selectProjectItem(view.project.id)}
                 >
                   <span className={cx("dot", viewState.dot)} aria-hidden="true" />
                   <span className="proj-item-main">
@@ -595,8 +811,8 @@ export function ProjectManager({
                   <button
                     type="button"
                     className="primary"
-                    disabled={archived || busy}
-                    onClick={startConversation}
+                    disabled={archived || busy || conversationBusy}
+                    onClick={openConversationDialog}
                   >
                     <Plus aria-hidden="true" />
                     新建会话
@@ -626,7 +842,7 @@ export function ProjectManager({
                             description: "标记为已归档，保留任务与历史",
                             icon: Archive,
                             disabled: busy,
-                            onSelect: () => setProjectConfirm("archive"),
+                            onSelect: () => requestProjectConfirm("archive"),
                           },
                       {
                         id: "delete",
@@ -635,7 +851,7 @@ export function ProjectManager({
                         icon: Trash2,
                         danger: true,
                         disabled: busy,
-                        onSelect: () => setProjectConfirm("delete"),
+                        onSelect: () => requestProjectConfirm("delete"),
                       },
                     ]}
                   />
@@ -708,48 +924,99 @@ export function ProjectManager({
                           <span className="muted small">{sessionCount} 个会话</span>
                         </div>
                         <div className="card-b stack">
+                          {workersError ? (
+                            <ErrorState
+                              title="Worker 状态没有加载"
+                              message={workersError}
+                              onRetry={() => setWorkersToken((value) => value + 1)}
+                            />
+                          ) : null}
+                          {sessionActionError ? (
+                            <div className="notice" role="alert">
+                              {sessionActionError}
+                            </div>
+                          ) : null}
                           {detail.conversations.length === 0 ? (
                             <EmptyState
                               icon={<MessageSquare aria-hidden="true" />}
                               title="还没有会话"
-                              description="新建会话后，它的标题与最近消息时间会显示在这里。"
+                              description="新建会话后，可以在会话里启动 Worker 并发送任务。"
+                              action={
+                                !archived ? (
+                                  <button
+                                    type="button"
+                                    className="secondary sm"
+                                    disabled={conversationBusy}
+                                    onClick={openConversationDialog}
+                                  >
+                                    新建会话
+                                  </button>
+                                ) : undefined
+                              }
                             />
                           ) : (
                             <ul className="mini-list">
-                              {detail.conversations.map((conversation) => (
-                                <li key={conversation.id} id={"conversation-" + conversation.id}>
-                                  <MessageSquare className="mini-ic" aria-hidden="true" />
-                                  <span className="m-main">
-                                    <strong className="truncate">{conversation.title}</strong>
-                                    <span>最近消息 {formatDate(conversation.lastMessageAt)}</span>
-                                  </span>
-                                </li>
-                              ))}
+                              {detail.conversations.map((conversation) => {
+                                const hasWorker = conversationHasWorker(conversation.id);
+                                const starting = startingConversationId === conversation.id;
+                                return (
+                                  <li key={conversation.id} id={"conversation-" + conversation.id}>
+                                    <MessageSquare className="mini-ic" aria-hidden="true" />
+                                    <span className="m-main">
+                                      <strong className="truncate">{conversation.title}</strong>
+                                      <span>最近消息 {formatDate(conversation.lastMessageAt)}</span>
+                                    </span>
+                                    <span className="conversation-actions">
+                                      {hasWorker ? (
+                                        <button
+                                          type="button"
+                                          className="secondary sm"
+                                          disabled={busy || conversationBusy}
+                                          onClick={() => {
+                                            onSelectTab("sessions");
+                                            setFocusRequest({
+                                              conversationId: conversation.id,
+                                              focusComposer: false,
+                                            });
+                                          }}
+                                        >
+                                          打开对话
+                                        </button>
+                                      ) : (
+                                        <>
+                                          {!primaryBinding ? (
+                                            <span className="muted xs">未绑定虚拟机</span>
+                                          ) : !primaryVmRunning ? (
+                                            <span className="muted xs">虚拟机未运行</span>
+                                          ) : null}
+                                          <button
+                                            type="button"
+                                            className="secondary sm"
+                                            disabled={
+                                              archived ||
+                                              busy ||
+                                              conversationBusy ||
+                                              starting ||
+                                              !primaryBinding ||
+                                              !primaryVmRunning
+                                            }
+                                            onClick={() =>
+                                              void startConversationWorker(conversation)
+                                            }
+                                          >
+                                            {starting ? "正在启动…" : "启动 Worker"}
+                                          </button>
+                                        </>
+                                      )}
+                                    </span>
+                                  </li>
+                                );
+                              })}
                             </ul>
                           )}
-                          {!archived ? (
-                            <form
-                              className="conversation-form"
-                              onSubmit={(event) => void addConversation(event)}
-                            >
-                              <label className="field">
-                                <span className="sr-only">新会话标题</span>
-                                <input
-                                  ref={conversationInputRef}
-                                  value={conversationTitle}
-                                  required
-                                  maxLength={120}
-                                  placeholder="新会话标题"
-                                  onChange={(event) => setConversationTitle(event.target.value)}
-                                />
-                              </label>
-                              <button type="submit" className="secondary" disabled={busy}>
-                                新建会话
-                              </button>
-                            </form>
-                          ) : (
+                          {archived ? (
                             <p className="muted small">项目已归档，恢复后才能新建会话。</p>
-                          )}
+                          ) : null}
                         </div>
                       </section>
 
@@ -759,6 +1026,9 @@ export function ProjectManager({
                           revision={revision}
                           focusWorkerId={focusWorkerId ?? null}
                           onFocusApplied={onWorkerFocusApplied}
+                          focusConversationId={focusRequest?.conversationId ?? null}
+                          focusComposer={focusRequest?.focusComposer ?? false}
+                          onFocusConversationApplied={handleFocusConversationApplied}
                           onChanged={() => {
                             void onChanged();
                           }}
@@ -831,7 +1101,7 @@ export function ProjectManager({
                                   busy={busy}
                                   onChanged={onChanged}
                                   onError={setErrorMessage}
-                                  onRequestUnbind={setUnbindTarget}
+                                  onRequestUnbind={requestUnbind}
                                 />
                               ))}
                             </div>
@@ -1091,7 +1361,7 @@ export function ProjectManager({
                                   type="button"
                                   className="secondary sm"
                                   disabled={busy}
-                                  onClick={() => setProjectConfirm("archive")}
+                                  onClick={() => requestProjectConfirm("archive")}
                                 >
                                   归档…
                                 </button>
@@ -1110,7 +1380,7 @@ export function ProjectManager({
                                 type="button"
                                 className="danger sm"
                                 disabled={busy}
-                                onClick={() => setProjectConfirm("delete")}
+                                onClick={() => requestProjectConfirm("delete")}
                               >
                                 删除…
                               </button>
@@ -1141,7 +1411,7 @@ export function ProjectManager({
         <div
           className="dlg-backdrop"
           onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setCreateOpen(false);
+            if (event.target === event.currentTarget) closeCreateDialog();
           }}
         >
           <form
@@ -1158,9 +1428,9 @@ export function ProjectManager({
               <p>一个项目隔离一套会话、文件与虚拟机工作目录。</p>
             </div>
             <div className="dlg-body">
-              {errorMessage ? (
+              {createError ? (
                 <div className="notice" role="alert">
-                  {errorMessage}
+                  {createError}
                 </div>
               ) : null}
               <label className="field">
@@ -1193,7 +1463,7 @@ export function ProjectManager({
               </label>
             </div>
             <div className="dlg-foot">
-              <button type="button" className="secondary" onClick={() => setCreateOpen(false)}>
+              <button type="button" className="secondary" onClick={closeCreateDialog}>
                 取消
               </button>
               <button type="submit" className="primary" disabled={busy}>
@@ -1208,7 +1478,7 @@ export function ProjectManager({
         <div
           className="dlg-backdrop"
           onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setEditOpen(false);
+            if (event.target === event.currentTarget) closeEditDialog();
           }}
         >
           <form
@@ -1225,9 +1495,9 @@ export function ProjectManager({
               <p>修改名称、说明、默认工作目录与 Agent 扩展。</p>
             </div>
             <div className="dlg-body">
-              {errorMessage ? (
+              {editError ? (
                 <div className="notice" role="alert">
-                  {errorMessage}
+                  {editError}
                 </div>
               ) : null}
               <div className="form-grid">
@@ -1273,11 +1543,89 @@ export function ProjectManager({
               </div>
             </div>
             <div className="dlg-foot">
-              <button type="button" className="secondary" onClick={() => setEditOpen(false)}>
+              <button type="button" className="secondary" onClick={closeEditDialog}>
                 取消
               </button>
               <button type="submit" className="secondary" disabled={busy}>
                 {busy ? "正在保存…" : "保存项目"}
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
+
+      {conversationDialogOpen ? (
+        <div
+          className="dlg-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) closeConversationDialog();
+          }}
+        >
+          <form
+            ref={conversationDialogRef}
+            className="dlg project-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="new-conversation-title"
+            tabIndex={-1}
+            onSubmit={(event) => void createConversation(event)}
+          >
+            <div className="dlg-head">
+              <h2 id="new-conversation-title">新建会话</h2>
+              <p>会话创建后可以在其中启动 Worker 并发送任务。</p>
+            </div>
+            <div className="dlg-body">
+              {conversationDialogError ? (
+                <div className="notice" role="alert">
+                  {conversationDialogError}
+                </div>
+              ) : null}
+              <label className="field">
+                <span>会话标题（可选）</span>
+                <input
+                  value={newConversationTitle}
+                  maxLength={120}
+                  placeholder="新会话"
+                  disabled={conversationBusy}
+                  onChange={(event) => setNewConversationTitle(event.target.value)}
+                />
+              </label>
+              {detail && detail.bindings.length > 0 ? (
+                <label className="field">
+                  <span>绑定虚拟机</span>
+                  <Select
+                    value={newConversationVmId}
+                    onChange={(event) => setNewConversationVmId(event.target.value)}
+                    disabled={conversationBusy}
+                  >
+                    {detail.bindings.map((binding) => (
+                      <option key={binding.vm.id} value={binding.vm.id}>
+                        {binding.vm.name} · {VM_POWER_STATE_LABELS[binding.vm.powerState]}
+                        {binding.vm.powerState !== "running" ? "（需先启动）" : ""}
+                      </option>
+                    ))}
+                  </Select>
+                  <span className="help">
+                    虚拟机正在运行时，会同时创建一个绑定此会话的 Worker。
+                  </span>
+                </label>
+              ) : (
+                <p className="muted small">
+                  项目还没有绑定虚拟机。请先在「设置」标签绑定虚拟机；现在只会创建会话。
+                </p>
+              )}
+            </div>
+            <div className="dlg-foot">
+              <button
+                type="button"
+                className="secondary"
+                disabled={conversationBusy}
+                onClick={closeConversationDialog}
+              >
+                取消
+              </button>
+              <button type="submit" className="primary" disabled={conversationBusy}>
+                {conversationBusy ? "正在创建…" : "创建会话"}
               </button>
             </div>
           </form>
@@ -1295,10 +1643,15 @@ export function ProjectManager({
         confirmLabel={projectConfirm === "delete" ? "删除项目" : "归档项目"}
         danger={projectConfirm === "delete"}
         busy={busy}
+        busyLabel={projectConfirm === "delete" ? "正在删除…" : "正在归档…"}
+        error={confirmError}
         onConfirm={() => {
           void (projectConfirm === "delete" ? deleteProject() : archiveProject());
         }}
-        onCancel={() => setProjectConfirm(null)}
+        onCancel={() => {
+          setProjectConfirm(null);
+          setConfirmError(null);
+        }}
       />
 
       <ConfirmDialog
@@ -1312,10 +1665,15 @@ export function ProjectManager({
         confirmLabel="解绑"
         danger
         busy={busy}
+        busyLabel="正在解绑…"
+        error={unbindError}
         onConfirm={() => {
           if (unbindTarget) void unbindVm(unbindTarget);
         }}
-        onCancel={() => setUnbindTarget(null)}
+        onCancel={() => {
+          setUnbindTarget(null);
+          setUnbindError(null);
+        }}
       />
     </Page>
   );

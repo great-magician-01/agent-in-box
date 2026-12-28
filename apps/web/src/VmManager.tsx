@@ -1,4 +1,3 @@
-/* eslint-disable react-hooks/set-state-in-effect -- initial fetch and SSE effects intentionally update state */
 import {
   lazy,
   memo,
@@ -68,7 +67,6 @@ import {
   snapshotPillClass,
   taskStatusPillClass,
   withoutKey,
-  type VmManagerFeedback as Feedback,
 } from "./vm-manager.policy";
 import {
   GUEST_HEALTH_LABELS,
@@ -87,6 +85,7 @@ import {
   PageHead,
   ScrollArea,
   useScrollFade,
+  useToast,
   type MoreMenuItem,
 } from "./ui";
 import { useModalFocus } from "./useModalFocus";
@@ -96,6 +95,7 @@ const VmConsole = lazy(() =>
 );
 
 type VmAction = "start" | "stop" | "suspend" | "resume" | "console" | "delete";
+type VmActionResult = { ok: true } | { ok: false; message: string };
 type DetailTab = "overview" | "console" | "snapshots" | "images";
 
 const VM_TABS: ReadonlyArray<{ id: DetailTab; label: string }> = [
@@ -140,16 +140,30 @@ export function VmManager({
   consoleRequest,
   onConsoleRequestConsumed,
 }: VmManagerProps): React.JSX.Element {
+  const toast = useToast();
   const [catalog, setCatalog] = useState<ImageCatalog | null>(null);
   const [vms, setVms] = useState<VmListResponse | null>(null);
   const [resources, setResources] = useState<ResourceReport | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [vmsLoading, setVmsLoading] = useState(true);
+  const [imagesLoading, setImagesLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const [vmsError, setVmsError] = useState<string | null>(null);
+  const [imagesError, setImagesError] = useState<string | null>(null);
+  const [resourcesError, setResourcesError] = useState<string | null>(null);
   const [streamState, setStreamState] = useState<ImageEventStreamState>("reconnecting");
   const [taskStreamState, setTaskStreamState] = useState<TaskStreamState>("reconnecting");
   const [snapshots, setSnapshots] = useState<Record<string, VmSnapshotRecord[]>>({});
+  const [snapshotLoading, setSnapshotLoading] = useState<Record<string, boolean>>({});
+  const [snapshotError, setSnapshotError] = useState<Record<string, string>>({});
+  const [impactLoading, setImpactLoading] = useState<{
+    vmId: string;
+    snapshotId: string;
+  } | null>(null);
+  const [impactError, setImpactError] = useState<{
+    vmId: string;
+    snapshot: VmSnapshotRecord;
+    message: string;
+  } | null>(null);
   const [snapshotLabel, setSnapshotLabel] = useState<Record<string, string>>({});
   const [snapshotBusy, setSnapshotBusy] = useState<Record<string, boolean>>({});
   const [restoreImpact, setRestoreImpact] = useState<VmSnapshotImpact | null>(null);
@@ -176,12 +190,16 @@ export function VmManager({
   } | null>(null);
 
   const [forceStopTarget, setForceStopTarget] = useState<VmInstanceView | null>(null);
+  const [forceStopError, setForceStopError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<VmInstanceView | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [takeoverTarget, setTakeoverTarget] = useState<VmInstanceView | null>(null);
+  const [takeoverError, setTakeoverError] = useState<string | null>(null);
   const [quickRetryOpen, setQuickRetryOpen] = useState(false);
 
   const mountedRef = useRef(true);
   const inFlightRef = useRef(false);
+  const detailRef = useRef<HTMLElement | null>(null);
   const snapshotFetchedAtRef = useRef<Record<string, number>>({});
   const snapshotInFlightRef = useRef<Set<string>>(new Set());
   const queuedRefreshRef = useRef(false);
@@ -198,47 +216,103 @@ export function VmManager({
     };
   }, []);
 
-  const load = useCallback(async (silent: boolean): Promise<void> => {
-    if (!mountedRef.current) {
-      return;
-    }
-    if (inFlightRef.current) {
-      // An invalidation that arrives while a fetch is in flight must trigger a
-      // trailing refresh; otherwise a snapshot created mid-fetch stays invisible.
-      queuedRefreshRef.current = true;
-      return;
-    }
-    inFlightRef.current = true;
-    if (!silent) {
-      setLoading(true);
-    }
+  const fetchImages = useCallback(async (): Promise<void> => {
     try {
-      do {
-        queuedRefreshRef.current = false;
-        const [nextCatalog, nextVms, nextResources] = await Promise.all([
-          api.images(),
-          api.vms(),
-          api.resources().catch(() => null),
-        ]);
-        if (!mountedRef.current) {
-          return;
-        }
-        setCatalog(nextCatalog);
-        setVms(nextVms);
-        setResources(nextResources);
-        setLoadError(null);
-      } while (queuedRefreshRef.current && mountedRef.current);
+      const next = await api.images();
+      if (!mountedRef.current) {
+        return;
+      }
+      setCatalog(next);
+      setImagesError(null);
     } catch (error) {
       if (mountedRef.current) {
-        setLoadError(errorMessage(error));
+        setImagesError(errorMessage(error));
       }
     } finally {
-      inFlightRef.current = false;
       if (mountedRef.current) {
-        setLoading(false);
+        setImagesLoading(false);
       }
     }
   }, []);
+
+  const fetchVms = useCallback(async (): Promise<void> => {
+    try {
+      const next = await api.vms();
+      if (!mountedRef.current) {
+        return;
+      }
+      setVms(next);
+      setVmsError(null);
+    } catch (error) {
+      if (mountedRef.current) {
+        setVmsError(errorMessage(error));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setVmsLoading(false);
+      }
+    }
+  }, []);
+
+  const fetchResources = useCallback(async (): Promise<void> => {
+    try {
+      const next = await api.resources();
+      if (!mountedRef.current) {
+        return;
+      }
+      setResources(next);
+      setResourcesError(null);
+    } catch (error) {
+      if (mountedRef.current) {
+        setResourcesError(errorMessage(error));
+      }
+    }
+  }, []);
+
+  const load = useCallback(
+    async (silent: boolean): Promise<void> => {
+      if (!mountedRef.current) {
+        return;
+      }
+      if (inFlightRef.current) {
+        // An invalidation that arrives while a fetch is in flight must trigger a
+        // trailing refresh; otherwise a snapshot created mid-fetch stays invisible.
+        queuedRefreshRef.current = true;
+        return;
+      }
+      inFlightRef.current = true;
+      if (!silent) {
+        setVmsLoading(true);
+        setImagesLoading(true);
+      }
+      try {
+        do {
+          queuedRefreshRef.current = false;
+          await Promise.all([fetchImages(), fetchVms(), fetchResources()]);
+        } while (queuedRefreshRef.current && mountedRef.current);
+      } finally {
+        inFlightRef.current = false;
+      }
+    },
+    [fetchImages, fetchVms, fetchResources],
+  );
+
+  async function retryVms(): Promise<void> {
+    setVmsLoading(true);
+    setVmsError(null);
+    await fetchVms();
+  }
+
+  async function retryImages(): Promise<void> {
+    setImagesLoading(true);
+    setImagesError(null);
+    await fetchImages();
+  }
+
+  async function retryResources(): Promise<void> {
+    setResourcesError(null);
+    await fetchResources();
+  }
 
   useEffect(() => {
     void load(false);
@@ -249,25 +323,39 @@ export function VmManager({
    * on each list refresh produced N extra requests per tick; this keeps at most
    * one request per VM per 10 seconds.
    */
-  const loadSnapshots = useCallback(async (vmId: string, force = false): Promise<void> => {
-    if (snapshotInFlightRef.current.has(vmId)) return;
-    const last = snapshotFetchedAtRef.current[vmId] ?? 0;
-    if (!force && Date.now() - last < 10_000) return;
-    snapshotInFlightRef.current.add(vmId);
-    snapshotFetchedAtRef.current[vmId] = Date.now();
-    try {
-      const list = await api.vmSnapshots(vmId).catch(() => null);
-      if (!mountedRef.current || list === null) return;
-      setSnapshots((current) => ({ ...current, [vmId]: list }));
-    } finally {
-      snapshotInFlightRef.current.delete(vmId);
-    }
-  }, []);
+  const loadSnapshots = useCallback(
+    async (vmId: string, force = false, reportLoading = true): Promise<void> => {
+      if (snapshotInFlightRef.current.has(vmId)) return;
+      const last = snapshotFetchedAtRef.current[vmId] ?? 0;
+      if (!force && Date.now() - last < 10_000) return;
+      snapshotInFlightRef.current.add(vmId);
+      snapshotFetchedAtRef.current[vmId] = Date.now();
+      if (reportLoading) {
+        setSnapshotLoading((current) => ({ ...current, [vmId]: true }));
+      }
+      try {
+        const list = await api.vmSnapshots(vmId);
+        if (!mountedRef.current) return;
+        setSnapshots((current) => ({ ...current, [vmId]: list }));
+        setSnapshotError((current) => withoutKey(current, vmId));
+      } catch (error) {
+        if (mountedRef.current) {
+          setSnapshotError((current) => ({ ...current, [vmId]: errorMessage(error) }));
+        }
+      } finally {
+        snapshotInFlightRef.current.delete(vmId);
+        if (mountedRef.current && reportLoading) {
+          setSnapshotLoading((current) => ({ ...current, [vmId]: false }));
+        }
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     if (detailTab !== "snapshots" || selectedVmId === "") return;
     void loadSnapshots(selectedVmId);
-    const timer = window.setInterval(() => void loadSnapshots(selectedVmId, true), 10_000);
+    const timer = window.setInterval(() => void loadSnapshots(selectedVmId, true, false), 10_000);
     return () => window.clearInterval(timer);
   }, [detailTab, selectedVmId, loadSnapshots]);
 
@@ -333,7 +421,7 @@ export function VmManager({
     host,
     hostReserveBytes,
     supervisorAvailable,
-    onCreateStart: () => setFeedback(null),
+    onCreateStart: () => undefined,
     onCreated: (created) => {
       setVms((current) =>
         current
@@ -347,9 +435,8 @@ export function VmManager({
       setConsoles({});
       setSelectedVmId(created.vm.id);
       setDetailTab("overview");
-      setFeedback({
-        kind: "ok",
-        text: `已创建「${created.vm.name}」，当前为停止状态。磁盘、配置和项目绑定会保留；请手动点击“启动”开始运行。`,
+      toast.success(`已创建「${created.vm.name}」`, {
+        description: "当前为停止状态。磁盘、配置和项目绑定会保留；请手动点击“启动”开始运行。",
       });
       void load(true);
     },
@@ -435,7 +522,6 @@ export function VmManager({
     if (downloadBusyRef.current.has(image.id) || cancelBusyRef.current.has(image.id)) {
       return;
     }
-    setFeedback(null);
     cancelRequestedRef.current.delete(image.id);
     downloadBusyRef.current.add(image.id);
     setDownloadBusy((current) => ({ ...current, [image.id]: true }));
@@ -445,19 +531,16 @@ export function VmManager({
         return;
       }
       replaceImage(record);
-      setFeedback({
-        kind: "ok",
-        text: `${record.name} 已下载并校验完成，现在可用于创建虚拟机。`,
-      });
+      toast.success(`${record.name} 已下载并校验完成，现在可用于创建虚拟机。`);
       void load(true);
     } catch (error) {
       if (!mountedRef.current) {
         return;
       }
       if (cancelRequestedRef.current.has(image.id) || isCancelledDownload(error)) {
-        setFeedback({ kind: "ok", text: "下载已取消，已保留的断点数据可用于继续下载。" });
+        toast.success("下载已取消，已保留的断点数据可用于继续下载。");
       } else {
-        setFeedback({ kind: "error", text: `镜像下载失败：${errorMessage(error)}` });
+        toast.error(`镜像下载失败：${userFacingError(error)}`);
       }
       void load(true);
     } finally {
@@ -472,7 +555,6 @@ export function VmManager({
     if (cancelBusyRef.current.has(image.id)) {
       return;
     }
-    setFeedback(null);
     cancelRequestedRef.current.add(image.id);
     cancelBusyRef.current.add(image.id);
     setCancelBusy((current) => ({ ...current, [image.id]: true }));
@@ -482,12 +564,12 @@ export function VmManager({
         return;
       }
       replaceImage(record);
-      setFeedback({ kind: "ok", text: `已取消 ${record.name} 的下载，断点数据已保留。` });
+      toast.success(`已取消 ${record.name} 的下载，断点数据已保留。`);
       void load(true);
     } catch (error) {
       cancelRequestedRef.current.delete(image.id);
       if (mountedRef.current) {
-        setFeedback({ kind: "error", text: `取消下载失败：${errorMessage(error)}` });
+        toast.error(`取消下载失败：${userFacingError(error)}`);
       }
     } finally {
       cancelBusyRef.current.delete(image.id);
@@ -502,17 +584,17 @@ export function VmManager({
       return;
     }
     setRefreshingManifest(true);
-    setFeedback(null);
     try {
       const next = await api.refreshImageManifest();
       if (!mountedRef.current) {
         return;
       }
       setCatalog(next);
-      setFeedback({ kind: "ok", text: "镜像清单已刷新。" });
+      setImagesError(null);
+      toast.success("镜像清单已刷新。");
     } catch (error) {
       if (mountedRef.current) {
-        setFeedback({ kind: "error", text: `刷新镜像清单失败：${errorMessage(error)}` });
+        toast.error(`刷新镜像清单失败：${userFacingError(error)}`);
       }
     } finally {
       if (mountedRef.current) {
@@ -526,32 +608,30 @@ export function VmManager({
     action: VmAction,
     operation: () => Promise<VmInstanceView>,
     doneText: string,
-  ): Promise<void> {
+  ): Promise<VmActionResult> {
     const id = view.vm.id;
     if (vmBusyRef.current.has(id)) {
-      return;
+      return { ok: false, message: "操作正在进行中，请稍候。" };
     }
-    setFeedback(null);
     vmBusyRef.current.add(id);
     setVmBusy((current) => ({ ...current, [id]: action }));
     try {
       const next = await operation();
       if (!mountedRef.current) {
-        return;
+        return { ok: true };
       }
       replaceVm(next);
-      setFeedback({
-        kind: "ok",
-        text: `${next.vm.name}：${doneText}。当前状态：${
+      toast.success(`${next.vm.name}：${doneText}`, {
+        description: `当前状态：${
           VM_POWER_STATE_LABELS[next.runtime?.powerState ?? next.vm.powerState]
         }。`,
       });
+      return { ok: true };
     } catch (error) {
-      if (!mountedRef.current) {
-        return;
+      if (mountedRef.current) {
+        void load(true);
       }
-      setFeedback({ kind: "error", text: `操作失败：${errorMessage(error)}` });
-      void load(true);
+      return { ok: false, message: userFacingError(error) };
     } finally {
       vmBusyRef.current.delete(id);
       if (mountedRef.current) {
@@ -561,22 +641,31 @@ export function VmManager({
   }
 
   function startVm(view: VmInstanceView): void {
-    void performVmAction(view, "start", () => api.startVm(view.vm.id), "启动指令已发送");
+    void performVmAction(view, "start", () => api.startVm(view.vm.id), "启动指令已发送").then(
+      (result) => {
+        if (!result.ok) toast.error(`启动失败：${result.message}`);
+      },
+    );
   }
 
   function suspendVm(view: VmInstanceView): void {
-    void performVmAction(view, "suspend", () => api.suspendVm(view.vm.id), "已休眠");
+    void performVmAction(view, "suspend", () => api.suspendVm(view.vm.id), "已休眠").then(
+      (result) => {
+        if (!result.ok) toast.error(`休眠失败：${result.message}`);
+      },
+    );
   }
 
   function resumeVm(view: VmInstanceView): void {
-    void performVmAction(view, "resume", () => api.resumeVm(view.vm.id), "已恢复");
+    void performVmAction(view, "resume", () => api.resumeVm(view.vm.id), "已恢复").then(
+      (result) => {
+        if (!result.ok) toast.error(`恢复运行失败：${result.message}`);
+      },
+    );
   }
 
-  async function stopVm(view: VmInstanceView, mode: "graceful" | "force"): Promise<void> {
-    if (vmBusyRef.current.has(view.vm.id)) {
-      return;
-    }
-    await performVmAction(
+  async function stopVm(view: VmInstanceView, mode: "graceful" | "force"): Promise<VmActionResult> {
+    return performVmAction(
       view,
       "stop",
       () => api.stopVm(view.vm.id, mode),
@@ -584,37 +673,38 @@ export function VmManager({
     );
   }
 
+  function stopVmFromButton(view: VmInstanceView): void {
+    void stopVm(view, "graceful").then((result) => {
+      if (!result.ok) toast.error(`停止失败：${result.message}`);
+    });
+  }
+
   function focusConsole(view: VmInstanceView): void {
     setSelectedVmId(view.vm.id);
     setDetailTab("console");
   }
 
-  function showConsole(view: VmInstanceView): void {
-    if (consoles[view.vm.id]) {
-      focusConsole(view);
-      return;
-    }
-    void openConsole(view);
-  }
-
   const openConsole = useCallback(
-    async (view: VmInstanceView, options?: { skipTakeoverConfirm?: boolean }): Promise<void> => {
+    async (
+      view: VmInstanceView,
+      options?: { skipTakeoverConfirm?: boolean },
+    ): Promise<VmActionResult> => {
       const id = view.vm.id;
       if (vmBusyRef.current.has(id)) {
-        return;
+        return { ok: false, message: "操作正在进行中，请稍候。" };
       }
-      setFeedback(null);
       vmBusyRef.current.add(id);
       setVmBusy((current) => ({ ...current, [id]: "console" }));
       try {
         if (!options?.skipTakeoverConfirm) {
           const control = await api.vmControl(id);
           if (!mountedRef.current) {
-            return;
+            return { ok: true };
           }
           if (control.state === "ai") {
+            setTakeoverError(null);
             setTakeoverTarget(view);
-            return;
+            return { ok: true };
           }
         }
         const info = await api.openVmConsole(id);
@@ -622,17 +712,16 @@ export function VmManager({
           if (info.lease) {
             await api.releaseVmLease(id, info.lease.id).catch(() => undefined);
           }
-          return;
+          return { ok: true };
         }
         // Only the console for the visible VM stays mounted; keep its session and
         // drop any older one so a stale one-time ticket can never be replayed.
         setConsoles({ [id]: info });
         setSelectedVmId(id);
         setDetailTab("console");
+        return { ok: true };
       } catch (error) {
-        if (mountedRef.current) {
-          setFeedback({ kind: "error", text: `无法获取控制台：${errorMessage(error)}` });
-        }
+        return { ok: false, message: userFacingError(error) };
       } finally {
         vmBusyRef.current.delete(id);
         if (mountedRef.current) {
@@ -642,6 +731,23 @@ export function VmManager({
     },
     [],
   );
+
+  const requestConsole = useCallback(
+    (view: VmInstanceView, options?: { skipTakeoverConfirm?: boolean }): void => {
+      void openConsole(view, options).then((result) => {
+        if (!result.ok) toast.error(`无法获取控制台：${result.message}`);
+      });
+    },
+    [openConsole, toast],
+  );
+
+  function showConsole(view: VmInstanceView): void {
+    if (consoles[view.vm.id]) {
+      focusConsole(view);
+      return;
+    }
+    requestConsole(view);
+  }
 
   // Console requests from other pages used to omit openConsole from the effect
   // dependencies; the callback is stable now, so the dependency is honest.
@@ -657,33 +763,30 @@ export function VmManager({
       ?.scrollIntoView({ behavior: "smooth", block: "start" });
     const power = effectivePower(view);
     if (supervisorAvailable && (power === "running" || power === "suspended")) {
-      void openConsole(view);
+      requestConsole(view);
     } else {
       setConsoles({});
       setDetailTab("overview");
-      setFeedback({
-        kind: "error",
-        text:
-          power === "stopped"
-            ? "目标虚拟机已停止，启动后才能打开实时控制台。"
-            : "目标虚拟机当前不可用，无法打开实时控制台。",
-      });
+      toast.error(
+        power === "stopped"
+          ? "目标虚拟机已停止，启动后才能打开实时控制台。"
+          : "目标虚拟机当前不可用，无法打开实时控制台。",
+      );
     }
-  }, [consoleRequest, vms, supervisorAvailable, onConsoleRequestConsumed, openConsole]);
+  }, [consoleRequest, vms, supervisorAvailable, onConsoleRequestConsumed, requestConsole, toast]);
 
   async function createSnapshot(view: VmInstanceView): Promise<void> {
     const id = view.vm.id;
     if (snapshotBusy[id]) return;
     setSnapshotBusy((current) => ({ ...current, [id]: true }));
-    setFeedback(null);
     const trimmedLabel = snapshotLabel[id]?.trim() ?? "";
     try {
       await api.createVmSnapshot(id, trimmedLabel ? { label: trimmedLabel } : {});
       setSnapshotLabel((current) => withoutKey(current, id));
-      setFeedback({ kind: "ok", text: `已创建「${view.vm.name}」整机快照` });
+      toast.success(`已创建「${view.vm.name}」整机快照`);
       await Promise.all([load(true), loadSnapshots(id, true)]);
     } catch (error) {
-      setFeedback({ kind: "error", text: `创建快照失败：${errorMessage(error)}` });
+      toast.error(`创建快照失败：${userFacingError(error)}`);
     } finally {
       setSnapshotBusy((current) => withoutKey(current, id));
     }
@@ -693,9 +796,9 @@ export function VmManager({
     view: VmInstanceView,
     snapshot: VmSnapshotRecord,
   ): Promise<void> {
-    setFeedback(null);
-    setRestoreError(null);
     const generation = ++restoreImpactGenerationRef.current;
+    setImpactError(null);
+    setImpactLoading({ vmId: view.vm.id, snapshotId: snapshot.id });
     try {
       const impact = await api.vmSnapshotImpact(view.vm.id, snapshot.id);
       // A slower response for an older snapshot must not retarget the confirm
@@ -707,11 +810,21 @@ export function VmManager({
       ) {
         return;
       }
+      if (!mountedRef.current) return;
       setRestoreImpact(impact);
       setRestoreAcknowledged(false);
+      setRestoreError(null);
     } catch (error) {
-      if (generation !== restoreImpactGenerationRef.current) return;
-      setFeedback({ kind: "error", text: `读取快照影响失败：${errorMessage(error)}` });
+      if (generation !== restoreImpactGenerationRef.current || !mountedRef.current) return;
+      setImpactError({
+        vmId: view.vm.id,
+        snapshot,
+        message: userFacingError(error),
+      });
+    } finally {
+      if (generation === restoreImpactGenerationRef.current && mountedRef.current) {
+        setImpactLoading(null);
+      }
     }
   }
 
@@ -733,28 +846,32 @@ export function VmManager({
       await api.restoreVmSnapshot(id, impact.snapshot.id, {
         confirmSharedImpact: true,
       });
-      setFeedback({
-        kind: "ok",
-        text: `已恢复整机快照「${impact.snapshot.label}」，受影响项目：${impact.affectedProjects
-          .map((project) => project.name)
-          .join("、")}`,
+      if (!mountedRef.current) return;
+      toast.success(`已恢复整机快照「${impact.snapshot.label}」`, {
+        description: `受影响项目：${
+          impact.affectedProjects.map((project) => project.name).join("、") || "无"
+        }`,
       });
       // Only clear the dialog this request owned.
       setRestoreImpact((current) => (current === impact ? null : current));
       setRestoreAcknowledged(false);
+      setRestoreError(null);
       await load(true);
     } catch (error) {
-      setFeedback({ kind: "error", text: `恢复快照失败：${errorMessage(error)}` });
+      if (mountedRef.current) {
+        setRestoreError(`恢复快照失败：${userFacingError(error)}`);
+      }
     } finally {
       setSnapshotBusy((current) => withoutKey(current, id));
     }
   }
 
-  async function deleteVm(view: VmInstanceView): Promise<void> {
-    if (vmBusyRef.current.has(view.vm.id)) return;
+  async function deleteVm(view: VmInstanceView): Promise<VmActionResult> {
+    if (vmBusyRef.current.has(view.vm.id)) {
+      return { ok: false, message: "操作正在进行中，请稍候。" };
+    }
     vmBusyRef.current.add(view.vm.id);
     setVmBusy((current) => ({ ...current, [view.vm.id]: "delete" }));
-    setFeedback(null);
     try {
       await api.deleteVm(view.vm.id);
       if (mountedRef.current) {
@@ -764,10 +881,11 @@ export function VmManager({
           setDetailTab("overview");
         }
       }
-      setFeedback({ kind: "ok", text: `已删除虚拟机「${view.vm.name}」` });
+      toast.success(`已删除虚拟机「${view.vm.name}」`);
       await load(true);
+      return { ok: true };
     } catch (error) {
-      setFeedback({ kind: "error", text: `删除虚拟机失败：${errorMessage(error)}` });
+      return { ok: false, message: userFacingError(error) };
     } finally {
       vmBusyRef.current.delete(view.vm.id);
       if (mountedRef.current) {
@@ -816,6 +934,18 @@ export function VmManager({
       }
       setSelectedVmId(view.vm.id);
       setDetailTab("overview");
+      // On narrow screens the detail panel sits below the whole list, so bring
+      // it into view; desktop keeps its side-by-side layout untouched.
+      if (
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(max-width: 1000px)").matches
+      ) {
+        requestAnimationFrame(() => {
+          const detail =
+            detailRef.current ?? document.querySelector<HTMLElement>(".vm-page .vm-detail");
+          detail?.scrollIntoView?.({ block: "start" });
+        });
+      }
     },
     [selectedVmId, detailTab],
   );
@@ -823,7 +953,7 @@ export function VmManager({
   function changeTab(next: DetailTab): void {
     if (next === detailTab) return;
     // Leaving the console tab unmounts noVNC; drop the consumed session so a
-    // later visit always requests a fresh Lease and one-time ticket.
+    // later visit always requests a fresh 控制租约 and one-time ticket.
     if (detailTab === "console" && selectedVmId) {
       setConsoles((current) => withoutKey(current, selectedVmId));
     }
@@ -862,7 +992,6 @@ export function VmManager({
       });
       return;
     }
-    setFeedback(null);
     let activeVmId: string | null = null;
     try {
       let readyImage = image;
@@ -914,9 +1043,8 @@ export function VmManager({
             message: "桌面、客户机 Agent 与 Worker 已就绪。下一步可创建项目并绑定虚拟机。",
             vmId: created.vm.id,
           });
-          setFeedback({
-            kind: "ok",
-            text: `「${view.vm.name}」已完成初始化，可以打开只读观察或绑定项目。`,
+          toast.success(`「${view.vm.name}」已完成初始化`, {
+            description: "可以打开只读观察或绑定项目。",
           });
           void load(true);
           return;
@@ -936,7 +1064,7 @@ export function VmManager({
       if (mountedRef.current) {
         setQuickStart({
           stage: "failed",
-          message: errorMessage(error),
+          message: userFacingError(error),
           vmId: activeVmId,
         });
       }
@@ -988,7 +1116,7 @@ export function VmManager({
     (resources?.waitingVmTaskCount ?? 0);
 
   function pageStatusLine(): string {
-    if (loadError && vms === null) {
+    if (vmsError && vms === null) {
       return "暂时无法读取虚拟机状态，请重试。";
     }
     if (vms === null) {
@@ -1217,24 +1345,29 @@ export function VmManager({
           ))}
           <h4 className="vm-subhead">任务队列</h4>
           {view.queue.length > 0 ? (
-            <ul className="vm-queue">
-              {view.queue.slice(0, 8).map((item) => (
-                <li key={item.taskId}>
-                  <div className="vm-queue-main">
-                    <strong>{item.projectName}</strong>
-                    <p className="muted small">{item.objective}</p>
-                  </div>
-                  <div className="vm-queue-meta">
-                    <span className={`pill ${taskStatusPillClass(item.status)}`}>
-                      {TASK_STATUS_LABELS[item.status]}
-                    </span>
-                    {item.queuePosition !== null && (
-                      <span className="pill">第 {item.queuePosition} 位</span>
-                    )}
-                  </div>
-                </li>
-              ))}
-            </ul>
+            <>
+              <ul className="vm-queue">
+                {view.queue.slice(0, 8).map((item) => (
+                  <li key={item.taskId}>
+                    <div className="vm-queue-main">
+                      <strong>{item.projectName}</strong>
+                      <p className="muted small">{item.objective}</p>
+                    </div>
+                    <div className="vm-queue-meta">
+                      <span className={`pill ${taskStatusPillClass(item.status)}`}>
+                        {TASK_STATUS_LABELS[item.status]}
+                      </span>
+                      {item.queuePosition !== null && (
+                        <span className="pill">第 {item.queuePosition} 位</span>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+              {view.queue.length > 8 && (
+                <p className="muted small">还有 {view.queue.length - 8} 个任务未显示。</p>
+              )}
+            </>
           ) : (
             <p className="muted small">当前没有排队或运行中的任务。</p>
           )}
@@ -1263,10 +1396,20 @@ export function VmManager({
 
   function renderSnapshots(view: VmInstanceView): React.JSX.Element {
     const power = effectivePower(view);
-    const snapshotsForVm = snapshots[view.vm.id] ?? [];
+    const vmId = view.vm.id;
+    const snapshotsLoaded = snapshots[vmId] !== undefined;
+    const snapshotsForVm = snapshots[vmId] ?? [];
+    const snapshotLoadingForVm = snapshotLoading[vmId] === true;
+    const snapshotErrorForVm = snapshotError[vmId] ?? null;
+    const impactErrorForVm = impactError?.vmId === vmId ? impactError : null;
+    const impactLoadingForVm = impactLoading?.vmId === vmId ? impactLoading : null;
     return (
       <div className="vm-stack">
-        <section className="vm-section" aria-labelledby="vm-snapshot-title">
+        <section
+          className="vm-section"
+          aria-labelledby="vm-snapshot-title"
+          aria-busy={snapshotLoadingForVm || undefined}
+        >
           <div className="vm-section-head">
             <div>
               <h3 className="vm-section-title" id="vm-snapshot-title">
@@ -1274,59 +1417,93 @@ export function VmManager({
               </h3>
               <p className="muted small">仅停止状态可创建与恢复；整机快照会影响全部绑定项目。</p>
             </div>
-            <span className="pill">{snapshotsForVm.length} 份</span>
+            {snapshotsLoaded && !snapshotErrorForVm && (
+              <span className="pill">{snapshotsForVm.length} 份</span>
+            )}
           </div>
-          {snapshotsForVm.length > 0 ? (
+          {impactErrorForVm && (
+            <div className="vm-snap-error">
+              <ErrorState
+                title="读取恢复影响失败"
+                message={impactErrorForVm.message}
+                onRetry={() => void inspectSnapshotRestore(view, impactErrorForVm.snapshot)}
+              />
+            </div>
+          )}
+          {snapshotErrorForVm ? (
+            <div className="vm-snap-error">
+              <ErrorState
+                title="暂时无法读取整机快照"
+                message="请确认本地服务正在运行，然后重试。"
+                onRetry={() => {
+                  setSnapshotError((current) => withoutKey(current, vmId));
+                  void loadSnapshots(vmId, true);
+                }}
+              />
+              <details className="vm-tech">
+                <summary>技术详情</summary>
+                <code>{snapshotErrorForVm}</code>
+              </details>
+            </div>
+          ) : snapshotLoadingForVm || !snapshotsLoaded ? (
+            <LoadingState label="正在读取整机快照…" />
+          ) : snapshotsForVm.length > 0 ? (
             <ul className="vm-snap-list">
-              {snapshotsForVm.map((snapshot) => (
-                <li key={snapshot.id}>
-                  <span className="vm-snap-ic" aria-hidden="true">
-                    <Camera />
-                  </span>
-                  <div className="vm-snap-main">
-                    <div className="vm-snap-title">
-                      <strong>{snapshot.label}</strong>
-                      <span className={`pill ${snapshotPillClass(snapshot.status)}`}>
-                        {SNAPSHOT_STATUS_LABELS[snapshot.status]}
-                      </span>
+              {snapshotsForVm.map((snapshot) => {
+                const loadingImpact = impactLoadingForVm?.snapshotId === snapshot.id;
+                return (
+                  <li key={snapshot.id}>
+                    <span className="vm-snap-ic" aria-hidden="true">
+                      <Camera />
+                    </span>
+                    <div className="vm-snap-main">
+                      <div className="vm-snap-title">
+                        <strong>{snapshot.label}</strong>
+                        <span className={`pill ${snapshotPillClass(snapshot.status)}`}>
+                          {SNAPSHOT_STATUS_LABELS[snapshot.status]}
+                        </span>
+                      </div>
+                      <p className="muted small">
+                        {new Date(snapshot.createdAt).toLocaleString("zh-CN")} ·{" "}
+                        {snapshot.sizeBytes !== null ? formatBytes(snapshot.sizeBytes) : "大小未知"}
+                        {snapshot.restoredAt
+                          ? ` · 最近恢复 ${new Date(snapshot.restoredAt).toLocaleString("zh-CN")}`
+                          : ""}
+                      </p>
+                      <p className="muted small">
+                        影响项目：
+                        {snapshot.affectedProjects.map((project) => project.name).join("、") ||
+                          "无"}
+                      </p>
+                      {snapshot.errorMessage && (
+                        <p className="error-line small">{snapshot.errorMessage}</p>
+                      )}
                     </div>
-                    <p className="muted small">
-                      {new Date(snapshot.createdAt).toLocaleString("zh-CN")} ·{" "}
-                      {snapshot.sizeBytes !== null ? formatBytes(snapshot.sizeBytes) : "大小未知"}
-                      {snapshot.restoredAt
-                        ? ` · 最近恢复 ${new Date(snapshot.restoredAt).toLocaleString("zh-CN")}`
-                        : ""}
-                    </p>
-                    <p className="muted small">
-                      影响项目：
-                      {snapshot.affectedProjects.map((project) => project.name).join("、") || "无"}
-                    </p>
-                    {snapshot.errorMessage && (
-                      <p className="error-line small">{snapshot.errorMessage}</p>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    className="secondary sm"
-                    disabled={
-                      !supervisorAvailable ||
-                      power !== "stopped" ||
-                      snapshot.status !== "available" ||
-                      Boolean(snapshotBusy[view.vm.id])
-                    }
-                    title={
-                      !supervisorAvailable
-                        ? "虚拟机服务未连接"
-                        : power === "stopped"
-                          ? undefined
-                          : "停止虚拟机后才能恢复整机快照"
-                    }
-                    onClick={() => void inspectSnapshotRestore(view, snapshot)}
-                  >
-                    恢复…
-                  </button>
-                </li>
-              ))}
+                    <button
+                      type="button"
+                      className="secondary sm"
+                      disabled={
+                        !supervisorAvailable ||
+                        power !== "stopped" ||
+                        snapshot.status !== "available" ||
+                        Boolean(snapshotBusy[vmId]) ||
+                        Boolean(impactLoadingForVm)
+                      }
+                      aria-busy={loadingImpact}
+                      title={
+                        !supervisorAvailable
+                          ? "虚拟机服务未连接"
+                          : power === "stopped"
+                            ? undefined
+                            : "停止虚拟机后才能恢复整机快照"
+                      }
+                      onClick={() => void inspectSnapshotRestore(view, snapshot)}
+                    >
+                      {loadingImpact ? "正在读取恢复影响…" : "恢复…"}
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
           ) : (
             <EmptyState
@@ -1379,7 +1556,7 @@ export function VmManager({
             !supervisorAvailable
               ? "虚拟机服务未连接，暂时无法打开控制台。"
               : allowed
-                ? "打开控制台会获取一个人工 Lease；关闭控制台时立即释放。"
+                ? "打开控制台会获取一个人工控制租约（Lease）；关闭控制台时立即释放。"
                 : "仅运行或休眠中的虚拟机可以打开实时控制台。"
           }
           icon={<Monitor />}
@@ -1411,7 +1588,7 @@ export function VmManager({
               return next;
             })
           }
-          onReconnect={() => void openConsole(view)}
+          onReconnect={() => requestConsole(view)}
         />
       </Suspense>
     );
@@ -1422,8 +1599,8 @@ export function VmManager({
       <ImageCatalogPanel
         withHeading={withHeading}
         images={images}
-        loading={loading}
-        loadError={loadError}
+        loading={imagesLoading}
+        loadError={imagesError}
         catalogMissing={catalog === null}
         downloadTotals={downloadTotals}
         downloadBusy={downloadBusy}
@@ -1433,7 +1610,7 @@ export function VmManager({
         refreshingManifest={refreshingManifest}
         supervisorAvailable={supervisorAvailable}
         onRefreshManifest={() => void refreshManifest()}
-        onRefreshAll={() => void refreshAll()}
+        onRefreshAll={() => void retryImages()}
         onDownload={(image) => void downloadImage(image)}
         onCancel={(image) => void cancelDownload(image)}
         onCreate={openManualCreate}
@@ -1462,7 +1639,10 @@ export function VmManager({
             (selectedPower !== "running" &&
               selectedPower !== "suspended" &&
               selectedPower !== "error"),
-          onSelect: () => setForceStopTarget(selectedView),
+          onSelect: () => {
+            setForceStopError(null);
+            setForceStopTarget(selectedView);
+          },
         },
         {
           id: "delete",
@@ -1472,7 +1652,10 @@ export function VmManager({
           icon: Trash2,
           danger: true,
           disabled: !supervisorAvailable || Boolean(selectedBusy) || selectedPower !== "stopped",
-          onSelect: () => setDeleteTarget(selectedView),
+          onSelect: () => {
+            setDeleteError(null);
+            setDeleteTarget(selectedView);
+          },
         },
       ]
     : [];
@@ -1504,7 +1687,7 @@ export function VmManager({
               type="button"
               className="secondary"
               onClick={() => void refreshAll()}
-              disabled={refreshing || loading}
+              disabled={refreshing || vmsLoading || imagesLoading}
               aria-busy={refreshing}
             >
               <RefreshCw aria-hidden="true" />
@@ -1543,16 +1726,18 @@ export function VmManager({
         }
       />
 
-      {feedback && (
-        <div
-          className={feedback.kind === "ok" ? "notice ok vm-feedback" : "notice vm-feedback"}
-          role={feedback.kind === "ok" ? "status" : "alert"}
-        >
-          {feedback.text}
+      {resourcesError ? (
+        <div className="vm-resbar" role="alert">
+          <span className="vm-resbar-warn">
+            <AlertTriangle aria-hidden="true" />
+            暂时无法读取资源摘要，请确认本地服务正在运行后重试。
+          </span>
+          <span className="spacer" />
+          <button type="button" className="secondary sm" onClick={() => void retryResources()}>
+            重试
+          </button>
         </div>
-      )}
-
-      {resources && (
+      ) : resources ? (
         <div className="vm-resbar" role="status" aria-label="资源调度摘要">
           <span className="rb-item">
             内存预算{" "}
@@ -1592,7 +1777,7 @@ export function VmManager({
           <span className="spacer" />
           <span className="muted xs">策略在「设置 → 资源策略」调整</span>
         </div>
-      )}
+      ) : null}
 
       {quickStart && (
         <div
@@ -1680,21 +1865,21 @@ export function VmManager({
               任务事件重连中；恢复后完整同步。
             </p>
           )}
-          {loadError && (
+          {vmsError && (
             <div className="vm-list-error">
               <ErrorState
                 title="暂时无法读取虚拟机状态"
                 message="请确认本地服务正在运行，然后重试。"
-                onRetry={() => void refreshAll()}
+                onRetry={() => void retryVms()}
               />
               <details className="vm-tech">
                 <summary>技术详情</summary>
-                <code>{loadError}</code>
+                <code>{vmsError}</code>
               </details>
             </div>
           )}
-          {loading && vms === null && !loadError && <LoadingState label="正在读取虚拟机…" />}
-          {!loading && items.length === 0 && !loadError && (
+          {vmsLoading && vms === null && !vmsError && <LoadingState label="正在读取虚拟机…" />}
+          {!vmsLoading && items.length === 0 && !vmsError && (
             <EmptyState
               title={supervisorAvailable ? "还没有虚拟机" : "虚拟机服务未连接"}
               description={
@@ -1740,6 +1925,7 @@ export function VmManager({
 
         {selectedView ? (
           <section
+            ref={detailRef}
             className="col fixed vm-detail"
             aria-label={`虚拟机详情：${selectedView.vm.name}`}
           >
@@ -1812,7 +1998,7 @@ export function VmManager({
                   <button
                     type="button"
                     className="secondary sm"
-                    onClick={() => void stopVm(selectedView, "graceful")}
+                    onClick={() => stopVmFromButton(selectedView)}
                     disabled={Boolean(selectedBusy) || !supervisorAvailable}
                     aria-busy={selectedBusy === "stop"}
                   >
@@ -1836,7 +2022,7 @@ export function VmManager({
                   <button
                     type="button"
                     className="secondary sm"
-                    onClick={() => void stopVm(selectedView, "graceful")}
+                    onClick={() => stopVmFromButton(selectedView)}
                     disabled={Boolean(selectedBusy) || !supervisorAvailable}
                     aria-busy={selectedBusy === "stop"}
                   >
@@ -1950,14 +2136,25 @@ export function VmManager({
         confirmLabel="强制停止"
         danger
         busy={Boolean(forceStopTarget && vmBusy[forceStopTarget.vm.id])}
+        busyLabel="正在强制停止…"
+        error={forceStopError}
         onConfirm={() => {
           const view = forceStopTarget;
           if (!view) return;
-          void stopVm(view, "force").then(() => setForceStopTarget(null));
+          setForceStopError(null);
+          void stopVm(view, "force").then((result) => {
+            if (result.ok) {
+              setForceStopTarget(null);
+              setForceStopError(null);
+            } else {
+              setForceStopError(`强制停止失败：${result.message}`);
+            }
+          });
         }}
         onCancel={() => {
           if (forceStopTarget && vmBusy[forceStopTarget.vm.id]) return;
           setForceStopTarget(null);
+          setForceStopError(null);
         }}
       />
 
@@ -1972,14 +2169,25 @@ export function VmManager({
         confirmLabel="删除虚拟机"
         danger
         busy={Boolean(deleteTarget && vmBusy[deleteTarget.vm.id])}
+        busyLabel="正在删除…"
+        error={deleteError}
         onConfirm={() => {
           const view = deleteTarget;
           if (!view) return;
-          void deleteVm(view).then(() => setDeleteTarget(null));
+          setDeleteError(null);
+          void deleteVm(view).then((result) => {
+            if (result.ok) {
+              setDeleteTarget(null);
+              setDeleteError(null);
+            } else {
+              setDeleteError(`删除虚拟机失败：${result.message}`);
+            }
+          });
         }}
         onCancel={() => {
           if (deleteTarget && vmBusy[deleteTarget.vm.id]) return;
           setDeleteTarget(null);
+          setDeleteError(null);
         }}
       />
 
@@ -1988,20 +2196,31 @@ export function VmManager({
         title="人工接管这台虚拟机？"
         description={
           takeoverTarget
-            ? `「${takeoverTarget.vm.name}」当前由 AI 控制。接管会立即撤销 AI Lease，后续 AI 桌面动作将被拒绝，直到你关闭控制台。`
+            ? `「${takeoverTarget.vm.name}」当前由 AI 控制。接管会立即撤销 AI 控制租约（Lease），后续 AI 桌面动作将被拒绝，直到你关闭控制台。`
             : ""
         }
         confirmLabel="进入交互控制台"
         danger
         busy={Boolean(takeoverTarget && vmBusy[takeoverTarget.vm.id] === "console")}
+        busyLabel="正在连接控制台…"
+        error={takeoverError}
         onConfirm={() => {
           const view = takeoverTarget;
           if (!view) return;
-          void openConsole(view, { skipTakeoverConfirm: true }).then(() => setTakeoverTarget(null));
+          setTakeoverError(null);
+          void openConsole(view, { skipTakeoverConfirm: true }).then((result) => {
+            if (result.ok) {
+              setTakeoverTarget(null);
+              setTakeoverError(null);
+            } else {
+              setTakeoverError(`无法获取控制台：${result.message}`);
+            }
+          });
         }}
         onCancel={() => {
           if (takeoverTarget && vmBusy[takeoverTarget.vm.id] === "console") return;
           setTakeoverTarget(null);
+          setTakeoverError(null);
         }}
       />
 
@@ -2279,6 +2498,12 @@ const VmListItem = memo(
     );
   },
 );
+
+/** Keeps Chinese server messages and hides raw English transport errors. */
+function userFacingError(error: unknown): string {
+  const raw = errorMessage(error);
+  return /[\u3400-\u9fff]/.test(raw) ? raw : "请确认本地服务正在运行，然后重试。";
+}
 
 function isCancelledDownload(error: unknown): boolean {
   return (

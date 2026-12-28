@@ -1,10 +1,10 @@
 /* eslint-disable react-hooks/set-state-in-effect -- runtime status loads from the desktop bridge */
 import { useCallback, useEffect, useState } from "react";
 import type { DesktopBridge, HostInspectionReport, VmRuntimeStatus } from "@agent-in-box/protocol";
-import { CheckCircle2, Info, Monitor, RefreshCw, Trash2, Wrench } from "lucide-react";
+import { CheckCircle2, Info, Monitor, RefreshCw, Trash2, Wrench, X } from "lucide-react";
 import { chooseDirectory } from "./desktop";
 import { VmSetupGuidance } from "./VmSetupGuidance";
-import { ConfirmDialog, EmptyState, ErrorState, LoadingState, MoreMenu } from "./ui";
+import { ConfirmDialog, EmptyState, ErrorState, LoadingState, MoreMenu, useToast } from "./ui";
 
 interface VmRuntimeSettingsProps {
   bridge: DesktopBridge | null;
@@ -36,16 +36,19 @@ const STATE_TONES: Record<VmRuntimeStatus["state"], string> = {
   error: "bad",
 };
 
+type RuntimeOperation = "install" | "choose-qemu" | "clear-qemu" | "restart-supervisor";
+
 export function VmRuntimeSettings({
   bridge,
   host,
   onRefreshHost,
 }: VmRuntimeSettingsProps): React.JSX.Element {
+  const toast = useToast();
   const [status, setStatus] = useState<VmRuntimeStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [opError, setOpError] = useState<{ key: RuntimeOperation; message: string } | null>(null);
   const [confirmClearPath, setConfirmClearPath] = useState(false);
 
   const load = useCallback(async (): Promise<void> => {
@@ -56,9 +59,9 @@ export function VmRuntimeSettings({
     }
     try {
       setStatus(await bridge.vm.status());
-      setError(null);
+      setLoadError(null);
     } catch (cause) {
-      setError(errorMessage(cause));
+      setLoadError(runtimeErrorDetail(cause));
     } finally {
       setLoading(false);
     }
@@ -68,16 +71,23 @@ export function VmRuntimeSettings({
     void load();
   }, [load]);
 
-  async function run(operation: () => Promise<VmRuntimeStatus>, success: string): Promise<void> {
+  async function run(
+    key: RuntimeOperation,
+    operation: () => Promise<VmRuntimeStatus>,
+    success: string,
+  ): Promise<boolean> {
     setBusy(true);
-    setError(null);
-    setMessage(null);
+    setOpError(null);
     try {
       setStatus(await operation());
-      setMessage(success);
+      toast.success(success);
+      return true;
     } catch (cause) {
-      setError(errorMessage(cause));
+      setOpError({ key, message: `操作失败：${runtimeErrorDetail(cause)}` });
+      // Refresh the component status, but keep the operation error in place
+      // until the next operation or a manual dismissal.
       await load();
+      return false;
     } finally {
       setBusy(false);
     }
@@ -85,9 +95,19 @@ export function VmRuntimeSettings({
 
   async function chooseQemu(): Promise<void> {
     if (!bridge) return;
-    const directory = await chooseDirectory(bridge, { title: "选择包含 QEMU 的 bin 目录" });
+    let directory: string | null = null;
+    try {
+      directory = await chooseDirectory(bridge, { title: "选择包含 QEMU 的 bin 目录" });
+    } catch (cause) {
+      setOpError({ key: "choose-qemu", message: `操作失败：${runtimeErrorDetail(cause)}` });
+      return;
+    }
     if (!directory) return;
-    await run(() => bridge.vm.setQemuPath(directory), "已切换 QEMU 路径并重启 VM 运行组件");
+    await run(
+      "choose-qemu",
+      () => bridge.vm.setQemuPath(directory),
+      "已切换 QEMU 路径并重启 VM 运行组件",
+    );
   }
 
   if (!bridge) {
@@ -108,16 +128,16 @@ export function VmRuntimeSettings({
 
   return (
     <div className="stack lg vm-runtime">
-      {error && (
+      {loadError && (
         <ErrorState
-          message={error}
+          title="暂时无法读取运行组件状态"
+          message={loadError}
           onRetry={() => {
             setLoading(true);
             void load();
           }}
         />
       )}
-      {message && <div className="notice ok">{message}</div>}
 
       {host?.ready ? (
         <div className="callout ok">
@@ -170,7 +190,11 @@ export function VmRuntimeSettings({
                       className="btn secondary sm"
                       disabled={busy}
                       onClick={() =>
-                        run(() => bridge.vm.installQemu(), "QEMU 已安装并校验，VM 运行组件已重启")
+                        void run(
+                          "install",
+                          () => bridge.vm.installQemu(),
+                          "QEMU 已安装并校验，VM 运行组件已重启",
+                        )
                       }
                     >
                       重新安装
@@ -181,7 +205,11 @@ export function VmRuntimeSettings({
                       className="btn primary sm"
                       disabled={busy}
                       onClick={() =>
-                        run(() => bridge.vm.installQemu(), "QEMU 已安装并校验，VM 运行组件已重启")
+                        void run(
+                          "install",
+                          () => bridge.vm.installQemu(),
+                          "QEMU 已安装并校验，VM 运行组件已重启",
+                        )
                       }
                     >
                       {busy ? "处理中…" : "自动下载并安装"}
@@ -211,6 +239,22 @@ export function VmRuntimeSettings({
                     />
                   )}
                 </div>
+                {opError &&
+                  (opError.key === "install" ||
+                    opError.key === "choose-qemu" ||
+                    opError.key === "clear-qemu") && (
+                    <div className="vm-op-error" role="alert">
+                      <span className="error-line small">{opError.message}</span>
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        aria-label="关闭错误提示"
+                        onClick={() => setOpError(null)}
+                      >
+                        <X aria-hidden="true" />
+                      </button>
+                    </div>
+                  )}
               </div>
 
               <div className="row">
@@ -226,11 +270,30 @@ export function VmRuntimeSettings({
                     type="button"
                     className="btn secondary sm"
                     disabled={busy}
-                    onClick={() => run(() => bridge.vm.restartSupervisor(), "VM Supervisor 已重启")}
+                    onClick={() =>
+                      void run(
+                        "restart-supervisor",
+                        () => bridge.vm.restartSupervisor(),
+                        "VM Supervisor 已重启",
+                      )
+                    }
                   >
                     重启
                   </button>
                 </div>
+                {opError?.key === "restart-supervisor" && (
+                  <div className="vm-op-error" role="alert">
+                    <span className="error-line small">{opError.message}</span>
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      aria-label="关闭错误提示"
+                      onClick={() => setOpError(null)}
+                    >
+                      <X aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="row">
@@ -310,16 +373,27 @@ export function VmRuntimeSettings({
         confirmLabel="清除路径"
         danger
         busy={busy}
+        busyLabel="正在清除路径…"
+        error={opError?.key === "clear-qemu" ? opError.message : null}
         onConfirm={() => {
-          setConfirmClearPath(false);
-          void run(() => bridge.vm.setQemuPath(null), "已恢复为托管/系统 QEMU 检测");
+          void run(
+            "clear-qemu",
+            () => bridge.vm.setQemuPath(null),
+            "已恢复为托管/系统 QEMU 检测",
+          ).then((ok) => {
+            if (ok) setConfirmClearPath(false);
+          });
         }}
-        onCancel={() => setConfirmClearPath(false)}
+        onCancel={() => {
+          if (busy) return;
+          setConfirmClearPath(false);
+        }}
       />
     </div>
   );
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+function runtimeErrorDetail(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  return /[\u3400-\u9fff]/.test(raw) ? raw : "请确认桌面端服务正在运行，然后重试。";
 }

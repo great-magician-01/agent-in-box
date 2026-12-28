@@ -56,6 +56,7 @@ export function ObserverSidebar({
   const [toolCalls, setToolCalls] = useState<RouterToolCallRecord[]>([]);
   const sidebarRef = useModalFocus<HTMLElement>(open && modal, onClose);
   const activeSessionRef = useRef<VmConsoleSession | null>(null);
+  const takeoverModeRef = useRef(false);
 
   function onTabKeyDown(event: React.KeyboardEvent<HTMLButtonElement>): void {
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
@@ -115,6 +116,7 @@ export function ObserverSidebar({
   }, [open, tab, preferredVmId, vms]);
 
   useEffect(() => {
+    takeoverModeRef.current = false;
     setTakeoverMode(false);
   }, [open, tab, selectedVmId]);
 
@@ -140,7 +142,7 @@ export function ObserverSidebar({
     setError(null);
     setSession(null);
     void api
-      .openVmConsole(selectedVmId, { viewOnly: !takeoverMode })
+      .openVmConsole(selectedVmId, { viewOnly: !takeoverModeRef.current })
       .then((next) => {
         if (cancelled) {
           // The effect was replaced or the sidebar closed while the request was
@@ -165,7 +167,7 @@ export function ObserverSidebar({
       // TTL; releasing is idempotent, so the console's own cleanup may repeat it.
       releaseActiveSession();
     };
-  }, [open, tab, selectedVmId, connectNonce, takeoverMode, releaseActiveSession]);
+  }, [open, tab, selectedVmId, connectNonce, releaseActiveSession]);
 
   function takeover(): void {
     if (!selectedVmId) return;
@@ -177,8 +179,26 @@ export function ObserverSidebar({
     setTakeoverConfirm(false);
     setConnecting(true);
     setError(null);
+    takeoverModeRef.current = true;
     setTakeoverMode(true);
     setConnectNonce((value) => value + 1);
+  }
+
+  function handBackControl(): void {
+    if (!selectedVmId) return;
+    releaseActiveSession();
+    setSession(null);
+    setError(null);
+    setConnecting(true);
+    takeoverModeRef.current = false;
+    setTakeoverMode(false);
+    setConnectNonce((value) => value + 1);
+  }
+
+  function closeConsole(): void {
+    setSession(null);
+    takeoverModeRef.current = false;
+    setTakeoverMode(false);
   }
 
   if (!open) return null;
@@ -244,7 +264,11 @@ export function ObserverSidebar({
           id="observer-panel-activity"
           aria-labelledby="observer-tab-activity"
         >
-          {error && <div className="notice">{error}</div>}
+          {error && (
+            <div className="notice" role="alert">
+              {error}
+            </div>
+          )}
           <div className="activity-summary">
             <strong>
               {status === "running" ? "正在执行" : status === "failed" ? "执行失败" : "当前空闲"}
@@ -313,7 +337,11 @@ export function ObserverSidebar({
           id="observer-panel-vm"
           aria-labelledby="observer-tab-vm"
         >
-          {error && <div className="notice">{error}</div>}
+          {error && (
+            <div className="notice" role="alert">
+              {error}
+            </div>
+          )}
           <label className="field">
             <span>虚拟机</span>
             <Select value={selectedVmId} onChange={(event) => setSelectedVmId(event.target.value)}>
@@ -325,7 +353,11 @@ export function ObserverSidebar({
               ))}
             </Select>
           </label>
-          {connecting && <p className="muted small">正在连接只读画面…</p>}
+          {connecting && (
+            <p className="muted small">
+              {takeoverMode ? "正在连接交互控制台…" : "正在连接只读画面…"}
+            </p>
+          )}
           {session && selected && (
             <>
               <Suspense fallback={<p className="muted small">正在加载控制台组件…</p>}>
@@ -333,13 +365,18 @@ export function ObserverSidebar({
                   key={`${selected.vm.id}-${session.viewOnly ? "view" : "takeover"}`}
                   session={session}
                   vmName={selected.vm.name}
-                  onClose={() => setSession(null)}
+                  onClose={closeConsole}
                   onReconnect={() => setConnectNonce((value) => value + 1)}
                 />
               </Suspense>
               {session.viewOnly && (
                 <button type="button" className="secondary" onClick={takeover}>
                   人工接管
+                </button>
+              )}
+              {!session.viewOnly && (
+                <button type="button" className="secondary" onClick={handBackControl}>
+                  交还控制权
                 </button>
               )}
             </>
@@ -359,7 +396,7 @@ export function ObserverSidebar({
       <ConfirmDialog
         open={takeoverConfirm}
         title="人工接管这台虚拟机？"
-        description="接管会立即撤销 AI 当前的 Lease，之后 AI 的桌面动作会被拒绝，直到你交还控制权。"
+        description="接管会立即撤销 AI 当前的控制租约（Lease），之后 AI 的桌面动作会被拒绝，直到你交还控制权。"
         confirmLabel="进入交互控制台"
         danger
         onConfirm={confirmTakeover}

@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -43,6 +42,17 @@ import { SettingsService } from "../settings/settings.service";
 import { RouterToolBrokerService } from "./router-tool-broker.service";
 import { RouterToolService } from "./router-tool.service";
 import { routerExtensionSource } from "./router-extension";
+import { preflightRouterRuntime } from "./router-runtime.preflight";
+import {
+  DEFAULT_SYSTEM_PROMPT,
+  createRouterSessionSpec,
+  normalizeStatus,
+  parseArgsPrefix,
+  parseJson,
+  priorConversationSummary as formatPriorConversationSummary,
+  selectRouterSelection,
+  validateRouterText,
+} from "./router-runtime.policy";
 
 export const ROUTER_RUNTIME_OPTIONS = Symbol("AGENT_IN_BOX_ROUTER_RUNTIME_OPTIONS");
 
@@ -82,16 +92,6 @@ interface ActiveRouter {
   unsubscribe: () => void;
 }
 
-const DEFAULT_SYSTEM_PROMPT = [
-  "You are the Agent-in-Box Router running locally on the host.",
-  "You never operate a VM desktop, never run host shell commands, and never call the VM Supervisor.",
-  "Only the provided project, task, Worker, board and archive tools are available.",
-  "Before creating a task for an existing project, call list_active_workers and find_related_worker to decide whether to reuse, resume or create a Worker.",
-  "If the user's request is ambiguous or lacks a target project, ask a concise clarification question instead of guessing.",
-  "The task board is authoritative. Never claim a task is complete; report the persisted task status and evidence instead.",
-  "Create tasks with explicit, verifiable objectives. Keep replies concise and do not pretend a VM action happened.",
-].join("\n");
-
 @Injectable()
 export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(RouterRuntimeService.name);
@@ -126,7 +126,8 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
   ) {
     this.dataRoot = options.dataRoot ?? database.layout.root;
     this.piBinary = options.piBinary ?? process.env.AGENT_IN_BOX_ROUTER_PI_BINARY?.trim() ?? "pi";
-    this.piArgsPrefix = options.piArgsPrefix ?? readArgsPrefix();
+    this.piArgsPrefix =
+      options.piArgsPrefix ?? parseArgsPrefix(process.env.AGENT_IN_BOX_ROUTER_PI_ARGS);
     if (options.extensionPath) this.extensionPathOverride = options.extensionPath;
     this.env = options.env ?? process.env;
     this.toolTokenTtlMs = Math.max(60_000, options.toolTokenTtlMs ?? 8 * 60 * 60_000);
@@ -204,47 +205,11 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
    * starting a model session or touching provider credentials.
    */
   async preflight(timeoutMs = 10_000): Promise<{ ok: boolean; message: string | null }> {
-    return new Promise((resolve) => {
-      let settled = false;
-      const finish = (result: { ok: boolean; message: string | null }): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(result);
-      };
-      const child = spawn(this.piBinary, [...this.piArgsPrefix, "--version"], {
-        shell: false,
-        stdio: ["ignore", "pipe", "pipe"],
-        env: this.env,
-        windowsHide: true,
-      });
-      let output = "";
-      const timer = setTimeout(() => {
-        child.kill("SIGKILL");
-        finish({ ok: false, message: "宿主 Router Pi 启动检查超时" });
-      }, timeoutMs);
-      child.stdout.on("data", (chunk) => {
-        output = `${output}${chunk.toString()}`.slice(-4_096);
-      });
-      child.stderr.on("data", (chunk) => {
-        output = `${output}${chunk.toString()}`.slice(-4_096);
-      });
-      child.once("error", (error) => {
-        finish({
-          ok: false,
-          message: `找不到可运行的宿主 Router Pi：${errorMessage(error)}`,
-        });
-      });
-      child.once("exit", (code) => {
-        finish(
-          code === 0
-            ? { ok: true, message: null }
-            : {
-                ok: false,
-                message: `宿主 Router Pi 无法启动（exit ${code ?? "unknown"}）：${output.trim().slice(-500)}`,
-              },
-        );
-      });
+    return preflightRouterRuntime({
+      piBinary: this.piBinary,
+      piArgsPrefix: this.piArgsPrefix,
+      env: this.env,
+      timeoutMs,
     });
   }
 
@@ -281,27 +246,13 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     source: ModelSelectionSource;
     locked: boolean;
   }> {
-    const envProvider = this.env.AGENT_IN_BOX_ROUTER_PROVIDER?.trim() || null;
-    const envModel = this.env.AGENT_IN_BOX_ROUTER_MODEL?.trim() || null;
-    if (envProvider || envModel) {
-      return { providerId: envProvider, modelId: envModel, source: "env", locked: true };
-    }
+    const envProvider = this.env.AGENT_IN_BOX_ROUTER_PROVIDER?.trim();
+    const envModel = this.env.AGENT_IN_BOX_ROUTER_MODEL?.trim();
+    const environment = selectRouterSelection({ envProvider, envModel, providers: [] });
+    if (environment.source === "env") return environment;
     const saved = (await this.settings?.modelSelection())?.router ?? null;
-    if (saved) {
-      return {
-        providerId: saved.providerId,
-        modelId: saved.model,
-        source: "settings",
-        locked: false,
-      };
-    }
-    const first = (await this.providers.list()).find((provider) => provider.enabled);
-    return {
-      providerId: first?.id ?? null,
-      modelId: first?.models[0]?.id ?? null,
-      source: "default",
-      locked: false,
-    };
+    const providers = saved ? [] : await this.providers.list();
+    return selectRouterSelection({ envProvider, envModel, saved, providers });
   }
 
   async messages(limit = 100): Promise<RouterMessageRecord[]> {
@@ -341,10 +292,7 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
   }
 
   async send(textInput: unknown, turnIdInput?: string | null): Promise<RouterSendResult> {
-    const text = typeof textInput === "string" ? textInput.trim() : "";
-    if (!text || text.length > 20_000) {
-      throw new PersistenceError("validation_failed", "Router 消息必须为 1～20000 个字符");
-    }
+    const text = validateRouterText(textInput);
     const requestedTurn = typeof turnIdInput === "string" ? turnIdInput.trim() : "";
     if (requestedTurn && !/^[A-Za-z0-9._:-]{1,200}$/.test(requestedTurn)) {
       throw new PersistenceError("validation_failed", "Router turnId 格式无效");
@@ -829,12 +777,7 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
       .orderBy("id", "desc")
       .limit(12)
       .execute();
-    if (rows.length === 0) return "";
-    return rows
-      .reverse()
-      .map((row) => `${row.role === "assistant" ? "Router" : "User"}: ${row.content.slice(0, 500)}`)
-      .join("\n")
-      .slice(0, 4000);
+    return formatPriorConversationSummary(rows);
   }
 
   private sessionSpec(
@@ -847,27 +790,19 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     reasoning: boolean,
     systemPrompt?: string,
   ): WorkerSessionSpec {
-    return {
-      workerId: `router-${conversationId}`,
-      projectId: "router",
-      vmId: "host",
+    return createRouterSessionSpec({
+      conversationId,
       workspacePath,
-      engineType: "pi-rpc",
+      providerId,
+      modelId,
+      routerToken,
+      brokerBaseUrl: `http://127.0.0.1:${this.broker.port}`,
+      api,
+      reasoning,
       engineVersion: PI_ENGINE_VERSION,
       sessionVersion: PI_SESSION_FORMAT_VERSION,
-      systemPrompt: systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
-      capabilities: [],
-      provider: providerId,
-      model: modelId,
-      modelBroker: {
-        baseUrl: `http://127.0.0.1:${this.broker.port}`,
-        token: routerToken,
-        provider: providerId,
-        model: modelId,
-        api,
-        reasoning,
-      },
-    };
+      ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+    });
   }
 
   private async ensureConversation(): Promise<string> {
@@ -1009,38 +944,10 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
   }
 }
 
-function normalizeStatus(value: string): RouterStatus {
-  return value === "running" || value === "failed" ? value : "idle";
-}
-
 function hash(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function parseJson(value: string): unknown {
-  try {
-    return JSON.parse(value) as unknown;
-  } catch {
-    return null;
-  }
-}
-
-function readArgsPrefix(): readonly string[] {
-  const raw = process.env.AGENT_IN_BOX_ROUTER_PI_ARGS?.trim();
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== "string")) {
-      throw new Error("expected a JSON string array");
-    }
-    return parsed;
-  } catch (error) {
-    throw new Error(
-      `AGENT_IN_BOX_ROUTER_PI_ARGS must be a JSON string array: ${errorMessage(error)}`,
-    );
-  }
 }

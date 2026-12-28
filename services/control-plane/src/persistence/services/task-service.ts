@@ -1,7 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { open, realpath } from "node:fs/promises";
-import path from "node:path";
 import { Inject, Injectable, Optional } from "@nestjs/common";
 import type { Kysely } from "kysely";
 import type {
@@ -19,11 +16,7 @@ import type {
   TaskRecord,
   TaskStatus,
 } from "@agent-in-box/protocol";
-import {
-  assertTaskTransition,
-  isTerminalTaskStatus,
-  normalizeQueuePriority,
-} from "@agent-in-box/domain";
+import { normalizeQueuePriority } from "@agent-in-box/domain";
 import { nowIso } from "../time";
 import {
   NotFoundError,
@@ -47,6 +40,18 @@ import {
   type AppendConversationMessageInput,
 } from "../repositories/conversation-repository";
 import { TaskRepository, type TaskUpdatePatch } from "../repositories/task-repository";
+import { verifyTaskArtifactFile, type VerifiedArtifact } from "./task-artifact.verifier";
+import {
+  buildTaskBoardItems,
+  compareQueueTasks,
+  createTaskTransitionPatch,
+  isSingleExecutionConflict,
+  isSqliteBusy,
+  normalizeDependencyIds,
+  normalizeEventLimit,
+  normalizeEventOffset,
+  taskEventPayload,
+} from "./task-service.policy";
 
 export const TASK_SERVICE_OPTIONS = Symbol("AGENT_IN_BOX_TASK_SERVICE_OPTIONS");
 export interface TaskServiceOptions {
@@ -105,13 +110,6 @@ export interface BeginHumanVerificationInput {
   screenshotId: string;
 }
 
-interface VerifiedArtifact extends TaskArtifactInput {
-  name: string;
-  mediaType: string;
-  sizeBytes: number;
-  sha256: string;
-}
-
 /** Statuses reconcileVm may move between waiting_vm and queued. */
 const VM_RECONCILE_STATUSES: TaskStatus[] = [
   "created",
@@ -119,9 +117,6 @@ const VM_RECONCILE_STATUSES: TaskStatus[] = [
   "waiting_vm",
   "queued",
 ];
-
-const DEFAULT_EVENT_PAGE_LIMIT = 200;
-const MAX_EVENT_PAGE_LIMIT = 1000;
 
 @Injectable()
 export class TaskService {
@@ -1271,47 +1266,19 @@ export class TaskService {
             )
           ).map((row) => [row.id, row.status] as const),
         );
-        const dependenciesByTask = new Map<string, string[]>();
-        for (const row of dependencyRows) {
-          const ids = dependenciesByTask.get(row.taskId) ?? [];
-          ids.push(row.dependencyTaskId);
-          dependenciesByTask.set(row.taskId, ids);
-        }
-        const prerequisitesMet = (taskId: string): boolean =>
-          (dependenciesByTask.get(taskId) ?? []).every(
-            (dependencyId) => dependencyStatuses.get(dependencyId) === "completed",
-          );
-        const queuePositions = new Map<string, number>();
-        const queuesByVm = new Map<string, TaskRecord[]>();
-        for (const task of queued) {
-          if (!prerequisitesMet(task.id)) continue;
-          const queue = queuesByVm.get(task.vmId) ?? [];
-          queue.push(task);
-          queuesByVm.set(task.vmId, queue);
-        }
-        for (const queue of queuesByVm.values()) {
-          queue.sort(compareQueueTasks);
-          queue.forEach((task, index) => queuePositions.set(task.id, index + 1));
-        }
         const [projects, vms, workers, cursor] = await Promise.all([
           trx.selectFrom("projects").selectAll().orderBy("created_at", "asc").execute(),
           trx.selectFrom("vm_instances").selectAll().orderBy("created_at", "asc").execute(),
           trx.selectFrom("workers").selectAll().orderBy("created_at", "asc").execute(),
           trx.selectFrom("outbox").select("id").orderBy("id", "desc").limit(1).executeTakeFirst(),
         ]);
-        const powerByVm = new Map(
-          vms.map((vm) => [vm.id, vm.power_state as TaskBoardItem["vmPowerState"]]),
-        );
-        const osByVm = new Map(
-          vms.map((vm) => [vm.id, vm.os_family as TaskBoardItem["vmOsFamily"]]),
-        );
-        const items: TaskBoardItem[] = tasks.map((task) => ({
-          ...task,
-          dependencyIds: dependenciesByTask.get(task.id) ?? [],
-          queuePosition: task.status === "queued" ? (queuePositions.get(task.id) ?? null) : null,
-          vmPowerState: powerByVm.get(task.vmId) ?? "error",
-          vmOsFamily: osByVm.get(task.vmId) ?? "linux",
-        }));
+        const items = buildTaskBoardItems({
+          tasks,
+          queued,
+          dependencyRows,
+          dependencyStatuses,
+          vms,
+        });
         return {
           tasks: items,
           projects: projects.map(toProjectRecord),
@@ -1415,20 +1382,8 @@ export class TaskService {
     if (current.status === to && ["blocked", "failed", "cancelled", "completed"].includes(to)) {
       return current;
     }
-    try {
-      assertTaskTransition(current.status, to);
-    } catch (error) {
-      throw new InvalidTransitionError(
-        error instanceof Error ? error.message : `非法任务迁移：${current.status} -> ${to}`,
-      );
-    }
     const now = nowIso();
-    const patch: TaskUpdatePatch = { ...extraPatch, status: to, updatedAt: now };
-    if (to === "running" && current.startedAt === null) patch.startedAt = now;
-    if (isTerminalTaskStatus(to)) patch.completedAt = now;
-    if (options.summary !== undefined) patch.latestSummary = options.summary;
-    if (options.errorCode !== undefined) patch.errorCode = options.errorCode;
-    if (options.errorMessage !== undefined) patch.errorMessage = options.errorMessage;
+    const patch = createTaskTransitionPatch(current, to, options, extraPatch, now);
     const updated = await this.tasks.updateTask(taskId, patch, trx);
     if (!updated) throw new NotFoundError(`任务不存在：${taskId}`);
     if (to !== "waiting_human") {
@@ -1681,156 +1636,6 @@ export class TaskService {
   }
 
   private async verifyArtifactFile(input: TaskArtifactInput): Promise<VerifiedArtifact> {
-    if (!this.options.artifactRoot) {
-      throw new PersistenceError("unavailable", "服务端未配置产物存储目录");
-    }
-    if (!input || typeof input.relativePath !== "string") {
-      throw new PersistenceError("validation_failed", "产物路径无效");
-    }
-    const relativePath = input.relativePath.trim();
-    const sha256 = typeof input.sha256 === "string" ? input.sha256.toLowerCase() : "";
-    if (
-      !relativePath ||
-      relativePath.length > 500 ||
-      relativePath.includes("\\") ||
-      relativePath.includes("\0") ||
-      path.posix.isAbsolute(relativePath) ||
-      path.win32.isAbsolute(relativePath) ||
-      relativePath.split("/").some((segment) => segment === ".." || segment === "")
-    ) {
-      throw new PersistenceError("validation_failed", "产物必须使用产物目录内的相对 POSIX 路径");
-    }
-    if (!/^[a-f0-9]{64}$/.test(sha256)) {
-      throw new PersistenceError("validation_failed", "产物必须包含有效的 SHA-256");
-    }
-    const root = path.resolve(this.options.artifactRoot);
-    const filename = path.resolve(root, ...relativePath.split("/"));
-    const relative = path.relative(root, filename);
-    if (
-      !relative ||
-      relative === ".." ||
-      relative.startsWith(`..${path.sep}`) ||
-      path.isAbsolute(relative)
-    ) {
-      throw new PersistenceError("validation_failed", "产物路径越界");
-    }
-    const handle = await open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch(
-      (error: unknown) => {
-        throw new PersistenceError(
-          "validation_failed",
-          `产物不存在、不是普通文件或无法安全打开：${relativePath}`,
-          error instanceof Error ? { cause: error.message } : undefined,
-        );
-      },
-    );
-    try {
-      const [rootReal, fileReal, info] = await Promise.all([
-        realpath(root),
-        realpath(filename),
-        handle.stat(),
-      ]);
-      const realRelative = path.relative(rootReal, fileReal);
-      if (
-        !info.isFile() ||
-        realRelative === ".." ||
-        realRelative.startsWith(`..${path.sep}`) ||
-        path.isAbsolute(realRelative)
-      ) {
-        throw new Error("not a regular file inside artifact root");
-      }
-      const hash = createHash("sha256");
-      let sizeBytes = 0;
-      // Hash the verified descriptor, not a second pathname open. O_NOFOLLOW
-      // rejects a swapped final symlink on supported hosts; the handle keeps the
-      // opened file stable even if the directory entry changes during hashing.
-      for await (const chunk of handle.createReadStream()) {
-        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        hash.update(buffer);
-        sizeBytes += buffer.byteLength;
-      }
-      if (hash.digest("hex") !== sha256) {
-        throw new PersistenceError("validation_failed", `产物 SHA-256 不匹配：${relativePath}`);
-      }
-      if (input.sizeBytes !== undefined && input.sizeBytes !== sizeBytes) {
-        throw new PersistenceError("validation_failed", `产物大小不匹配：${relativePath}`);
-      }
-      return {
-        relativePath,
-        sha256,
-        sizeBytes,
-        name: input.name?.trim() || path.posix.basename(relativePath),
-        mediaType: input.mediaType?.trim() || "application/octet-stream",
-      };
-    } catch (error) {
-      if (error instanceof PersistenceError) throw error;
-      throw new PersistenceError(
-        "validation_failed",
-        `产物不存在、不是普通文件或无法读取：${relativePath}`,
-      );
-    } finally {
-      await handle.close().catch(() => undefined);
-    }
+    return verifyTaskArtifactFile(input, this.options.artifactRoot);
   }
-}
-
-function taskEventPayload(task: TaskRecord): Omit<TaskRecord, "result"> {
-  const copy: Record<string, unknown> = { ...task };
-  delete copy.result;
-  return copy as unknown as Omit<TaskRecord, "result">;
-}
-
-function normalizeEventLimit(value: number | undefined): number {
-  if (value === undefined) return DEFAULT_EVENT_PAGE_LIMIT;
-  if (!Number.isFinite(value)) {
-    throw new PersistenceError("validation_failed", "事件分页大小必须是有限数字");
-  }
-  return Math.min(MAX_EVENT_PAGE_LIMIT, Math.max(1, Math.floor(value)));
-}
-
-function normalizeEventOffset(value: number | undefined): number {
-  if (value === undefined) return 0;
-  if (!Number.isFinite(value) || value < 0) {
-    throw new PersistenceError("validation_failed", "事件分页偏移必须是非负整数");
-  }
-  return Math.floor(value);
-}
-
-function normalizeDependencyIds(input: string[] | undefined): string[] {
-  if (input === undefined) return [];
-  if (
-    !Array.isArray(input) ||
-    input.length > 50 ||
-    input.some((id) => typeof id !== "string" || !id.trim())
-  ) {
-    throw new PersistenceError("validation_failed", "任务依赖必须是最多 50 个有效任务 ID");
-  }
-  return [...new Set(input.map((id) => id.trim()))].sort();
-}
-
-function isSqliteBusy(error: unknown): boolean {
-  if (error === null || typeof error !== "object") return false;
-  const value = error as { code?: unknown };
-  return (
-    typeof value.code === "string" &&
-    (value.code === "SQLITE_BUSY" ||
-      value.code === "SQLITE_BUSY_SNAPSHOT" ||
-      value.code === "SQLITE_LOCKED")
-  );
-}
-
-function isSingleExecutionConflict(error: unknown): boolean {
-  if (error === null || typeof error !== "object") return false;
-  const value = error as { code?: unknown; message?: unknown };
-  return (
-    typeof value.code === "string" &&
-    value.code.startsWith("SQLITE_CONSTRAINT") &&
-    typeof value.message === "string" &&
-    value.message.includes("tasks.vm_id")
-  );
-}
-
-function compareQueueTasks(a: TaskRecord, b: TaskRecord): number {
-  return (
-    b.priority - a.priority || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)
-  );
 }

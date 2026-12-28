@@ -12,19 +12,14 @@ import {
 } from "react";
 import type { ReactNode } from "react";
 import type {
-  GuestHealthState,
   HostInspectionReport,
   ImageCatalog,
   ImageRecord,
-  ImageStatus,
   ResourceReport,
-  TaskStatus,
   TaskStreamState,
   VmConsoleSession,
-  VmCreateRequest,
   VmInstanceView,
   VmListResponse,
-  VmPowerState,
   VmSnapshotImpact,
   VmSnapshotRecord,
   WorkerStatus,
@@ -35,7 +30,6 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Download,
   Image as ImageIcon,
   Monitor,
   Pause,
@@ -48,7 +42,6 @@ import {
   Square,
   Trash2,
   Wrench,
-  X,
   type LucideIcon,
 } from "lucide-react";
 import {
@@ -58,15 +51,31 @@ import {
   subscribeTaskEvents,
   type ImageEventStreamState,
 } from "./api";
+import { ImageCatalog as ImageCatalogPanel } from "./ImageCatalog";
+import { SnapshotRestoreDialog } from "./SnapshotRestoreDialog";
+import { VmCreateForm } from "./VmCreateForm";
+import { useVmCreateForm } from "./useVmCreateForm";
+import {
+  SNAPSHOT_STATUS_LABELS,
+  diskPercentFor,
+  effectivePower,
+  errorMessage,
+  guestHealthFor,
+  healthDotClass,
+  healthPillClass,
+  powerLabelFor,
+  powerPillTone,
+  snapshotPillClass,
+  taskStatusPillClass,
+  withoutKey,
+  type VmManagerFeedback as Feedback,
+} from "./vm-manager.policy";
 import {
   GUEST_HEALTH_LABELS,
-  IMAGE_STATUS_LABELS,
   TASK_STATUS_LABELS,
   VM_POWER_STATE_LABELS,
   formatBytes,
-  formatProgressPercent,
 } from "./format";
-import { Select } from "./Select";
 import {
   ConfirmDialog,
   EmptyState,
@@ -85,8 +94,6 @@ import { useModalFocus } from "./useModalFocus";
 const VmConsole = lazy(() =>
   import("./VmConsole").then((module) => ({ default: module.VmConsole })),
 );
-
-const GIB = 1024 * 1024 * 1024;
 
 type VmAction = "start" | "stop" | "suspend" | "resume" | "console" | "delete";
 type DetailTab = "overview" | "console" | "snapshots" | "images";
@@ -113,11 +120,6 @@ const RESOURCE_PRESSURE_LABELS: Record<ResourceReport["pressure"], string> = {
   warning: "偏高",
   critical: "紧张",
 };
-
-interface Feedback {
-  kind: "ok" | "error";
-  text: string;
-}
 
 export interface ConsoleRequest {
   vmId: string;
@@ -167,14 +169,6 @@ export function VmManager({
   const [detailTab, setDetailTab] = useState<DetailTab>("overview");
 
   const [createOpen, setCreateOpen] = useState(false);
-  const [createBusy, setCreateBusy] = useState(false);
-  const [createError, setCreateError] = useState<string | null>(null);
-  const [nameInput, setNameInput] = useState("");
-  const [imageId, setImageId] = useState("");
-  const [cpuInput, setCpuInput] = useState("2");
-  const [memoryInput, setMemoryInput] = useState("4");
-  const [diskInput, setDiskInput] = useState("20");
-  const [seedInput, setSeedInput] = useState("");
   const [quickStart, setQuickStart] = useState<{
     stage: "idle" | "image" | "create" | "start" | "provision" | "ready" | "failed";
     message: string;
@@ -334,11 +328,30 @@ export function VmManager({
     () => (catalog?.items ?? []).filter((image) => image.status === "available"),
     [catalog],
   );
-  const selectedImageId = availableImages.some((image) => image.id === imageId)
-    ? imageId
-    : (availableImages[0]?.id ?? "");
-  const selectedImage = availableImages.find((image) => image.id === selectedImageId) ?? null;
-  const selectedIsWindows = selectedImage?.osFamily === "windows";
+  const createForm = useVmCreateForm({
+    availableImages,
+    host,
+    hostReserveBytes,
+    supervisorAvailable,
+    onCreated: (created) => {
+      setVms((current) =>
+        current
+          ? {
+              ...current,
+              items: [created, ...current.items.filter((item) => item.vm.id !== created.vm.id)],
+            }
+          : current,
+      );
+      setCreateOpen(false);
+      setSelectedVmId(created.vm.id);
+      setDetailTab("overview");
+      setFeedback({
+        kind: "ok",
+        text: `已创建「${created.vm.name}」，当前为停止状态。磁盘、配置和项目绑定会保留；请手动点击“启动”开始运行。`,
+      });
+      void load(true);
+    },
+  });
 
   const activeDownloads = useMemo(
     () =>
@@ -761,82 +774,18 @@ export function VmManager({
     }
   }
 
-  const cpuCount = parseInteger(cpuInput);
-  const memoryGb = parseInteger(memoryInput);
-  const diskGb = parseInteger(diskInput);
-  const trimmedName = nameInput.trim();
-  const trimmedSeed = seedInput.trim();
-
-  const minMemoryGb = selectedIsWindows ? 4 : 1;
-  const minDiskGb = selectedIsWindows ? 32 : 1;
-  const nameValid = trimmedName.length >= 1 && trimmedName.length <= 64;
-  const cpuValid = cpuCount !== null && cpuCount >= 1 && cpuCount <= 32;
-  const memoryValid = memoryGb !== null && memoryGb >= minMemoryGb && memoryGb <= 64;
-  const diskValid = diskGb !== null && diskGb >= minDiskGb && diskGb <= 2048;
-  const seedValid = trimmedSeed === "" || isAbsolutePath(trimmedSeed);
-
-  const canCreate =
-    !createBusy &&
-    supervisorAvailable &&
-    nameValid &&
-    cpuValid &&
-    memoryValid &&
-    diskValid &&
-    seedValid &&
-    selectedImageId !== "";
-
-  const createDisabledReason = !supervisorAvailable
-    ? "虚拟机服务暂不可用，暂时无法创建。"
-    : availableImages.length === 0
-      ? "没有可用的 Linux 或 Windows 镜像，请先在「镜像」标签页下载或导入并完成校验。"
-      : selectedIsWindows && !memoryValid
-        ? "Windows 客户机至少需要 4 GiB 内存。"
-        : selectedIsWindows && !diskValid
-          ? "Windows 客户机至少需要 32 GiB 磁盘。"
-          : null;
-
-  const selectedMemoryBytes = memoryGb !== null && memoryGb >= 1 ? memoryGb * GIB : null;
-  const hostTotal = host?.totalMemoryBytes ?? null;
-  const hostFree = host?.freeMemoryBytes ?? null;
-  const suggestedMemoryGb =
-    hostFree !== null
-      ? Math.max(1, Math.min(16, Math.floor(Math.max(0, hostFree - hostReserveBytes) / GIB)))
-      : null;
-  const memoryWarning =
-    selectedMemoryBytes !== null && hostTotal !== null
-      ? selectedMemoryBytes + hostReserveBytes > hostTotal
-        ? `所选内存 ${memoryGb} GiB 加上宿主保留 ${formatBytes(
-            hostReserveBytes,
-          )} 已超过宿主机总内存 ${formatBytes(hostTotal)}。`
-        : hostFree !== null && selectedMemoryBytes + hostReserveBytes > hostFree
-          ? `所选内存 ${memoryGb} GiB 加上宿主保留后超过当前可用内存 ${formatBytes(
-              hostFree,
-            )}，运行客户机时可能挤压宿主机。`
-          : null
-      : null;
-
-  function selectImage(nextId: string): void {
-    setImageId(nextId);
-    const image = availableImages.find((item) => item.id === nextId);
-    if (image?.osFamily !== "windows") return;
-    const memory = parseInteger(memoryInput);
-    if (memory === null || memory < 4) setMemoryInput("8");
-    const disk = parseInteger(diskInput);
-    if (disk === null || disk < 32) setDiskInput("64");
-  }
-
   function openManualCreate(image?: ImageRecord): void {
-    setCreateError(null);
+    createForm.setCreateError(null);
     if (image) {
-      selectImage(image.id);
+      createForm.selectImage(image.id);
     }
     setCreateOpen(true);
   }
 
   function closeCreate(): void {
-    if (createBusy) return;
+    if (createForm.createBusy) return;
     setCreateOpen(false);
-    setCreateError(null);
+    createForm.setCreateError(null);
   }
 
   const createDialogRef = useModalFocus<HTMLDivElement>(createOpen, closeCreate);
@@ -1010,60 +959,6 @@ export function VmManager({
     throw new Error("镜像下载超过 30 分钟，请检查网络或镜像源");
   }
 
-  async function createVm(event: React.FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    if (!canCreate || cpuCount === null || memoryGb === null || diskGb === null) {
-      return;
-    }
-    const body: VmCreateRequest = {
-      name: trimmedName,
-      imageId: selectedImageId,
-      cpuCount,
-      memoryGb,
-      diskGb,
-    };
-    if (trimmedSeed !== "") {
-      body.seedImagePath = trimmedSeed;
-    }
-    setCreateBusy(true);
-    setCreateError(null);
-    setFeedback(null);
-    try {
-      const created = await api.createVm(body);
-      if (!mountedRef.current) {
-        return;
-      }
-      setVms((current) => {
-        if (!current) {
-          return current;
-        }
-        return {
-          ...current,
-          items: [created, ...current.items.filter((item) => item.vm.id !== created.vm.id)],
-        };
-      });
-      setNameInput("");
-      setSeedInput("");
-      setCreateOpen(false);
-      setConsoles({});
-      setSelectedVmId(created.vm.id);
-      setDetailTab("overview");
-      setFeedback({
-        kind: "ok",
-        text: `已创建「${created.vm.name}」，当前为停止状态。磁盘、配置和项目绑定会保留；请手动点击“启动”开始运行。`,
-      });
-      void load(true);
-    } catch (error) {
-      if (mountedRef.current) {
-        setCreateError(`创建虚拟机失败：${errorMessage(error)}`);
-      }
-    } finally {
-      if (mountedRef.current) {
-        setCreateBusy(false);
-      }
-    }
-  }
-
   const items = vms?.items ?? [];
   const images = catalog?.items ?? [];
   const selectedView = items.find((view) => view.vm.id === selectedVmId) ?? null;
@@ -1116,7 +1011,7 @@ export function VmManager({
           type="button"
           className="primary"
           onClick={() => openManualCreate()}
-          disabled={!supervisorAvailable || createBusy}
+          disabled={!supervisorAvailable || createForm.createBusy}
           title={supervisorAvailable ? undefined : "虚拟机服务尚未连接"}
         >
           <Plus aria-hidden="true" />
@@ -1522,169 +1417,25 @@ export function VmManager({
 
   function renderImageCatalog(withHeading: boolean): React.JSX.Element {
     return (
-      <div className="vm-images">
-        <div className="vm-section-head">
-          <div>
-            {withHeading && <h3 className="vm-section-title">镜像库</h3>}
-            <p className="muted small">
-              仅已下载并校验完成的 Linux 或 Windows 镜像可用于创建虚拟机。
-            </p>
-          </div>
-          <button
-            type="button"
-            className="secondary sm"
-            onClick={() => void refreshManifest()}
-            disabled={refreshingManifest}
-            aria-busy={refreshingManifest}
-          >
-            <RefreshCw aria-hidden="true" />
-            {refreshingManifest ? "刷新中…" : "刷新清单"}
-          </button>
-        </div>
-        {streamState === "reconnecting" && activeDownloads && (
-          <p className="muted small" role="status">
-            下载进度实时通道重连中；仍会每 2 秒轮询。
-          </p>
-        )}
-        {loadError && catalog === null ? (
-          <ErrorState
-            title="暂时无法读取镜像目录"
-            message="请确认本地服务正在运行，然后重试。"
-            onRetry={() => void refreshAll()}
-          />
-        ) : loading && images.length === 0 ? (
-          <LoadingState label="正在读取镜像目录…" />
-        ) : images.length === 0 ? (
-          <EmptyState
-            title="还没有镜像记录"
-            description="刷新镜像清单以获取 Linux 基线镜像，或通过自定义清单加入合法的自建 Windows 黄金镜像。"
-            icon={<ImageIcon />}
-            action={
-              <button
-                type="button"
-                className="secondary"
-                onClick={() => void refreshManifest()}
-                disabled={refreshingManifest}
-              >
-                刷新镜像清单
-              </button>
-            }
-          />
-        ) : (
-          <div className="vm-img-grid">
-            {images.map((image) => {
-              const isDownloading = image.status === "downloading" || image.status === "verifying";
-              const canDownload =
-                image.status === "not_downloaded" ||
-                image.status === "cancelled" ||
-                image.status === "failed";
-              const totalBytes = Math.max(downloadTotals[image.id] ?? 0, image.sizeBytes);
-              const percent =
-                image.status === "available"
-                  ? 100
-                  : formatProgressPercent(image.downloadedBytes, totalBytes);
-              const isDownloadBusy = downloadBusy[image.id] ?? false;
-              const isCancelBusy = cancelBusy[image.id] ?? false;
-              const showCancel = isDownloading || isDownloadBusy;
-              const downloadLabel = isDownloadBusy
-                ? "下载中…"
-                : image.downloadedBytes > 0
-                  ? "继续下载"
-                  : image.status === "failed"
-                    ? "重试下载"
-                    : "下载";
-              return (
-                <article className="vm-img" key={image.id} aria-label={`镜像 ${image.name}`}>
-                  <div className="vm-img-head">
-                    <div>
-                      <h3>{image.name}</h3>
-                      <p className="muted small">
-                        {image.osFamily === "linux" ? "Linux" : "Windows"} {image.osVersion} ·{" "}
-                        {image.architecture} · 版本 {image.version}
-                      </p>
-                    </div>
-                    <span className={`pill ${imageStatusPillClass(image.status)}`}>
-                      {IMAGE_STATUS_LABELS[image.status]}
-                    </span>
-                  </div>
-                  <div className="vm-img-meta">
-                    <span>大小 {formatBytes(image.sizeBytes)}</span>
-                    <span>
-                      已下载 {formatBytes(image.downloadedBytes)}
-                      {percent !== null ? ` · ${percent}%` : ""}
-                    </span>
-                  </div>
-                  <div
-                    className="bar-track vm-progress"
-                    role="progressbar"
-                    aria-label={`${image.name} 下载进度`}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={percent ?? undefined}
-                  >
-                    <span
-                      className={
-                        percent === null && isDownloading ? "bar-fill indeterminate" : "bar-fill"
-                      }
-                      style={percent !== null ? { width: `${percent}%` } : undefined}
-                    />
-                  </div>
-                  {image.status === "available" && image.localPath && (
-                    <code className="inline truncate" title={image.localPath}>
-                      {image.localPath}
-                    </code>
-                  )}
-                  {image.errorMessage && (
-                    <p
-                      className={
-                        image.status === "cancelled" ? "warning-line small" : "error-line small"
-                      }
-                    >
-                      {image.errorMessage}
-                    </p>
-                  )}
-                  <div className="vm-img-actions">
-                    {showCancel ? (
-                      <button
-                        type="button"
-                        className="secondary sm"
-                        onClick={() => void cancelDownload(image)}
-                        disabled={isCancelBusy}
-                        aria-busy={isCancelBusy}
-                      >
-                        <X aria-hidden="true" />
-                        {isCancelBusy ? "取消中…" : "取消下载"}
-                      </button>
-                    ) : canDownload ? (
-                      <button
-                        type="button"
-                        className="secondary sm"
-                        onClick={() => void downloadImage(image)}
-                        disabled={isDownloadBusy || isCancelBusy}
-                        aria-busy={isDownloadBusy}
-                      >
-                        <Download aria-hidden="true" />
-                        {downloadLabel}
-                      </button>
-                    ) : null}
-                    {image.status === "available" && (
-                      <button
-                        type="button"
-                        className="secondary sm"
-                        onClick={() => openManualCreate(image)}
-                        disabled={!supervisorAvailable}
-                      >
-                        <Plus aria-hidden="true" />
-                        用此镜像创建
-                      </button>
-                    )}
-                  </div>
-                </article>
-              );
-            })}
-          </div>
-        )}
-      </div>
+      <ImageCatalogPanel
+        withHeading={withHeading}
+        images={images}
+        loading={loading}
+        loadError={loadError}
+        catalogMissing={catalog === null}
+        downloadTotals={downloadTotals}
+        downloadBusy={downloadBusy}
+        cancelBusy={cancelBusy}
+        streamState={streamState}
+        activeDownloads={activeDownloads}
+        refreshingManifest={refreshingManifest}
+        supervisorAvailable={supervisorAvailable}
+        onRefreshManifest={() => void refreshManifest()}
+        onRefreshAll={() => void refreshAll()}
+        onDownload={(image) => void downloadImage(image)}
+        onCancel={(image) => void cancelDownload(image)}
+        onCreate={openManualCreate}
+      />
     );
   }
 
@@ -2177,193 +1928,13 @@ export function VmManager({
       </PageBody>
 
       {createOpen && (
-        <div
-          className="dlg-backdrop"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget) closeCreate();
-          }}
-        >
-          <div
-            className="dlg vm-create-dlg"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="vm-create-title"
-            tabIndex={-1}
-            ref={createDialogRef}
-          >
-            <div className="dlg-head">
-              <h2 id="vm-create-title">新建虚拟机</h2>
-              <p>创建后保持停止状态；确认规格与镜像后再启动。</p>
-            </div>
-            <form className="vm-create-form" onSubmit={(event) => void createVm(event)}>
-              <div className="dlg-body vm-form-body">
-                <div className="vm-form-grid">
-                  <div className="field">
-                    <label htmlFor="vm-name">名称</label>
-                    <input
-                      id="vm-name"
-                      value={nameInput}
-                      onChange={(event) => setNameInput(event.target.value)}
-                      placeholder="例如：agent-linux-01"
-                      maxLength={64}
-                      autoComplete="off"
-                      aria-describedby="vm-name-hint"
-                    />
-                    <span className="help" id="vm-name-hint">
-                      1～64 个字符。
-                    </span>
-                  </div>
-
-                  <div className="field">
-                    <label htmlFor="vm-image">客户机镜像</label>
-                    <Select
-                      id="vm-image"
-                      value={selectedImageId}
-                      onChange={(event) => selectImage(event.target.value)}
-                      disabled={availableImages.length === 0}
-                      aria-describedby="vm-image-hint"
-                    >
-                      {availableImages.length === 0 ? (
-                        <option value="">没有可用的 Linux 或 Windows 镜像</option>
-                      ) : (
-                        availableImages.map((image) => (
-                          <option key={image.id} value={image.id}>
-                            {image.osFamily === "windows" ? "Windows" : "Linux"} · {image.name} ·{" "}
-                            {image.version} · {image.architecture} · {formatBytes(image.sizeBytes)}
-                          </option>
-                        ))
-                      )}
-                    </Select>
-                    <span className="help" id="vm-image-hint">
-                      仅列出已下载且校验通过的镜像。Windows 镜像必须来自合法 ISO 或评估镜像的自建
-                      黄金镜像。
-                    </span>
-                    {selectedIsWindows && (
-                      <span className="help">
-                        Windows 至少 4 GiB 内存和 32 GiB 磁盘；锁屏、UAC 与安全桌面会暂停 AI
-                        操作并要求人工接管，不绕过系统安全机制。
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="field">
-                    <label htmlFor="vm-cpu">CPU（核）</label>
-                    <input
-                      id="vm-cpu"
-                      type="number"
-                      min={1}
-                      max={32}
-                      step={1}
-                      inputMode="numeric"
-                      value={cpuInput}
-                      onChange={(event) => setCpuInput(event.target.value)}
-                      aria-describedby="vm-cpu-hint"
-                    />
-                    <span className="help" id="vm-cpu-hint">
-                      1～32 的整数。
-                    </span>
-                  </div>
-
-                  <div className="field">
-                    <label htmlFor="vm-memory">内存（GiB）</label>
-                    <input
-                      id="vm-memory"
-                      type="number"
-                      min={minMemoryGb}
-                      max={64}
-                      step={1}
-                      inputMode="numeric"
-                      value={memoryInput}
-                      onChange={(event) => setMemoryInput(event.target.value)}
-                      aria-describedby="vm-resource-guide"
-                    />
-                    <span className="help">{minMemoryGb}～64 的整数。</span>
-                  </div>
-
-                  <div className="field">
-                    <label htmlFor="vm-disk">磁盘（GiB）</label>
-                    <input
-                      id="vm-disk"
-                      type="number"
-                      min={minDiskGb}
-                      max={2048}
-                      step={1}
-                      inputMode="numeric"
-                      value={diskInput}
-                      onChange={(event) => setDiskInput(event.target.value)}
-                      aria-describedby="vm-disk-hint"
-                    />
-                    <span className="help" id="vm-disk-hint">
-                      {minDiskGb}～2048 的整数，创建独立的覆盖盘。
-                    </span>
-                  </div>
-
-                  <div className="field vm-field-full">
-                    <label htmlFor="vm-seed">Seed / Provisioning 介质（可选，绝对路径）</label>
-                    <input
-                      id="vm-seed"
-                      value={seedInput}
-                      onChange={(event) => setSeedInput(event.target.value)}
-                      placeholder="例如：D:\AgentInBox\artifacts\seed.iso"
-                      spellCheck={false}
-                      aria-describedby="vm-seed-hint"
-                    />
-                    <span className="help" id="vm-seed-hint">
-                      Linux 使用阶段 0 生成的 NoCloud 介质；Windows 可使用受控的
-                      token/初始化介质。留空则不注入，也不会从模型输入自动生成。
-                    </span>
-                    {!seedValid && <span className="error-line small">Seed 必须是绝对路径。</span>}
-                  </div>
-                </div>
-
-                <div className="vm-form-note" id="vm-resource-guide">
-                  <span>
-                    宿主机总内存 {hostTotal !== null ? formatBytes(hostTotal) : "读取中"} · 当前可用{" "}
-                    {hostFree !== null ? formatBytes(hostFree) : "读取中"} · 宿主保留{" "}
-                    {formatBytes(hostReserveBytes)}
-                  </span>
-                  <span>
-                    {suggestedMemoryGb !== null
-                      ? `建议虚拟机内存不超过 ${suggestedMemoryGb} GiB（仅为参考，可手动调整）。`
-                      : "宿主机内存信息加载中，请保守设置内存。"}
-                  </span>
-                  {memoryWarning && (
-                    <span className="warning-line" role="status">
-                      {memoryWarning}
-                    </span>
-                  )}
-                </div>
-                {createDisabledReason && (
-                  <p className="muted small vm-create-reason">{createDisabledReason}</p>
-                )}
-                {createError && (
-                  <div className="notice vm-form-error" role="alert">
-                    {createError}
-                  </div>
-                )}
-                <p className="muted small">创建完成后需手动点击“启动”。</p>
-              </div>
-              <div className="dlg-foot">
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={closeCreate}
-                  disabled={createBusy}
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  className="primary"
-                  disabled={!canCreate}
-                  aria-busy={createBusy}
-                >
-                  {createBusy ? "创建中…" : "创建虚拟机"}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <VmCreateForm
+          form={createForm}
+          images={availableImages}
+          hostReserveBytes={hostReserveBytes}
+          dialogRef={createDialogRef}
+          onClose={closeCreate}
+        />
       )}
 
       <ConfirmDialog
@@ -2444,83 +2015,23 @@ export function VmManager({
         onCancel={() => setQuickRetryOpen(false)}
       />
 
-      <ConfirmDialog
-        open={restoreImpact !== null}
-        title={
-          restoreImpact ? `恢复整机快照「${restoreImpact.snapshot.label}」？` : "恢复整机快照？"
-        }
-        description={restoreImpact ? restoreImpact.warning : ""}
-        confirmLabel="恢复整机快照"
-        danger
-        busy={Boolean(
-          (restoreImpact && restoreImpact.blocked) ||
-          (restoreImpact && snapshotBusy[restoreImpact.vmId]),
-        )}
-        onConfirm={() => void confirmSnapshotRestore()}
+      <SnapshotRestoreDialog
+        impact={restoreImpact}
+        acknowledged={restoreAcknowledged}
+        busy={restoreImpact ? Boolean(snapshotBusy[restoreImpact.vmId]) : false}
+        error={restoreError}
+        onAcknowledged={(value) => {
+          setRestoreAcknowledged(value);
+          if (value) setRestoreError(null);
+        }}
         onCancel={() => {
           if (restoreImpact && snapshotBusy[restoreImpact.vmId]) return;
           setRestoreImpact(null);
           setRestoreAcknowledged(false);
           setRestoreError(null);
         }}
-      >
-        {restoreImpact && (
-          <>
-            <p className="muted small">
-              快照时间：{new Date(restoreImpact.snapshot.createdAt).toLocaleString("zh-CN")} ·
-              虚拟机当前状态：{VM_POWER_STATE_LABELS[restoreImpact.vmPowerState]} · 快照时绑定项目：
-              {restoreImpact.snapshot.affectedProjects.map((project) => project.name).join("、") ||
-                "无"}
-            </p>
-            {restoreImpact.bindingSetChanged && (
-              <p className="warning-line small">
-                快照创建后项目绑定发生了变化；恢复会影响当前全部绑定项目。
-              </p>
-            )}
-            <ul className="vm-restore-projects">
-              {restoreImpact.affectedProjects.map((project) => (
-                <li key={project.id}>
-                  <strong>{project.name}</strong>
-                  <span className="muted small">
-                    {project.archivedAt ? "已归档 · " : ""}活动任务 {project.activeTaskCount} ·
-                    最近活动{" "}
-                    {project.lastActivityAt
-                      ? new Date(project.lastActivityAt).toLocaleString("zh-CN")
-                      : "无记录"}
-                  </span>
-                </li>
-              ))}
-            </ul>
-            {restoreImpact.blocked && (
-              <div className="notice" role="alert">
-                {restoreImpact.conflicts.map((conflict) => (
-                  <p key={conflict.reason}>{conflict.message}</p>
-                ))}
-              </div>
-            )}
-            {restoreImpact.requiresConfirmation && !restoreImpact.blocked && (
-              <label className="toggle">
-                <input
-                  type="checkbox"
-                  checked={restoreAcknowledged}
-                  onChange={(event) => {
-                    setRestoreAcknowledged(event.target.checked);
-                    if (event.target.checked) setRestoreError(null);
-                  }}
-                />
-                <span>
-                  我确认恢复整机快照会影响上述全部 {restoreImpact.affectedProjects.length} 个项目。
-                </span>
-              </label>
-            )}
-            {restoreError && (
-              <p className="error-line small" role="alert">
-                {restoreError}
-              </p>
-            )}
-          </>
-        )}
-      </ConfirmDialog>
+        onConfirm={() => void confirmSnapshotRestore()}
+      />
     </Page>
   );
 }
@@ -2673,12 +2184,6 @@ function CreateMenu({ items }: { items: CreateMenuItem[] }): React.JSX.Element {
   );
 }
 
-const SNAPSHOT_STATUS_LABELS: Record<VmSnapshotRecord["status"], string> = {
-  creating: "创建中",
-  available: "可用",
-  failed: "失败",
-};
-
 interface VmListItemProps {
   view: VmInstanceView;
   selected: boolean;
@@ -2773,154 +2278,11 @@ const VmListItem = memo(
   },
 );
 
-function effectivePower(view: VmInstanceView): VmPowerState {
-  return view.runtime?.powerState ?? view.vm.powerState;
-}
-
-function guestHealthFor(view: VmInstanceView, supervisorAvailable: boolean): GuestHealthState {
-  if (!supervisorAvailable) return "unknown";
-  const power = effectivePower(view);
-  if (power !== "running") return "unknown";
-  return view.runtime?.guestHealth ?? view.vm.guestHealth;
-}
-
-function powerLabelFor(view: VmInstanceView, supervisorAvailable: boolean): string {
-  return `${supervisorAvailable ? "" : "最后已知："}${VM_POWER_STATE_LABELS[effectivePower(view)]}`;
-}
-
-function diskPercentFor(view: VmInstanceView): number | null {
-  if (view.vm.diskBytes <= 0) return null;
-  return Math.min(
-    100,
-    Math.max(0, Math.round((view.diskUsageBytes / view.vm.diskBytes) * 1000) / 10),
-  );
-}
-
-function healthPillClass(health: GuestHealthState): string {
-  switch (health) {
-    case "healthy":
-      return "ok";
-    case "starting":
-    case "degraded":
-      return "warn";
-    case "unreachable":
-      return "bad";
-    default:
-      return "";
-  }
-}
-
-function healthDotClass(health: GuestHealthState): string {
-  switch (health) {
-    case "healthy":
-      return "ok";
-    case "starting":
-    case "degraded":
-      return "warn";
-    case "unreachable":
-      return "bad";
-    default:
-      return "";
-  }
-}
-
-function imageStatusPillClass(status: ImageStatus): string {
-  switch (status) {
-    case "available":
-      return "ok";
-    case "downloading":
-    case "verifying":
-      return "warn";
-    case "failed":
-      return "bad";
-    default:
-      return "";
-  }
-}
-
-function powerPillTone(power: VmPowerState, supervisorAvailable: boolean): string {
-  if (!supervisorAvailable) return power === "error" ? "bad" : "warn";
-  return powerPillClass(power);
-}
-
-function powerPillClass(power: VmPowerState): string {
-  switch (power) {
-    case "running":
-      return "ok";
-    case "starting":
-    case "stopping":
-    case "suspended":
-      return "warn";
-    case "error":
-      return "bad";
-    default:
-      return "";
-  }
-}
-
-function snapshotPillClass(status: VmSnapshotRecord["status"]): string {
-  switch (status) {
-    case "available":
-      return "ok";
-    case "creating":
-      return "warn";
-    case "failed":
-      return "bad";
-    default:
-      return "";
-  }
-}
-
-function taskStatusPillClass(status: TaskStatus): string {
-  switch (status) {
-    case "running":
-      return "accent";
-    case "waiting_resources":
-    case "waiting_vm":
-    case "queued":
-    case "waiting_approval":
-    case "waiting_human":
-      return "warn";
-    case "blocked":
-    case "failed":
-      return "bad";
-    case "completed":
-      return "ok";
-    default:
-      return "";
-  }
-}
-
-function parseInteger(value: string): number | null {
-  if (value.trim() === "") {
-    return null;
-  }
-  const parsed = Number(value);
-  return Number.isInteger(parsed) ? parsed : null;
-}
-
-function isAbsolutePath(value: string): boolean {
-  return /^[A-Za-z]:[\\/]/.test(value) || value.startsWith("/") || value.startsWith("\\\\");
-}
-
-function withoutKey<T>(record: Record<string, T>, key: string): Record<string, T> {
-  const next = { ...record };
-  delete next[key];
-  return next;
-}
-
 function isCancelledDownload(error: unknown): boolean {
   return (
     error instanceof ApiRequestError &&
     (error.code === "download_cancelled" || error.message.includes("取消"))
   );
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof ApiRequestError) {
-    return error.message;
-  }
-  return error instanceof Error ? error.message : String(error);
 }
 
 function sleep(milliseconds: number): Promise<void> {

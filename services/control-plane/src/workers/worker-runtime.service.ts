@@ -1,5 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import {
   Inject,
@@ -21,7 +20,6 @@ import {
   type WorkerTurnContext,
 } from "@agent-in-box/agent-runtime";
 import type {
-  ActiveTaskCard,
   ConversationMessageRecord,
   GuestHealthState,
   TaskRecord,
@@ -38,7 +36,6 @@ import type {
   WorkerRestoreMode,
   WorkerResumeContextRecord,
   WorkerResumeEnvironment,
-  WorkerResumeMode,
   WorkerResumeRequest,
   WorkerResumeResult,
   WorkerRuntimeView,
@@ -60,7 +57,7 @@ import type { DatabaseSchema } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
 import { KYSELY } from "../persistence/tokens";
 import { ModelBrokerService } from "../models/model-broker.service";
-import { ModelProviderService, type ResolvedModel } from "../models/model-provider.service";
+import { ModelProviderService } from "../models/model-provider.service";
 import { ModelTokenService } from "../models/model-token.service";
 import { CuaBrokerService } from "../computer-use/cua-broker.service";
 import { CuaExecutionService } from "../computer-use/cua-execution.service";
@@ -74,6 +71,20 @@ import { GuestService } from "../vms/guest.service";
 import { PluginService } from "../plugins/plugin.service";
 import { PluginDevelopmentService } from "../plugins/plugin-development.service";
 import { WorkerRegistryService } from "./worker-registry.service";
+import { captureWorkerResumeScreenshot } from "./worker-resume-screenshot";
+import {
+  DEFAULT_SYSTEM_PROMPT,
+  assertImageCapableWorkerModel,
+  combineWorkerArchiveSummary,
+  createWorkerResumeEnvironment,
+  developmentSystemPrompt,
+  modelInputs,
+  normalizeResumeMode,
+  resumeBrief,
+  summarySystemPrompt,
+  systemPromptForOs,
+  validatePromptText,
+} from "./worker-runtime.policy";
 
 export const WORKER_RUNTIME_OPTIONS = Symbol("AGENT_IN_BOX_WORKER_RUNTIME_OPTIONS");
 
@@ -168,48 +179,6 @@ function currentTurn(active: ActiveWorker): WorkerTurnContext | null {
     taskId: active.taskId,
     executionAttempt: active.executionAttempt,
   };
-}
-
-const DEFAULT_SYSTEM_PROMPT = [
-  "You are an Agent-in-Box Worker running inside the guest VM.",
-  "Operate the guest desktop with the vm_* Computer Use tools when the task requires it.",
-  "The current task is provided by the host. Use the guest workspace for files.",
-  "You can see the VM screenshots returned by vm_screenshot and vm_* action tools; judge verification screens yourself.",
-  "Handle ordinary verification directly: password/login forms, credentials or codes already provided in the task, and normal confirm/verify buttons or links.",
-  "Stop and call vm_request_human_verification when the screen needs the human's identity or device: a QR code to scan with the user's phone or account, an image CAPTCHA or puzzle, an SMS/email/authenticator code delivered to the user outside the task, a passkey, biometric or hardware key, or a 'confirm on your phone' prompt.",
-  "Never guess verification codes, solve CAPTCHAs, or bypass MFA. After calling vm_request_human_verification, do not perform more desktop actions; the host pauses the task and notifies the human.",
-  "Never request or expose host credentials, the VM Supervisor, the Model Broker key, or host filesystem paths.",
-  "If the guest is locked or shows a UAC/secure desktop, stop and report that human takeover is required.",
-  "If the task cannot be completed safely, explain the blocker in your final message.",
-].join("\n");
-
-function systemPromptForOs(base: string, osFamily: string): string {
-  const name = osFamily === "windows" ? "Windows" : "Linux";
-  return base.includes("inside the guest VM")
-    ? base.replace("inside the guest VM", `inside the ${name} VM`)
-    : base;
-}
-
-function developmentSystemPrompt(base: string, enabled: boolean): string {
-  if (!enabled) return base;
-  return `${base}\nYou are an explicitly authorized plugin Development Worker. Use guest files and shell to create a self-contained Pi plugin with manifest.json, package.json and npm-testable tests. Call plugin_development_scaffold first when creating a new plugin. Keep the plugin within the requested workspace. When implementation is ready, call plugin_development_register with the package root; the built-in tool validates the package, runs npm test, registers the exact tested bytes, and enables it only if this Worker was granted current-project auto-enable. Never request host credentials, broaden plugin scope, or bypass the development broker.`;
-}
-
-/**
- * A Computer Use Worker must see screenshots. The default preserves the legacy
- * text+image behavior for models saved before input modalities were exposed.
- */
-function modelInputs(model: ResolvedModel): readonly ("text" | "image")[] {
-  return model.model.input ?? ["text", "image"];
-}
-
-function assertImageCapableWorkerModel(model: ResolvedModel): void {
-  if (!modelInputs(model).includes("image")) {
-    throw new PersistenceError(
-      "validation_failed",
-      `Worker 模型 ${model.provider.id}/${model.model.id} 未声明 image 输入；Computer Use Worker 需要多模态模型`,
-    );
-  }
 }
 
 export interface WorkerExecutionExpectation {
@@ -1164,27 +1133,17 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     let screenshotPath: string | null = null;
     try {
       const observed = await this.guest.observe(worker.vmId);
-      const bytes = Buffer.from(observed.screenshot.dataBase64, "base64");
-      if (bytes.byteLength > 0) {
-        const hash = createHash("sha256").update(bytes).digest("hex");
-        // Keep the base64 payload well below the 16 MiB Worker RPC body cap.
-        if (bytes.byteLength <= 8 * 1024 * 1024) {
-          await mkdir(this.resumeContextRoot, { recursive: true, mode: 0o700 });
-          const file = path.join(
-            this.resumeContextRoot,
-            `${worker.id}-${Date.now()}-${randomUUID()}.png`,
-          );
-          await writeFile(file, bytes, { mode: 0o600, flag: "wx" });
-          screenshotPath = file;
-          imageBase64 = observed.screenshot.dataBase64;
-        }
-        screenshot = {
-          width: observed.screenshot.width,
-          height: observed.screenshot.height,
-          sha256: hash,
-          capturedAt: observed.screenshot.capturedAt,
-        };
-      }
+      const captured = await captureWorkerResumeScreenshot({
+        root: this.resumeContextRoot,
+        workerId: worker.id,
+        dataBase64: observed.screenshot.dataBase64,
+        width: observed.screenshot.width,
+        height: observed.screenshot.height,
+        capturedAt: observed.screenshot.capturedAt,
+      });
+      screenshot = captured.screenshot;
+      screenshotPath = captured.screenshotPath;
+      imageBase64 = captured.imageBase64;
     } catch (error) {
       this.logger.warn(
         `Worker resume screenshot unavailable for ${worker.id}: ${errorMessage(error)}`,
@@ -1281,11 +1240,6 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
         .orderBy("projects.created_at", "asc")
         .execute(),
     ]);
-    const activeTaskIds = tasks
-      .filter((task) =>
-        ["running", "waiting_approval", "waiting_human", "blocked"].includes(task.status),
-      )
-      .map((task) => task.id);
     const sharedProjectIds = sharedBindings.map((project) => project.id);
     const [sharedTasks, ownActivities, sharedActivities] = await Promise.all([
       this.db
@@ -1325,77 +1279,19 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
             .execute()
         : Promise.resolve([]),
     ]);
-    const changesSinceArchive: string[] = [];
-    const restorePoint = archive?.restorePoint ?? null;
-    if (restorePoint && restorePoint.vmPowerState !== vm.power_state) {
-      changesSinceArchive.push(
-        `VM 电源状态从 ${restorePoint.vmPowerState} 变为 ${vm.power_state}。`,
-      );
-    }
-    const ownNewTasks = archivedAt ? tasks.filter((task) => task.created_at > archivedAt) : [];
-    if (ownNewTasks.length > 0) {
-      changesSinceArchive.push(
-        `本项目在本 VM 上新增 ${ownNewTasks.length} 个任务：${ownNewTasks
-          .slice(0, 3)
-          .map((task) => `${task.objective.slice(0, 80)}（${task.status}）`)
-          .join("；")}`,
-      );
-    }
-    if (ownActivities.length > 0) {
-      const counts = new Map<string, number>();
-      for (const activity of ownActivities) {
-        counts.set(activity.type, (counts.get(activity.type) ?? 0) + 1);
-      }
-      const summary = [...counts.entries()]
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 5)
-        .map(([type, count]) => `${type}×${count}`)
-        .join("、");
-      changesSinceArchive.push(
-        `本项目离开期间记录到最近 ${ownActivities.length} 条项目活动（${summary}）。`,
-      );
-    }
-    for (const project of sharedBindings) {
-      const projectActivities = sharedActivities.filter(
-        (activity) => activity.project_id === project.id,
-      );
-      const projectTasks = sharedTasks.filter((task) => task.project_id === project.id);
-      if (projectActivities.length === 0 && projectTasks.length === 0) continue;
-      changesSinceArchive.push(
-        `共享 VM 上的项目「${project.name}」离开期间记录到最近 ${projectActivities.length} 条活动和 ${projectTasks.length} 个未结束任务；其桌面输入与文件变化可能与你的记忆不同。`,
-      );
-    }
-    if (changesSinceArchive.length === 0 && archivedAt) {
-      changesSinceArchive.push("离开期间未记录到本项目或共享 VM 上其他项目的环境变化。");
-    }
-    return {
-      vmId: worker.vmId,
-      vmName: vm.name,
-      powerState: vm.power_state as VmPowerState,
-      guestHealth: vm.guest_health as GuestHealthState,
+    return createWorkerResumeEnvironment({
+      worker,
       workspacePath,
-      activeTaskIds,
-      recentTasks: tasks.map((task) => ({
-        id: task.id,
-        objective: task.objective.slice(0, 500),
-        status: (isTaskStatus(task.status) ? task.status : "blocked") as ActiveTaskCard["status"],
-        latestSummary: task.latest_summary ? task.latest_summary.slice(0, 500) : null,
-        updatedAt: task.updated_at,
-      })),
-      archivedAt,
-      archivedForMs: archivedAt
-        ? Math.max(0, this.now().getTime() - new Date(archivedAt).getTime())
-        : null,
-      sharedVm: sharedBindings.length > 0,
-      sharedProjects: sharedBindings.map((project) => ({
-        id: project.id,
-        name: project.name,
-        archived: project.archived_at !== null,
-        activeTaskCount: sharedTasks.filter((task) => task.project_id === project.id).length,
-      })),
-      changesSinceArchive: changesSinceArchive.map((line) => line.slice(0, 600)).slice(0, 12),
+      archive,
+      vm,
+      tasks,
+      sharedBindings,
+      sharedTasks,
+      ownActivities,
+      sharedActivities,
+      now: this.now(),
       capturedAt: nowIso(),
-    };
+    });
   }
 
   private async buildRestorePoint(
@@ -1483,25 +1379,7 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
         .limit(5)
         .execute(),
     ]);
-    const recent = messages.reverse().map((message) => {
-      const role = message.role === "user" ? "User" : "Worker";
-      return `${role}: ${message.content.slice(0, 300)}`;
-    });
-    const taskLines = tasks.map(
-      (task) =>
-        `- [${task.status}] ${task.objective.slice(0, 200)}${
-          task.latest_summary ? ` — ${task.latest_summary.slice(0, 300)}` : ""
-        }`,
-    );
-    const parts = [
-      guestSummary.trim(),
-      restorePoint
-        ? `Environment: VM ${restorePoint.vmPowerState}, tasks=${restorePoint.taskCount}, workspace=${restorePoint.workspacePath || "unknown"}`
-        : "",
-      taskLines.length > 0 ? `Recent tasks:\n${taskLines.join("\n")}` : "",
-      recent.length > 0 ? `Recent conversation:\n${recent.join("\n")}` : "",
-    ].filter(Boolean);
-    return parts.join("\n\n").slice(0, 4000);
+    return combineWorkerArchiveSummary({ guestSummary, restorePoint, messages, tasks });
   }
 
   private async recordInput(
@@ -2629,70 +2507,6 @@ async function forEachWithConcurrency<T>(
     }
   });
   await Promise.all(lanes);
-}
-
-function normalizeResumeMode(value: unknown): WorkerResumeMode {
-  if (value === undefined || value === null) return "auto";
-  if (value === "auto" || value === "native" || value === "summary") return value;
-  throw new PersistenceError("validation_failed", "恢复模式必须是 auto、native 或 summary");
-}
-
-function summarySystemPrompt(base: string, summary: string): string {
-  return [
-    base,
-    "",
-    "## Archived Worker session summary",
-    summary.slice(0, 4000),
-    "",
-    "This is a semantic restore into a new Agent Session, not a lossless native resume.",
-    "The VM environment may have changed since the archive. Do not assume old screenshots or UI state.",
-    "Call vm_screenshot before performing any desktop action.",
-  ].join("\n");
-}
-
-function resumeBrief(
-  restoreMode: WorkerRestoreMode,
-  environment: WorkerResumeEnvironment,
-  notice: string | null,
-): string {
-  const tasks = environment.recentTasks
-    .map((task) => `- [${task.status}] ${task.objective}`)
-    .join("\n");
-  return [
-    `[Agent-in-Box resume context: ${restoreMode}]`,
-    notice ?? "",
-    `VM: ${environment.vmName} (${environment.vmId}) power=${environment.powerState} health=${environment.guestHealth}`,
-    `Workspace: ${environment.workspacePath}`,
-    environment.archivedForMs !== null
-      ? `Archived for ${Math.round(environment.archivedForMs / 60000)} minutes.`
-      : "",
-    `Active tasks: ${environment.activeTaskIds.length > 0 ? environment.activeTaskIds.join(", ") : "none"}`,
-    tasks ? `Recent tasks:\n${tasks}` : "",
-    environment.sharedVm
-      ? `Shared VM projects: ${environment.sharedProjects
-          .map((project) => `${project.name} (${project.activeTaskCount} active tasks)`)
-          .join(", ")}. Other projects may have changed the shared desktop and system state.`
-      : "",
-    environment.changesSinceArchive.length > 0
-      ? `Changes since archive:\n${environment.changesSinceArchive
-          .map((change) => `- ${change}`)
-          .join("\n")}`
-      : "",
-    "The attached image is the host's latest observation; it may already be stale.",
-    "Do not start or continue any desktop work yet. Call vm_screenshot before any future input,",
-    "then reply with one short paragraph acknowledging the restored context.",
-  ]
-    .filter(Boolean)
-    .join("\n")
-    .slice(0, 6000);
-}
-
-function validatePromptText(value: unknown): string {
-  const text = typeof value === "string" ? value.trim() : "";
-  if (!text || text.length > 100_000) {
-    throw new PersistenceError("validation_failed", "Worker 消息必须为 1～100000 个字符");
-  }
-  return text;
 }
 
 function errorMessage(error: unknown): string {

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.2](https://github.com/great-magician-01/agent-in-box/compare/v0.3.1...v0.3.2) (2026-12-28)
+
+
+### Bug Fixes
+
+* **desktop:** avoid failing installer smoke on locked temp cleanup ([9492337](https://github.com/great-magician-01/agent-in-box/commit/9492337dc59be14799d4de624c77e71e56c7d9ed))
+* **desktop:** avoid failing installer smoke on locked temp cleanup ([c7a1f06](https://github.com/great-magician-01/agent-in-box/commit/c7a1f0696992bf3afe4850c7a9a2b170fa05b5a0))
+
 ## [0.3.1](https://github.com/great-magician-01/agent-in-box/compare/v0.3.0...v0.3.1) (2026-12-28)
 
 

@@ -31,6 +31,7 @@ export interface SearchWorkerArchivesInput {
   projectId?: string;
   query?: string;
   limit?: number;
+  offset?: number;
   status?: WorkerArchiveStatus;
 }
 
@@ -134,12 +135,26 @@ export class WorkerArchiveRepository {
   }
 
   async search(input: SearchWorkerArchivesInput = {}): Promise<WorkerArchiveRecord[]> {
-    let query = this.db
-      .selectFrom("worker_archives")
+    const rows = await this.filtered(input)
       .selectAll()
       .orderBy("created_at", "desc")
       .orderBy("id", "desc")
-      .limit(Math.max(1, Math.min(100, input.limit ?? 25)));
+      .limit(Math.max(1, Math.min(100, input.limit ?? 25)))
+      .offset(Math.max(0, Math.floor(input.offset ?? 0)))
+      .execute();
+    return rows.map(toWorkerArchiveRecord);
+  }
+
+  /** Archives matching the same filters as search(), ignoring limit and offset. */
+  async countSearch(input: SearchWorkerArchivesInput = {}): Promise<number> {
+    const row = await this.filtered(input)
+      .select((builder) => builder.fn.countAll<number>().as("count"))
+      .executeTakeFirst();
+    return Number(row?.count ?? 0);
+  }
+
+  private filtered(input: SearchWorkerArchivesInput) {
+    let query = this.db.selectFrom("worker_archives");
     if (input.projectId) query = query.where("project_id", "=", input.projectId);
     if (input.status) query = query.where("status", "=", input.status);
     const term = input.query?.trim().toLowerCase();
@@ -153,8 +168,7 @@ export class WorkerArchiveRepository {
         )`,
       );
     }
-    const rows = await query.execute();
-    return rows.map(toWorkerArchiveRecord);
+    return query;
   }
 
   async count(): Promise<number> {

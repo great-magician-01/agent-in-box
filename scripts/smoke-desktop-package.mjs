@@ -87,7 +87,7 @@ async function main() {
   );
   assert.match(
     report.renderer.text,
-    /两项设置，即可开始/,
+    /文件保存在哪里？/,
     "React renderer must show the first-run wizard for a fresh data directory",
   );
   console.log("[desktop-smoke] packaged desktop shell passed");

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.1](https://github.com/great-magician-01/agent-in-box/compare/v0.3.0...v0.3.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **desktop:** align release smoke wizard assertion and QEMU pin ([cee4936](https://github.com/great-magician-01/agent-in-box/commit/cee4936ced0be134c145ef0677f1a089afe4f6b7))
+* **desktop:** align release smoke wizard assertion and QEMU pin ([ac138c1](https://github.com/great-magician-01/agent-in-box/commit/ac138c12ee9232a81c48c73a66a4973a56090f21))
+
 ## [0.3.0](https://github.com/great-magician-01/agent-in-box/compare/v0.2.0...v0.3.0) (2026-12-28)
 
 

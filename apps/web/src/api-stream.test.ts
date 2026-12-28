@@ -123,4 +123,19 @@ describe("paged detail requests", () => {
       "/api/v1/tasks/task%201?eventLimit=200&eventOffset=50",
     );
   });
+
+  it("passes the caller's AbortSignal to inbox uploads", async () => {
+    const fetchMock = vi.fn<
+      (
+        input: RequestInfo | URL,
+        init?: RequestInit,
+      ) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>
+    >(async () => ({ ok: true, status: 200, json: async () => ({}) }));
+    vi.stubGlobal("fetch", fetchMock);
+    const controller = new AbortController();
+    await api.uploadInboxFile(new File(["hi"], "a.txt"), "proj 1", controller.signal);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/v1/inbox/upload?projectId=proj%201");
+    expect(fetchMock.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
+  });
 });

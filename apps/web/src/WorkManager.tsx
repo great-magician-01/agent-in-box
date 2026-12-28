@@ -244,26 +244,15 @@ export function WorkManager({
       ?.scrollIntoView({ behavior: "smooth", block: "start" });
   }, [view, selectedDetail]);
 
-  // Opening a conversation or a Worker switches the project detail to the
-  // tab that owns it before scrolling, so the anchor always exists.
-  useEffect(() => {
-    if (view !== "projects" || !selectedDetail || !focusedConversationId) return;
-    if (projectTab !== "sessions") {
-      setProjectTab("sessions");
-      return;
-    }
-    document
-      .getElementById("conversation-" + focusedConversationId)
-      ?.scrollIntoView({ behavior: "smooth", block: "center" });
-    setFocusedConversationId(null);
-  }, [view, selectedDetail, focusedConversationId, projectTab]);
-
+  // Opening a conversation jumps straight into its Worker chat in ProjectManager;
+  // ProjectManager switches to the sessions tab and consumes focusConversationId.
   const openConversation = useCallback(
     (projectId: string, conversationId: string) => {
       const changed = selectedProjectRef.current !== projectId;
       selectedProjectRef.current = projectId;
       setSelectedProjectId(projectId);
       if (changed) setProjectDetail(null);
+      setProjectTab("sessions");
       setFocusedConversationId(conversationId);
       // 任务页与项目页共用同一个 WorkManager：切换路由后定位 effect 才会生效。
       onProjectSelected(projectId);
@@ -288,6 +277,7 @@ export function WorkManager({
   );
 
   const clearWorkerFocus = useCallback(() => setFocusedWorkerId(null), []);
+  const clearConversationFocus = useCallback(() => setFocusedConversationId(null), []);
 
   useEffect(() => {
     if (view !== "projects" || !focusedWorkerId || !selectedDetail) return;
@@ -374,6 +364,8 @@ export function WorkManager({
           {...(onOpenVmConsole ? { onOpenVmConsole } : {})}
           onWorkerFocusApplied={clearWorkerFocus}
           focusWorkerId={focusedWorkerId}
+          focusConversationId={focusedConversationId}
+          onConversationFocusApplied={clearConversationFocus}
         />
       )}
     </div>

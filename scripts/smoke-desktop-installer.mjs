@@ -85,9 +85,13 @@ async function main() {
         /^Uninstall .*\.exe$/i.test(name),
       );
       if (uninstaller) {
-        const removed = spawnSync(path.join(installDirectory, uninstaller), ["/S"], {
-          stdio: "inherit",
-        });
+        // _?= runs the NSIS uninstaller synchronously instead of a temp copy that keeps
+        // deleting files in the background after spawnSync returns.
+        const removed = spawnSync(
+          path.join(installDirectory, uninstaller),
+          ["/S", `_?=${installDirectory}`],
+          { stdio: "inherit" },
+        );
         if (removed.status !== 0) {
           throw new Error(`uninstaller exited with ${String(removed.status)}`);
         }
@@ -108,7 +112,15 @@ async function main() {
 
     throw new Error(`installer smoke is not implemented for ${process.platform}`);
   } finally {
-    rmSync(temporary, { recursive: true, force: true });
+    try {
+      rmSync(temporary, { recursive: true, force: true, maxRetries: 15, retryDelay: 1000 });
+    } catch (error) {
+      // Temporary cleanup on a one-shot runner must never mask test results or fail
+      // a smoke run that already passed all assertions because of file locks.
+      console.warn(
+        `[installer-smoke] temporary cleanup incomplete: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 }
 

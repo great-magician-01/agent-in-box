@@ -26,6 +26,13 @@ export interface OpenDatabaseOptions {
   synchronous?: SqliteSynchronousMode;
 }
 
+function isEmptyDatabase(sqlite: BetterSqlite3.Database): boolean {
+  const row = sqlite.prepare("select count(*) as count from sqlite_master").get() as {
+    count: number;
+  };
+  return Number(row.count) === 0;
+}
+
 export type WalCheckpointMode = "PASSIVE" | "FULL" | "RESTART" | "TRUNCATE";
 
 export interface WalCheckpointResult {
@@ -40,7 +47,6 @@ export interface WalCheckpointResult {
 const DEFAULT_SYNCHRONOUS: SqliteSynchronousMode = "NORMAL";
 /** Matches SQLite's default auto-checkpoint threshold (~4 MiB at 4 KiB pages). */
 const WAL_AUTOCHECKPOINT_PAGES = 1000;
-
 // SQLite starts transactions as deferred by default. In WAL mode a deferred
 // transaction that reads before it writes can fail with SQLITE_BUSY_SNAPSHOT
 // when another connection commits in between, and busy_timeout does not help
@@ -108,6 +114,15 @@ export class AppDatabase {
     sqlite.pragma("foreign_keys = ON");
     sqlite.pragma("busy_timeout = 5000");
     if (!isMemory) {
+      // auto_vacuum only takes effect while the database has no tables, and
+      // switching to WAL first would already write page 1 and make the file
+      // count as existing. A brand-new file therefore gets INCREMENTAL before
+      // WAL, so freed pages can be returned to the operating system; a
+      // database created before this was added is converted in the background
+      // by DataRetentionService after the control plane is listening.
+      if (isEmptyDatabase(sqlite)) {
+        sqlite.pragma("auto_vacuum = INCREMENTAL");
+      }
       sqlite.pragma("journal_mode = WAL");
       // WAL + NORMAL is the desktop default: WAL stays consistent across process
       // crashes and skips one fsync per commit; pass FULL when every commit must

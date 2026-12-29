@@ -25,7 +25,10 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { api } from "./api";
+import { userFacingError } from "./errorMessage";
 import { formatBytes, formatDate, TASK_STATUS_LABELS, VM_POWER_STATE_LABELS } from "./format";
+import { pillClass } from "./statusTone";
+import { scrollIntoViewOnNarrow } from "./viewport";
 import {
   ConfirmDialog,
   EmptyState,
@@ -160,7 +163,7 @@ export function WorkerRegistryPanel({
         setVmNames(vms);
       }
     } catch (cause) {
-      setLoadError(errorMessage(cause, "无法读取归档列表，请检查控制平面连接后重试。"));
+      setLoadError(userFacingError(cause, "无法读取归档列表，请检查控制平面连接后重试。"));
     } finally {
       setLoading(false);
     }
@@ -184,7 +187,7 @@ export function WorkerRegistryPanel({
         return { ...current, items: [...current.items, ...appended], total: page.total };
       });
     } catch (cause) {
-      setLoadMoreError(errorMessage(cause, "没有加载到更多归档，请稍后重试。"));
+      setLoadMoreError(userFacingError(cause, "没有加载到更多归档，请稍后重试。"));
     } finally {
       setLoadingMore(false);
     }
@@ -214,7 +217,7 @@ export function WorkerRegistryPanel({
       })
       .catch((cause: unknown) => {
         if (active) {
-          setSummaryError(errorMessage(cause, "无法读取 Worker 摘要，请稍后重试。"));
+          setSummaryError(userFacingError(cause, "无法读取 Worker 摘要，请稍后重试。"));
         }
       })
       .finally(() => {
@@ -249,7 +252,7 @@ export function WorkerRegistryPanel({
       await load(appliedQueryRef.current);
       onChanged();
     } catch (cause) {
-      setActionError(errorMessage(cause, "请检查 Worker 状态后重试。"));
+      setActionError(userFacingError(cause, "请检查 Worker 状态后重试。"));
     } finally {
       setBusy(false);
     }
@@ -272,7 +275,7 @@ export function WorkerRegistryPanel({
       await load(appliedQueryRef.current);
       onChanged();
     } catch (cause) {
-      const detail = errorMessage(cause, "请检查归档状态和项目虚拟机后重试。");
+      const detail = userFacingError(cause, "请检查归档状态和项目虚拟机后重试。");
       setRestoreError(detail.startsWith("恢复没有成功") ? detail : "恢复没有成功：" + detail);
     } finally {
       setBusy(false);
@@ -302,13 +305,7 @@ export function WorkerRegistryPanel({
   }));
 
   function focusDetailOnNarrow(): void {
-    if (
-      typeof window.matchMedia !== "function" ||
-      !window.matchMedia("(max-width: 1000px)").matches
-    ) {
-      return;
-    }
-    requestAnimationFrame(() => detailRef.current?.scrollIntoView({ block: "start" }));
+    scrollIntoViewOnNarrow(1000, () => detailRef.current);
   }
 
   function selectWorker(workerId: string): void {
@@ -1010,10 +1007,6 @@ function taskStatusTone(status: TaskStatus): PillTone | null {
   }
 }
 
-function pillClass(tone: PillTone | null): string {
-  return tone ? "pill " + tone : "pill";
-}
-
 function dotClass(tone: DotTone | null): string {
   return tone ? "dot " + tone : "dot";
 }
@@ -1048,9 +1041,4 @@ function clock(date: Date): string {
   const hours = String(date.getHours()).padStart(2, "0");
   const minutes = String(date.getMinutes()).padStart(2, "0");
   return hours + ":" + minutes;
-}
-
-function errorMessage(error: unknown, fallback = "操作没有完成，请稍后重试。"): string {
-  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-  return /[\u3400-\u9fff]/.test(message) ? message : fallback;
 }

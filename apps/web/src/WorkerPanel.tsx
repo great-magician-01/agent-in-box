@@ -17,6 +17,7 @@ import type {
 } from "@agent-in-box/protocol";
 import { Archive, ArrowDown, Bot, MessageSquare, Send, Square } from "lucide-react";
 import { api } from "./api";
+import { errorMessage } from "./errorMessage";
 import { formatDate, VM_POWER_STATE_LABELS } from "./format";
 import { MarkdownContent } from "./MarkdownContent";
 import { Select } from "./Select";
@@ -961,8 +962,4 @@ function WorkerTaskComposer({
       </div>
     </>
   );
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

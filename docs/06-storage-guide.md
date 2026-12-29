@@ -92,6 +92,9 @@
 - 存储页有可用空间警告；低于阈值时先清理缓存或迁移到更大磁盘。
 - 手动删除数据根目录前确认 `.agent-in-box-data-root` 标记；卸载时默认保留数据，只有用户明确选择“删除数据”且目录带有标记才会清理。
 - 备份目录会随迁移一起复制，便于升级后仍可回滚；如不需要可手动保留最近几份。
+- 控制平面每 6 小时自动清理一次历史数据（启动 60 秒后首次），并把删除后的空闲页归还操作系统、截断 WAL；保留窗口和默认值见 `docs/10-long-running-performance-and-memory-risks.md` 第 11 节，可用 `AGENT_IN_BOX_RETENTION_DAYS`、`AGENT_IN_BOX_DEDUP_RETENTION_DAYS`、`AGENT_IN_BOX_IDEMPOTENCY_RETENTION_DAYS`、`AGENT_IN_BOX_BOT_RETENTION_DAYS` 调整。
+- 聊天记录的保留时长在“设置 → 存储 → 数据保留”里修改（0 表示永久保留）；`AGENT_IN_BOX_CONVERSATION_RETENTION_DAYS` 设置时覆盖界面值。
+- 旧数据库首次升级时会在控制平面监听后的后台维护（首次保留清理，约监听后 60 秒）做一次 `VACUUM` 以启用增量 vacuum；默认上限 256 MiB（`AGENT_IN_BOX_AUTO_VACUUM_MAX_MB` 可调整，0 表示禁用），大小按主库与 `-wal` 合计，超过上限、磁盘可用空间不足或无法读取可用空间时会跳过并记录警告，不影响启动。
 
 ## 8. 故障排查
 

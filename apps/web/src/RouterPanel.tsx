@@ -17,6 +17,7 @@ import type {
   RouterView,
 } from "@agent-in-box/protocol";
 import { api, subscribeTaskEvents } from "./api";
+import { errorMessage } from "./errorMessage";
 import { MarkdownContent } from "./MarkdownContent";
 import { Select } from "./Select";
 import { useConversationScroll } from "./useConversationScroll";
@@ -553,8 +554,4 @@ function RouterComposer({
       </div>
     </div>
   );
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

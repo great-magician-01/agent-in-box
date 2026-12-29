@@ -22,7 +22,7 @@
     "lint": "eslint .",
     "format": "prettier --write \"**/*.{ts,tsx,js,jsx,mjs,cjs,mts,cts,json,css,html,yaml,yml}\"",
     "format:check": "prettier --check \"**/*.{ts,tsx,js,jsx,mjs,cjs,mts,cts,json,css,html,yaml,yml}\"",
-    "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm typecheck:test && pnpm test && pnpm build:apps",
+    "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm typecheck:test && pnpm test && pnpm build:apps && pnpm check:bundle",
     "package:control-plane": "node scripts/package-control-plane.mjs",
     "package:guest-agent": "node scripts/package-guest-agent.mjs",
     "package:vm-supervisor": "node scripts/package-vm-supervisor.mjs",
@@ -67,6 +67,7 @@
     "smoke:phase14:run": "tsx scripts/smoke-phase14.mts",
     "smoke:desktop": "node scripts/smoke-desktop-package.mjs",
     "typecheck:test": "pnpm -r --if-present typecheck:test",
+    "check:bundle": "node scripts/check-bundle-budget.mjs",
     "test:go:race": "go test -race ./...",
     "smoke:desktop:installer": "node scripts/smoke-desktop-installer.mjs"
   },

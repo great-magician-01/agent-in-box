@@ -2,6 +2,7 @@ import { Module } from "@nestjs/common";
 import { PersistenceModule } from "../persistence/persistence.module";
 import { SettingsModule } from "../settings/settings.module";
 import { HostCredentialProvider } from "./credential-provider";
+import { ModelAnalyticsService } from "./model-analytics.service";
 import { ModelBrokerService } from "./model-broker.service";
 import { ModelController } from "./model.controller";
 import { ModelProviderService } from "./model-provider.service";
@@ -21,12 +22,14 @@ import { MODEL_CREDENTIAL_PROVIDER } from "./tokens";
     },
     ModelBrokerService,
     ModelValidationService,
+    ModelAnalyticsService,
   ],
   exports: [
     ModelProviderService,
     ModelTokenService,
     ModelBrokerService,
     ModelValidationService,
+    ModelAnalyticsService,
     MODEL_CREDENTIAL_PROVIDER,
   ],
 })

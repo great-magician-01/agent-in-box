@@ -9,6 +9,8 @@ describe("application routes", () => {
 
   it("parses legacy top-level destinations", () => {
     expect(parseRoute("#/projects").view).toBe("projects");
+    expect(parseRoute("#/analytics").view).toBe("analytics");
+    expect(routeHash(routeFor("analytics"))).toBe("#/analytics");
     expect(parseRoute("#/settings").settingsSection).toBe("models");
   });
 

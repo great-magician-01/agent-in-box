@@ -59,6 +59,9 @@ const ModelSettings = lazy(() =>
 const PluginManager = lazy(() =>
   import("./PluginManager").then((module) => ({ default: module.PluginManager })),
 );
+const ModelAnalytics = lazy(() =>
+  import("./ModelAnalytics").then((module) => ({ default: module.ModelAnalytics })),
+);
 
 const SETTINGS_NAV_GROUPS: Array<{
   label: string;
@@ -431,6 +434,12 @@ export function Dashboard({
             onNavigate("vms");
           }}
         />
+      )}
+
+      {view === "analytics" && (
+        <Suspense fallback={<LoadingState label="正在加载用量分析…" />}>
+          <ModelAnalytics />
+        </Suspense>
       )}
 
       {view === "vms" && (

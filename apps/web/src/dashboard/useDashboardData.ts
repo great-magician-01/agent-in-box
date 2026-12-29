@@ -39,6 +39,9 @@ export function useDashboardData({ view, dataRoot, onSettingsLoaded }: UseDashbo
   const performReload = useCallback(
     async (scope: "aggregate" | "full", fresh = false) => {
       setLoadError(null);
+      // The analytics page owns its own query and does not need host, storage
+      // or settings snapshots on navigation.
+      if (viewRef.current === "analytics") return;
       try {
         if (scope === "full") {
           const [nextHost, nextStorage, nextSettings] = await Promise.all([

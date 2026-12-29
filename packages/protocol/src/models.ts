@@ -137,3 +137,68 @@ export interface ModelRequestRecord {
   createdAt: IsoTimestamp;
   completedAt: IsoTimestamp | null;
 }
+
+export const MODEL_ANALYTICS_DIMENSIONS = ["project", "model", "worker"] as const;
+export type ModelAnalyticsDimension = (typeof MODEL_ANALYTICS_DIMENSIONS)[number];
+
+export const MODEL_ANALYTICS_RANGES = ["7d", "30d", "90d", "all"] as const;
+export type ModelAnalyticsRange = (typeof MODEL_ANALYTICS_RANGES)[number];
+
+/**
+ * Aggregated model-request and task-quality metrics for one grouping bucket.
+ * Rates are null when their denominator is zero, so the UI can show "—"
+ * instead of a misleading 0% or 100%.
+ */
+export interface ModelAnalyticsMetrics {
+  requestCount: number;
+  completedRequests: number;
+  failedRequests: number;
+  cancelledRequests: number;
+  /** Requests still in the broker "started" state. */
+  activeRequests: number;
+  /** completedRequests / (completedRequests + failedRequests); cancelled excluded. */
+  requestSuccessRate: number | null;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadInputTokens: number;
+  cacheCreationInputTokens: number;
+  /** inputTokens + outputTokens; cache tokens are reported separately. */
+  totalTokens: number;
+  /** Finished requests that recorded a duration. */
+  timedRequests: number;
+  totalDurationMs: number;
+  avgDurationMs: number | null;
+  /** Distinct tasks linked to this group's requests. */
+  taskCount: number;
+  completedTasks: number;
+  failedTasks: number;
+  cancelledTasks: number;
+  /** completedTasks / (completedTasks + failedTasks); cancelled excluded. */
+  taskSuccessRate: number | null;
+  /** Tasks with a task_execution_state row (CUA step tracking). */
+  tasksWithSteps: number;
+  totalSteps: number;
+  /** Average over tasksWithSteps; null when no task recorded step counts. */
+  avgSteps: number | null;
+  /** Tasks with at least one human verification / takeover request. */
+  tasksWithHumanTakeover: number;
+  humanVerificationCount: number;
+  /** tasksWithHumanTakeover / taskCount. */
+  humanTakeoverRate: number | null;
+}
+
+export interface ModelAnalyticsGroup {
+  key: string;
+  label: string;
+  detail: string | null;
+  metrics: ModelAnalyticsMetrics;
+}
+
+export interface ModelAnalyticsResponse {
+  dimension: ModelAnalyticsDimension;
+  range: ModelAnalyticsRange;
+  generatedAt: IsoTimestamp;
+  /** Totals across the whole filtered dataset; never the sum of groups. */
+  totals: ModelAnalyticsMetrics;
+  groups: ModelAnalyticsGroup[];
+}

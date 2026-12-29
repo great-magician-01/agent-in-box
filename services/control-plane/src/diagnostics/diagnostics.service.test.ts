@@ -81,6 +81,7 @@ describe("DiagnosticsService", () => {
     });
     expect(report.checks.find((check) => check.name === "数据库空间回收")?.status).toBe("ok");
     expect(report.state.tasksByStatus).toEqual({});
+    expect(Array.isArray(report.scheduler)).toBe(true);
     expect(report.checks.find((check) => check.name === "SQLite 完整性")?.status).toBe("ok");
     expect(report.checks.find((check) => check.name === "数据保留设置")?.status).toBe("ok");
     expect(report.settings.security.requireApprovalForSensitiveActions).toBe(true);

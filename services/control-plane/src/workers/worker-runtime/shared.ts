@@ -6,6 +6,17 @@ import type { ActiveWorker, WorkerExecutionExpectation, WorkerRuntimeContext } f
 /** Event streams refresh last_active_at at most once per interval. */
 const TOUCH_INTERVAL_MS = 5000;
 
+/** Starts the reconcile task only while at least one Worker is attached. */
+export function ensureWorkerTimer(ctx: WorkerRuntimeContext): void {
+  if (ctx.state.stopped || ctx.state.active.size === 0) return;
+  ctx.tickTask.start();
+}
+
+/** Stops periodic DB work once the last attached Worker is gone. */
+export function stopWorkerTimerIfIdle(ctx: WorkerRuntimeContext): void {
+  if (ctx.state.active.size === 0) ctx.tickTask.stop();
+}
+
 export function currentTurn(active: ActiveWorker): WorkerTurnContext | null {
   if (!active.turnId || !active.taskId || active.executionAttempt === null) return null;
   return {

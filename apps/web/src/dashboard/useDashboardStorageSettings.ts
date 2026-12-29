@@ -103,7 +103,7 @@ export function useDashboardStorageSettings({
       setCleanupMessage(
         `已清理 ${result.filesDeleted} 个缓存文件，释放 ${formatBytes(result.bytesFreed)}。虚拟机、镜像和项目数据未受影响。`,
       );
-      setStorage(await api.storage());
+      setStorage(await api.storage({ fresh: true }));
     } catch (error) {
       setCleanupMessage(errorMessage(error));
     } finally {

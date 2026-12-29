@@ -25,6 +25,7 @@ import {
   RETENTION_START_DELAY_MS,
   retentionCutoff,
 } from "../persistence/retention";
+import { PeriodicTask } from "../runtime/periodic-task";
 import { notificationForEvent, type NotificationTaskContext } from "./notification-mapper";
 
 const NOTIFICATION_CURSOR_KEY = "notificationCenter.cursor";
@@ -53,9 +54,8 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
   private readonly pollIntervalMs: number;
   private readonly now: () => Date;
   private cursor = 0;
-  private timer: NodeJS.Timeout | null = null;
-  private retentionTimer: NodeJS.Timeout | null = null;
-  private retentionStartTimer: NodeJS.Timeout | null = null;
+  private readonly reconcileTask: PeriodicTask;
+  private readonly retentionTask: PeriodicTask;
   private processing = false;
 
   constructor(
@@ -65,40 +65,30 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
   ) {
     this.pollIntervalMs = Math.max(25, options.pollIntervalMs ?? 500);
     this.now = options.now ?? (() => new Date());
+    this.reconcileTask = new PeriodicTask({
+      name: "notifications.reconcile",
+      intervalMs: this.pollIntervalMs,
+      logger: this.logger,
+      task: () => this.reconcile(),
+    });
+    this.retentionTask = new PeriodicTask({
+      name: "notifications.retention",
+      intervalMs: RETENTION_INTERVAL_MS,
+      startDelayMs: RETENTION_START_DELAY_MS,
+      logger: this.logger,
+      task: () => this.purgeHistory(),
+    });
   }
 
   async onModuleInit(): Promise<void> {
     this.cursor = await this.loadCursor();
-    this.timer = setInterval(
-      () => void this.reconcile().catch(() => undefined),
-      this.pollIntervalMs,
-    );
-    this.timer.unref();
-    this.retentionStartTimer = setTimeout(() => {
-      this.retentionStartTimer = null;
-      void this.purgeHistory().catch(() => 0);
-    }, RETENTION_START_DELAY_MS);
-    this.retentionStartTimer.unref();
-    this.retentionTimer = setInterval(
-      () => void this.purgeHistory().catch(() => 0),
-      RETENTION_INTERVAL_MS,
-    );
-    this.retentionTimer.unref();
+    this.reconcileTask.start();
+    this.retentionTask.start();
   }
 
   onModuleDestroy(): void {
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
-    if (this.retentionTimer) {
-      clearInterval(this.retentionTimer);
-      this.retentionTimer = null;
-    }
-    if (this.retentionStartTimer) {
-      clearTimeout(this.retentionStartTimer);
-      this.retentionStartTimer = null;
-    }
+    this.reconcileTask.stop();
+    this.retentionTask.stop();
   }
 
   /**
@@ -276,26 +266,21 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
             .executeTakeFirst();
           if (Number(result.numInsertedOrUpdatedRows ?? 0) === 0) continue;
           inserted += 1;
-          await trx
-            .insertInto("outbox")
-            .values({
-              topic: "notification.created",
-              payload_json: JSON.stringify({
-                notificationId: id,
-                kind: candidate.kind,
-                severity: candidate.severity,
-                title: candidate.title,
-                projectId: candidate.projectId,
-                taskId: candidate.taskId,
-                vmId: candidate.vmId,
-                workerId: candidate.workerId,
-              }),
-              created_at: createdAt,
-              published_at: null,
-              attempts: 0,
-              last_error: null,
-            })
-            .execute();
+          await this.outbox.append(
+            "notification.created",
+            {
+              notificationId: id,
+              kind: candidate.kind,
+              severity: candidate.severity,
+              title: candidate.title,
+              projectId: candidate.projectId,
+              taskId: candidate.taskId,
+              vmId: candidate.vmId,
+              workerId: candidate.workerId,
+            },
+            createdAt,
+            trx,
+          );
         }
         this.cursor = rows[rows.length - 1]!.id;
         await trx

@@ -28,6 +28,7 @@ export function useDashboardData({ view, dataRoot, onSettingsLoaded }: UseDashbo
 
   const reloadInFlight = useRef(false);
   const queuedReloadScope = useRef<"none" | "aggregate" | "full">("none");
+  const queuedReloadFresh = useRef(false);
   const mountedRef = useMountedRef();
   const viewRef = useRef(view);
 
@@ -36,13 +37,13 @@ export function useDashboardData({ view, dataRoot, onSettingsLoaded }: UseDashbo
   }, [view]);
 
   const performReload = useCallback(
-    async (scope: "aggregate" | "full") => {
+    async (scope: "aggregate" | "full", fresh = false) => {
       setLoadError(null);
       try {
         if (scope === "full") {
           const [nextHost, nextStorage, nextSettings] = await Promise.all([
-            api.hostInspection(dataRoot),
-            api.storage(),
+            api.hostInspection(dataRoot, { fresh }),
+            api.storage({ fresh }),
             api.settings(),
           ]);
           if (!mountedRef.current) return;
@@ -68,18 +69,22 @@ export function useDashboardData({ view, dataRoot, onSettingsLoaded }: UseDashbo
   );
 
   const runReload = useCallback(
-    async (scope: "aggregate" | "full"): Promise<void> => {
+    async (scope: "aggregate" | "full", fresh = false): Promise<void> => {
       if (reloadInFlight.current) {
         if (queuedReloadScope.current !== "full") queuedReloadScope.current = scope;
+        if (fresh) queuedReloadFresh.current = true;
         return;
       }
       reloadInFlight.current = true;
       try {
         let next: "none" | "aggregate" | "full" = scope;
+        let nextFresh = fresh;
         while (next !== "none" && mountedRef.current) {
           queuedReloadScope.current = "none";
-          await performReload(next);
+          queuedReloadFresh.current = false;
+          await performReload(next, nextFresh);
           next = queuedReloadScope.current;
+          nextFresh = queuedReloadFresh.current;
         }
       } finally {
         reloadInFlight.current = false;
@@ -88,7 +93,9 @@ export function useDashboardData({ view, dataRoot, onSettingsLoaded }: UseDashbo
     [performReload, mountedRef],
   );
 
-  const reload = useCallback(() => runReload("full"), [runReload]);
+  // Event invalidations reuse the TTL-cached host/storage reports; an explicit
+  // user refresh passes fresh=true to bypass the cache.
+  const reload = useCallback((fresh = false) => runReload("full", fresh), [runReload]);
 
   useEffect(() => {
     void reload();

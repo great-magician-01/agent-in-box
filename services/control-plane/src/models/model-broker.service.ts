@@ -17,6 +17,7 @@ import type { DatabaseSchema } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
 import { retentionCutoff, TERMINAL_TASK_STATUSES } from "../persistence/retention";
 import { KYSELY } from "../persistence/tokens";
+import { PeriodicTask } from "../runtime/periodic-task";
 import { assertSafeOutboundUrl, fetchSafeOutbound } from "../security/outbound";
 import type { ModelCredentialProvider } from "./credential-provider";
 import { MODEL_CREDENTIAL_PROVIDER } from "./tokens";
@@ -71,7 +72,7 @@ export class ModelBrokerService implements OnModuleInit, OnModuleDestroy {
   private readonly retentionIntervalMs: number;
   private inFlightRequests = 0;
   private inFlightBytes = 0;
-  private retentionTimer: NodeJS.Timeout | null = null;
+  private readonly retentionTask: PeriodicTask;
   private removeRevocationObserver: (() => void) | null = null;
   private listening = false;
 
@@ -95,6 +96,11 @@ export class ModelBrokerService implements OnModuleInit, OnModuleDestroy {
     this.maxConcurrentRequests = Math.max(1, options.maxConcurrentRequests ?? 8);
     this.maxInFlightBytes = Math.max(1, options.maxInFlightBytes ?? 256 * 1024 * 1024);
     this.retentionIntervalMs = Math.max(60_000, options.retentionIntervalMs ?? 60 * 60_000);
+    this.retentionTask = new PeriodicTask({
+      name: "models.retention",
+      intervalMs: this.retentionIntervalMs,
+      task: () => this.pruneOldRequests(),
+    });
     this.server = createServer((request, response) => {
       void this.handle(request, response).catch(async (error: unknown) => {
         await this.writeUnhandledError(response, error);
@@ -118,8 +124,7 @@ export class ModelBrokerService implements OnModuleInit, OnModuleDestroy {
       });
     });
     this.listening = true;
-    this.retentionTimer = setInterval(() => void this.pruneOldRequests(), this.retentionIntervalMs);
-    this.retentionTimer.unref();
+    this.retentionTask.start();
     // Rate-limit history is keyed by token id. Drop it as soon as the token is
     // revoked instead of retaining one array per historical token forever.
     this.removeRevocationObserver = this.tokens.onRevocation((tokenId) => {
@@ -157,8 +162,7 @@ export class ModelBrokerService implements OnModuleInit, OnModuleDestroy {
   async onModuleDestroy(): Promise<void> {
     this.removeRevocationObserver?.();
     this.removeRevocationObserver = null;
-    if (this.retentionTimer) clearInterval(this.retentionTimer);
-    this.retentionTimer = null;
+    this.retentionTask.stop();
     for (const controller of this.activeControllers) controller.abort();
     for (const socket of this.sockets) socket.destroy();
     if (this.listening) {

@@ -17,7 +17,7 @@ import {
   combineWorkerArchiveSummary,
 } from "../worker-runtime.policy";
 import { createWorker } from "./create";
-import { errorMessage, requireWorker, view } from "./shared";
+import { errorMessage, requireWorker, stopWorkerTimerIfIdle, view } from "./shared";
 import type { WorkerRuntimeContext } from "./types";
 
 export async function archiveWorker(
@@ -72,6 +72,7 @@ export async function archiveWorker(
   if (ctx.state.active.get(workerId) === active) {
     ctx.state.active.delete(workerId);
     ctx.state.lastTouchAt.delete(workerId);
+    stopWorkerTimerIfIdle(ctx);
   }
   let updated: WorkerRecord | undefined;
   try {

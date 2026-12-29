@@ -41,6 +41,7 @@ import { SupervisorClient } from "../vms/supervisor.client";
 import { GuestService } from "../vms/guest.service";
 import { PluginService } from "../plugins/plugin.service";
 import { PluginDevelopmentService } from "../plugins/plugin-development.service";
+import { PeriodicTask } from "../runtime/periodic-task";
 import { WorkerRegistryService } from "./worker-registry.service";
 import { DEFAULT_SYSTEM_PROMPT } from "./worker-runtime.policy";
 import { archiveWorker, switchWorkerModel } from "./worker-runtime/archive";
@@ -50,7 +51,12 @@ import { createConnectionFactory } from "./worker-runtime/connection";
 import { abortTurn } from "./worker-runtime/lifecycle";
 import { followUpWorker, listMessages, promptWorker, steerWorker } from "./worker-runtime/messages";
 import { resumeWorker } from "./worker-runtime/resume";
-import { requireWorker, touchWorker as touchWorkerState, view } from "./worker-runtime/shared";
+import {
+  ensureWorkerTimer,
+  requireWorker,
+  touchWorker as touchWorkerState,
+  view,
+} from "./worker-runtime/shared";
 import {
   WORKER_RUNTIME_OPTIONS,
   type ActiveWorker,
@@ -78,7 +84,7 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
   /** Workers with a reconcile/claim in flight; one Worker never runs both. */
   private readonly busyWorkers = new Set<string>();
   private readonly ctx: WorkerRuntimeContext;
-  private timer: NodeJS.Timeout | null = null;
+  private readonly tickTask: PeriodicTask;
   private ticking = false;
   private stopped = false;
   private lastIdleCheckAt = 0;
@@ -126,6 +132,12 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
       stopped: this.stopped,
       lastIdleCheckAt: this.lastIdleCheckAt,
     };
+    this.tickTask = new PeriodicTask({
+      name: "workers.reconcile",
+      intervalMs: tickIntervalMs,
+      logger: this.logger,
+      task: () => this.tick(),
+    });
     Object.defineProperties(state, {
       ticking: {
         get: () => this.ticking,
@@ -171,6 +183,7 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
       development,
       conversations,
       connectorFactory: createConnectionFactory(options),
+      tickTask: this.tickTask,
       tickIntervalMs,
       heartbeatIntervalMs,
       heartbeatFailureThreshold,
@@ -186,13 +199,15 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
 
   async onModuleInit(): Promise<void> {
     await reconcileRestart(this.ctx);
-    this.timer = setInterval(() => void this.tick(), this.ctx.tickIntervalMs);
-    this.timer.unref();
+    // reconcileRestart() leaves no attached sessions, so the timer starts
+    // lazily when the first Worker attaches; an empty active set has nothing
+    // for a tick to service.
+    ensureWorkerTimer(this.ctx);
   }
 
   onModuleDestroy(): void {
     this.stopped = true;
-    if (this.timer) clearInterval(this.timer);
+    this.tickTask.stop();
     for (const worker of this.active.values()) worker.unsubscribe();
     this.active.clear();
     // Do not kill Guest Pi processes on control-plane exit. The next start

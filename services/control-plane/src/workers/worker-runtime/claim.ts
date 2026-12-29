@@ -12,12 +12,14 @@ import type { ActiveWorker, WorkerRuntimeContext } from "./types";
 const WORKER_TICK_CONCURRENCY = 8;
 
 export function scheduleTick(ctx: WorkerRuntimeContext): void {
-  if (ctx.state.stopped) return;
+  if (ctx.state.stopped || ctx.state.active.size === 0) return;
   setTimeout(() => void tick(ctx), 0).unref();
 }
 
 export async function tick(ctx: WorkerRuntimeContext): Promise<void> {
-  if (ctx.state.ticking || ctx.state.stopped) return;
+  // Without an attached session reconcile/claim/auto-archive are all no-ops;
+  // skip the listForTick() query entirely (also covers direct tick() calls).
+  if (ctx.state.ticking || ctx.state.stopped || ctx.state.active.size === 0) return;
   ctx.state.ticking = true;
   try {
     const workers = await ctx.workers.listForTick(500);

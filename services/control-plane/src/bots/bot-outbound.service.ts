@@ -13,6 +13,7 @@ import type { OutboundBotMessage } from "@agent-in-box/bot-connector";
 import { safeErrorMessage } from "@agent-in-box/bot-connector";
 import { PersistenceError } from "../persistence/errors";
 import { OutboxRepository } from "../persistence/repositories/outbox-repository";
+import { PeriodicTask } from "../runtime/periodic-task";
 import type { DatabaseSchema } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
 import { KYSELY } from "../persistence/tokens";
@@ -51,7 +52,7 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
   private readonly tickIntervalMs: number;
   private readonly autoTick: boolean;
   private readonly now: () => Date;
-  private timer: NodeJS.Timeout | null = null;
+  private readonly tickTask: PeriodicTask;
   private ticking = false;
   private stopped = false;
 
@@ -69,6 +70,12 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
     );
     this.autoTick = options.autoTick ?? true;
     this.now = options.now ?? (() => new Date());
+    this.tickTask = new PeriodicTask({
+      name: "bots.outbound",
+      intervalMs: this.tickIntervalMs,
+      logger: this.logger,
+      task: () => this.tick(),
+    });
   }
 
   async onModuleInit(): Promise<void> {
@@ -81,13 +88,12 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
       .set({ state: "pending", next_attempt_at: this.now().toISOString() })
       .where("state", "=", "sending")
       .execute();
-    this.timer = setInterval(() => void this.tick(), this.tickIntervalMs);
-    this.timer.unref();
+    this.tickTask.start();
   }
 
   onModuleDestroy(): void {
     this.stopped = true;
-    if (this.timer) clearInterval(this.timer);
+    this.tickTask.stop();
   }
 
   async enqueue(input: EnqueueOutboundInput): Promise<number> {

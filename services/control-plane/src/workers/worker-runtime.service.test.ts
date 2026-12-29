@@ -327,6 +327,28 @@ afterEach(async () => {
 });
 
 describe("WorkerRuntimeService", () => {
+  it("starts its tick timer lazily and skips database work when no Worker is attached", async () => {
+    const harness = await createHarness();
+    active = harness;
+    const runtime = harness.service as unknown as {
+      tickTask: { snapshot: () => { active: boolean } };
+      tick: () => Promise<void>;
+    };
+    expect(runtime.tickTask.snapshot().active).toBe(false);
+    const listSpy = vi.spyOn(harness.workers, "listForTick");
+    await runtime.tick();
+    expect(listSpy).not.toHaveBeenCalled();
+    expect(runtime.tickTask.snapshot().active).toBe(false);
+
+    await harness.service.create({
+      projectId: harness.ctx.projectId,
+      vmId: harness.ctx.vmId,
+    });
+    expect(runtime.tickTask.snapshot().active).toBe(true);
+    await runtime.tick();
+    expect(listSpy).toHaveBeenCalled();
+  });
+
   it("creates a Worker, runs a task turn and persists trace, message and blocked status", async () => {
     const harness = await createHarness();
     active = harness;
@@ -403,12 +425,11 @@ describe("WorkerRuntimeService", () => {
       forceNew: true,
     });
     const runtime = harness.service as unknown as {
-      timer: NodeJS.Timeout | null;
+      tickTask: { stop: () => void };
       ticking: boolean;
       tick: () => Promise<void>;
     };
-    if (runtime.timer) clearInterval(runtime.timer);
-    runtime.timer = null;
+    runtime.tickTask.stop();
     await waitFor(() => !runtime.ticking, "initial worker ticks");
 
     const claimIdle = vi.spyOn(harness.workers, "claimIdle");

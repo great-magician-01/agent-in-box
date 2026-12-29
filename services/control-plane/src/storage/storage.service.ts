@@ -53,6 +53,7 @@ const GIB = 1024 * 1024 * 1024;
 const LOW_SPACE_WARNING_BYTES = 2 * GIB;
 const MAX_WINDOWS_PATH_WARNING = 180;
 const LOCK_STALE_AGE_MS = 10 * 60 * 1000;
+const DEFAULT_REPORT_TTL_MS = 5 * 60_000;
 
 export const STORAGE_OPTIONS = Symbol("AGENT_IN_BOX_STORAGE_OPTIONS");
 
@@ -68,6 +69,8 @@ export interface StorageServiceOptions {
   processAlive?: (pid: number) => boolean;
   qemuImg?: string | null;
   now?: () => Date;
+  /** How long a storage report (recursive directory scan) may be reused. */
+  reportTtlMs?: number;
 }
 
 interface LockRecord extends StorageLockInfo {
@@ -77,6 +80,12 @@ interface LockRecord extends StorageLockInfo {
 interface LockHandle {
   info: StorageLockInfo;
   release(): Promise<void>;
+}
+
+interface InFlightReport {
+  promise: Promise<StorageReport>;
+  generation: number;
+  fresh: boolean;
 }
 
 export interface StorageForceUnlockResult {
@@ -166,7 +175,10 @@ export class StorageService {
   private readonly hostname: string;
   private readonly pid: number;
   private readonly now: () => Date;
-  private readonly reportInFlight = new Map<string, Promise<StorageReport>>();
+  private readonly reportTtlMs: number;
+  private readonly reportInFlight = new Map<string, InFlightReport>();
+  private readonly reportCache = new Map<string, { report: StorageReport; expiresAt: number }>();
+  private reportGeneration = 0;
 
   constructor(
     private readonly database: DatabaseService,
@@ -181,6 +193,7 @@ export class StorageService {
     this.hostname = options.hostname ?? os.hostname();
     this.pid = options.pid ?? process.pid;
     this.now = options.now ?? (() => new Date());
+    this.reportTtlMs = Math.max(0, options.reportTtlMs ?? DEFAULT_REPORT_TTL_MS);
   }
 
   currentRoot(): string {
@@ -370,6 +383,7 @@ export class StorageService {
     }
     const config = this.readConfig();
     writeAppConfig(this.configPath(), { ...config, dataRoot: path.resolve(root) });
+    this.invalidateReportCache();
   }
 
   /**
@@ -542,6 +556,8 @@ export class StorageService {
       throw new StorageError("internal_error", `存储迁移失败：${message}`);
     } finally {
       await lock.release();
+      // The migration changes config, pendingMigration and free space.
+      this.invalidateReportCache();
     }
   }
 
@@ -658,6 +674,8 @@ export class StorageService {
           await rm(temporary, { force: true }).catch(() => undefined);
         }
         await chmod(lockPath, 0o600).catch(() => undefined);
+        // The cached report embeds lock info; never serve a pre-lock snapshot.
+        this.invalidateReportCache();
         return {
           info: {
             owner: record.owner,
@@ -739,6 +757,7 @@ export class StorageService {
     }
     if (existed) {
       await rm(lockPath, { force: true });
+      this.invalidateReportCache();
     }
     return { released: existed, previous };
   }
@@ -749,6 +768,7 @@ export class StorageService {
       const record = JSON.parse(raw) as Partial<LockRecord>;
       if (record.token === token) {
         await rm(lockPath, { force: true });
+        this.invalidateReportCache();
       }
     } catch {
       // The lock may already be gone; releasing is idempotent.
@@ -811,16 +831,59 @@ export class StorageService {
     }
   }
 
-  async getReport(): Promise<StorageReport> {
+  /**
+   * Returns the cached report for the current data root until its TTL expires.
+   * The report walks every storage directory, so a full UI reload reuses it;
+   * explicit user refreshes pass `fresh`, and storage/settings changes call
+   * invalidateReportCache().
+   */
+  async getReport(options: { fresh?: boolean } = {}): Promise<StorageReport> {
     const root = this.currentRoot();
+    if (!options.fresh) {
+      const cached = this.reportCache.get(root);
+      if (cached) {
+        if (cached.expiresAt > this.now().getTime()) return cached.report;
+        this.reportCache.delete(root);
+      }
+    }
     const existing = this.reportInFlight.get(root);
-    if (existing) return existing;
+    if (
+      existing &&
+      existing.generation === this.reportGeneration &&
+      (!options.fresh || existing.fresh)
+    ) {
+      return existing.promise;
+    }
     const layout = this.currentLayout();
-    const promise = this.buildReport(root, layout).finally(() => {
-      if (this.reportInFlight.get(root) === promise) this.reportInFlight.delete(root);
-    });
-    this.reportInFlight.set(root, promise);
+    const generation = this.reportGeneration;
+    const fresh = options.fresh === true;
+    const promise = this.buildReport(root, layout)
+      .then((report) => {
+        // An invalidate or a newer explicit refresh supersedes this scan;
+        // never let a stale scan repopulate the cache.
+        if (
+          generation === this.reportGeneration &&
+          this.reportInFlight.get(root)?.promise === promise &&
+          this.reportTtlMs > 0
+        ) {
+          this.reportCache.set(root, {
+            report,
+            expiresAt: this.now().getTime() + this.reportTtlMs,
+          });
+        }
+        return report;
+      })
+      .finally(() => {
+        if (this.reportInFlight.get(root)?.promise === promise) this.reportInFlight.delete(root);
+      });
+    this.reportInFlight.set(root, { promise, generation, fresh });
     return promise;
+  }
+
+  /** Drops cached directory scans after settings, lock or storage changes. */
+  invalidateReportCache(): void {
+    this.reportGeneration += 1;
+    this.reportCache.clear();
   }
 
   private async buildReport(root: string, layout: StorageLayoutInfo): Promise<StorageReport> {
@@ -872,6 +935,7 @@ export class StorageService {
       };
     } finally {
       await lock.release();
+      this.invalidateReportCache();
     }
   }
 

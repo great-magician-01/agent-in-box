@@ -7,7 +7,14 @@ import {
 import type { WorkerRecord } from "@agent-in-box/protocol";
 import { nowIso } from "../../persistence/time";
 import { appendMessage, markInputs } from "./messages";
-import { bestEffort, currentTurn, errorMessage, touchWorker } from "./shared";
+import {
+  bestEffort,
+  currentTurn,
+  ensureWorkerTimer,
+  errorMessage,
+  stopWorkerTimerIfIdle,
+  touchWorker,
+} from "./shared";
 import type { ActiveWorker, WorkerGuestConnection, WorkerRuntimeContext } from "./types";
 
 export function attach(
@@ -54,6 +61,7 @@ export function attach(
     );
   });
   ctx.state.active.set(workerId, active);
+  ensureWorkerTimer(ctx);
 }
 
 export function detachActive(ctx: WorkerRuntimeContext, workerId: string): void {
@@ -61,6 +69,7 @@ export function detachActive(ctx: WorkerRuntimeContext, workerId: string): void 
   if (!active) return;
   active.unsubscribe();
   ctx.state.active.delete(workerId);
+  stopWorkerTimerIfIdle(ctx);
 }
 
 export async function handleEvent(
@@ -361,7 +370,10 @@ export async function failWorker(
   const taskId = active.taskId;
   const executionAttempt = active.executionAttempt;
   active.unsubscribe();
-  if (ctx.state.active.get(workerId) === active) ctx.state.active.delete(workerId);
+  if (ctx.state.active.get(workerId) === active) {
+    ctx.state.active.delete(workerId);
+    stopWorkerTimerIfIdle(ctx);
+  }
   await bestEffort(ctx, "close failed Worker session", () =>
     active.connection.close(active.sessionId),
   );

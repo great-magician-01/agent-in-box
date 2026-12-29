@@ -254,7 +254,9 @@ export class BootstrapService implements OnModuleInit, OnModuleDestroy {
       }
 
       await this.update({ stage: "checking_host", status: "running" });
-      const inspection = await this.host.inspect();
+      // A bootstrap retry follows a user's fix (for example enabling WHPX in
+      // firmware), so it must not reuse the TTL-cached host report.
+      const inspection = await this.host.inspect(undefined, { fresh: true });
       if (!inspection.ready) {
         await this.waitForUser(
           "enable_virtualization",

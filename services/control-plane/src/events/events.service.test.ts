@@ -3,7 +3,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { AuthService, SESSION_COOKIE_NAME } from "../auth/auth.service";
 import { OutboxRepository } from "../persistence/repositories/outbox-repository";
@@ -14,6 +14,7 @@ import { EventsService } from "./events.service";
 
 let ctx: TestContext;
 let events: EventsService;
+let outbox: OutboxRepository;
 let server: http.Server;
 let port: number;
 let tasks: TaskService;
@@ -33,7 +34,7 @@ beforeEach(async () => {
   const login = await auth.login({ accessKey: auth.ensureAccessKey() });
   sessionId = login.session.id;
   sessionCookie = `${SESSION_COOKIE_NAME}=${login.token}`;
-  const outbox = new OutboxRepository(ctx.app.db);
+  outbox = new OutboxRepository(ctx.app.db);
   tasks = new TaskService(ctx.app.db, new TaskRepository(ctx.app.db), outbox);
   events = new EventsService(outbox, ctx.app.db, auth);
   events.onModuleInit();
@@ -87,8 +88,8 @@ describe("EventsService", () => {
   it("publishes committed outbox events with versioned context and monotonic IDs", async () => {
     const messages: Array<Record<string, unknown>> = [];
     await connect(undefined, messages);
+    // No manual publishPending(): the Outbox write itself wakes the publisher.
     await createTask("event-task");
-    await events.publishPending();
     await waitFor(() => messages.some((message) => message.topic === "task.created"));
     const event = messages.find((message) => message.topic === "task.created")!;
     expect(event.type).toBe("invalidate");
@@ -113,28 +114,70 @@ describe("EventsService", () => {
     expect((await tasks.board()).tasks).toHaveLength(1);
   });
 
-  it("marks notification.created as published without broadcasting it", async () => {
+  it("broadcasts notification.created for the notification center's targeted subscription", async () => {
     const messages: Array<Record<string, unknown>> = [];
     await connect(undefined, messages);
     await waitFor(() => messages.some((message) => message.type === "ready"));
-    const outbox = new OutboxRepository(ctx.app.db);
-    await outbox.append(
+    const writer = new OutboxRepository(ctx.app.db);
+    await writer.append(
       "notification.created",
-      { notificationId: "notice-1" },
+      { notificationId: "notice-1", kind: "task" },
       new Date().toISOString(),
     );
 
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    await events.publishPending();
+    await waitFor(() => messages.some((message) => message.topic === "notification.created"));
+    const event = messages.find((message) => message.topic === "notification.created")!;
+    expect(event.type).toBe("invalidate");
+    expect(event.payload).toEqual({ notificationId: "notice-1", kind: "task" });
 
-    // The notification center polls; an invalidate here reloaded the whole UI.
-    expect(messages.some((message) => message.topic === "notification.created")).toBe(false);
-    const row = await ctx.app.db
-      .selectFrom("outbox")
-      .select(["published_at"])
-      .where("topic", "=", "notification.created")
-      .executeTakeFirst();
-    expect(row?.published_at).toBeTruthy();
+    const deadline = Date.now() + 3000;
+    let publishedAt: string | null | undefined;
+    while (Date.now() < deadline) {
+      const row = await ctx.app.db
+        .selectFrom("outbox")
+        .select(["published_at"])
+        .where("topic", "=", "notification.created")
+        .executeTakeFirst();
+      publishedAt = row?.published_at;
+      if (publishedAt) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(publishedAt).toBeTruthy();
+  });
+
+  it("runs one trailing pass for a wake that arrives while publishing", async () => {
+    const messages: Array<Record<string, unknown>> = [];
+    await connect(undefined, messages);
+    await waitFor(() => messages.some((message) => message.type === "ready"));
+
+    const original = outbox.listPending.bind(outbox);
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let calls = 0;
+    const spy = vi.spyOn(outbox, "listPending").mockImplementation(async (limit, executor) => {
+      calls += 1;
+      if (calls === 1) {
+        // Snapshot an empty pending set, then hold the pass open while a new
+        // row is appended. The wake must not be dropped by the busy publisher.
+        const empty = await original(limit, executor);
+        await gate;
+        return empty;
+      }
+      return original(limit, executor);
+    });
+    try {
+      const firstPass = events.publishPending();
+      await waitFor(() => calls === 1);
+      await createTask("during-publish");
+      releaseFirst();
+      await firstPass;
+      await waitFor(() => messages.some((message) => message.topic === "task.created"));
+      expect(calls).toBeGreaterThanOrEqual(2);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("closes the event stream when its session is revoked", async () => {

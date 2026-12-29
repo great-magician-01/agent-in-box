@@ -336,7 +336,7 @@ export function Dashboard({
                   host={data.host}
                   settings={data.settings}
                   loadError={data.loadError}
-                  onRefreshHost={data.reload}
+                  onRefreshHost={() => data.reload(true)}
                   busy={data.busy}
                   reserveGb={runtimeSettings.reserveGb}
                   setReserveGb={runtimeSettings.setReserveGb}
@@ -364,7 +364,7 @@ export function Dashboard({
                   storage={data.storage}
                   loadError={data.loadError}
                   busy={data.busy}
-                  onReload={data.reload}
+                  onReload={(fresh) => data.reload(fresh)}
                   chatRetentionDays={storageSettings.chatRetentionDays}
                   setChatRetentionDays={storageSettings.setChatRetentionDays}
                   retentionMessage={storageSettings.retentionMessage}

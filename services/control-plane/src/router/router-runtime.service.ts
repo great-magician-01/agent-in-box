@@ -33,6 +33,7 @@ import { toRouterMessageRecord } from "../persistence/mappers";
 import { OutboxRepository } from "../persistence/repositories/outbox-repository";
 import type { DatabaseSchema } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
+import { PeriodicTask } from "../runtime/periodic-task";
 import { KYSELY } from "../persistence/tokens";
 import { DatabaseService } from "../persistence/database.service";
 import { ModelBrokerService } from "../models/model-broker.service";
@@ -108,7 +109,12 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
   private conversationId: string | null = null;
   private conversationPromise: Promise<string> | null = null;
   private sessionPromise: Promise<ActiveRouter> | null = null;
-  private renewTimer: NodeJS.Timeout | null = null;
+  private readonly renewTask = new PeriodicTask({
+    name: "router.token-renewal",
+    intervalMs: 5 * 60_000,
+    logger: this.logger,
+    task: () => this.renewTokens(),
+  });
   private stopped = false;
   private turnInFlight = false;
 
@@ -170,14 +176,13 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
       })
       .where("status", "=", "idle")
       .execute();
-    this.renewTimer = setInterval(() => void this.renewTokens(), 5 * 60_000);
-    this.renewTimer.unref();
+    this.renewTask.start();
   }
 
   async onModuleDestroy(): Promise<void> {
     this.stopped = true;
     this.turnInFlight = false;
-    if (this.renewTimer) clearInterval(this.renewTimer);
+    this.renewTask.stop();
     const active = this.active;
     this.active = null;
     if (!active) return;

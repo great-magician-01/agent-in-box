@@ -21,7 +21,7 @@ interface DashboardStorageSettingsProps {
   storage: StorageReport | null;
   loadError: string | null;
   busy: boolean;
-  onReload(): Promise<void>;
+  onReload(fresh?: boolean): Promise<void>;
   chatRetentionDays: string;
   setChatRetentionDays(value: string): void;
   retentionMessage: string | null;
@@ -110,7 +110,7 @@ export function DashboardStorageSettings({
                     type="button"
                     className="secondary sm"
                     disabled={busy}
-                    onClick={() => void onReload()}
+                    onClick={() => void onReload(true)}
                   >
                     重新检查
                   </button>

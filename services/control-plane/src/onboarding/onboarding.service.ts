@@ -1,6 +1,6 @@
 import os from "node:os";
 import path from "node:path";
-import { Injectable } from "@nestjs/common";
+import { Injectable, Optional } from "@nestjs/common";
 import type {
   DataRetentionSettings,
   OnboardingCompleteResult,
@@ -11,6 +11,7 @@ import type {
   WorkerLifecyclePolicy,
 } from "@agent-in-box/protocol";
 import { PersistenceError } from "../persistence/errors";
+import { HostInspectionService } from "../host/host-inspection.service";
 import {
   normalizeRetentionSettings,
   type RetentionSettingsState,
@@ -43,7 +44,14 @@ export class OnboardingService {
   constructor(
     private readonly settings: SettingsService,
     private readonly storage: StorageService,
+    @Optional() private readonly host?: HostInspectionService,
   ) {}
+
+  /** Settings and data-root choices change host/disk facts cached for the UI. */
+  private invalidateCachedReports(): void {
+    this.storage.invalidateReportCache();
+    this.host?.invalidate();
+  }
 
   async state(): Promise<OnboardingState> {
     const configuration = this.storage.configurationStatus();
@@ -109,6 +117,7 @@ export class OnboardingService {
       throw error;
     }
 
+    this.invalidateCachedReports();
     const configuration = this.storage.configurationStatus();
     const state = await this.settings.onboardingState({
       dataRoot: moving ? targetRoot : currentRoot,
@@ -154,6 +163,7 @@ export class OnboardingService {
       ...(workerLifecycle ? { workerLifecycle } : {}),
       ...(retention ? { retention } : {}),
     });
+    this.invalidateCachedReports();
 
     return this.state();
   }

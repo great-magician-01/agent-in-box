@@ -5,6 +5,7 @@ import { errorMessage } from "../errorMessage";
 import { useMountedRef } from "../useMountedRef";
 import { withoutKey } from "../vm-manager.policy";
 import { useToast } from "../ui";
+import { usePolling } from "../usePolling";
 import type { DetailTab } from "./types";
 import { userFacingError } from "./vmManagerUtils";
 
@@ -77,12 +78,15 @@ export function useVmManagerSnapshots({
     [mountedRef],
   );
 
+  const snapshotsVisible = detailTab === "snapshots" && selectedVmId !== "";
   useEffect(() => {
-    if (detailTab !== "snapshots" || selectedVmId === "") return;
+    if (!snapshotsVisible) return;
     void loadSnapshots(selectedVmId);
-    const timer = window.setInterval(() => void loadSnapshots(selectedVmId, true, false), 10_000);
-    return () => window.clearInterval(timer);
-  }, [detailTab, selectedVmId, loadSnapshots]);
+  }, [snapshotsVisible, selectedVmId, loadSnapshots]);
+  usePolling(() => loadSnapshots(selectedVmId, true, false), {
+    intervalMs: 10_000,
+    enabled: snapshotsVisible,
+  });
 
   async function createSnapshot(view: VmInstanceView): Promise<void> {
     const id = view.vm.id;

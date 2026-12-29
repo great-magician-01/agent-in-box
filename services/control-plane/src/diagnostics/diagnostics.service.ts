@@ -16,6 +16,7 @@ import { databaseSpace, type DatabaseSpace } from "../persistence/space";
 import { DataRetentionService } from "../persistence/services/data-retention.service";
 import { SettingsService } from "../settings/settings.service";
 import { diskSpace } from "../storage/fs-utils";
+import { periodicTaskSnapshots } from "../runtime/periodic-task";
 import { redactText } from "../security/redaction";
 
 const COUNTED_TABLES = [
@@ -277,6 +278,7 @@ export class DiagnosticsService {
         pendingOutbox,
         unreadNotifications,
       },
+      scheduler: periodicTaskSnapshots(),
       settings: {
         resourcePolicy: settings.resourcePolicy,
         security: settings.security,

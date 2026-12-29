@@ -15,6 +15,7 @@ import {
 } from "../retention";
 import type { DatabaseSchema } from "../schema";
 import { KYSELY } from "../tokens";
+import { PeriodicTask } from "../../runtime/periodic-task";
 
 export interface TaskRetentionResult {
   events: number;
@@ -30,39 +31,22 @@ export interface TaskRetentionResult {
 @Injectable()
 export class TaskRetentionService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(TaskRetentionService.name);
-  private timer: NodeJS.Timeout | null = null;
-  private stopped = false;
+  private readonly retentionTask = new PeriodicTask({
+    name: "tasks.retention",
+    intervalMs: RETENTION_INTERVAL_MS,
+    startDelayMs: RETENTION_START_DELAY_MS,
+    logger: this.logger,
+    task: () => this.runOnce(),
+  });
 
   constructor(@Inject(KYSELY) private readonly db: Kysely<DatabaseSchema>) {}
 
   onModuleInit(): void {
-    this.schedule(RETENTION_START_DELAY_MS);
+    this.retentionTask.start();
   }
 
   onModuleDestroy(): void {
-    this.stopped = true;
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-  }
-
-  private schedule(delay: number): void {
-    if (this.stopped) return;
-    this.timer = setTimeout(() => {
-      void this.runOnce()
-        .catch((error: unknown) => {
-          this.logger.warn(
-            `任务历史保留清理失败：${error instanceof Error ? error.message : String(error)}`,
-          );
-        })
-        .finally(() => {
-          this.timer = null;
-          this.schedule(RETENTION_INTERVAL_MS);
-        });
-    }, delay);
-    // Background maintenance must never keep the control plane process alive.
-    this.timer.unref();
+    this.retentionTask.stop();
   }
 
   /** One bounded pass; exported for tests and for a future manual trigger. */

@@ -33,6 +33,7 @@ import {
 import { api, subscribeTaskEvents } from "./api";
 import { apiErrorMessage } from "./errorMessage";
 import { formatDate } from "./format";
+import { usePolling } from "./usePolling";
 import { Select } from "./Select";
 import {
   ConfirmDialog,
@@ -194,12 +195,10 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
     void reload();
   }, [reload]);
 
-  useEffect(() => subscribeTaskEvents(() => void reload(true)), [reload]);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => void reload(true), 5000);
-    return () => window.clearInterval(timer);
-  }, [reload]);
+  // Polling pauses while the tab is hidden, refreshes once on return, and
+  // coalesces event/in-flight triggers through the shared hook.
+  const { refresh } = usePolling(() => reload(true), { intervalMs: 5000 });
+  useEffect(() => subscribeTaskEvents(() => refresh()), [refresh]);
 
   async function run(action: () => Promise<void>, scope: BotErrorScope): Promise<void> {
     setBusy(true);

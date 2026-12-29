@@ -169,9 +169,15 @@ export interface HostInspectionOptions {
   now?: () => number;
 }
 
+interface InFlightInspection {
+  promise: Promise<HostInspectionReport>;
+  generation: number;
+  fresh: boolean;
+}
+
 @Injectable()
 export class HostInspectionService {
-  private readonly inspectInFlight = new Map<string, Promise<HostInspectionReport>>();
+  private readonly inspectInFlight = new Map<string, InFlightInspection>();
   /** Host probes spawn PowerShell/systeminfo processes, so results are reused briefly. */
   private readonly cache = new Map<string, { report: HostInspectionReport; expiresAt: number }>();
   private readonly ttlMs: number;
@@ -203,22 +209,30 @@ export class HostInspectionService {
       }
     }
     const existing = this.inspectInFlight.get(resolvedDataRoot);
-    if (existing) return existing;
+    if (existing && existing.generation === this.generation && (!options.fresh || existing.fresh)) {
+      return existing.promise;
+    }
     const generation = this.generation;
+    const fresh = options.fresh === true;
     const promise = this.inspectOnce(resolvedDataRoot)
       .then((report) => {
-        // An invalidate() while the probe was running must not repopulate stale data.
-        if (generation === this.generation && this.ttlMs > 0) {
+        // An invalidate() or a newer explicit refresh supersedes this probe;
+        // never let a stale probe repopulate the cache.
+        if (
+          generation === this.generation &&
+          this.inspectInFlight.get(resolvedDataRoot)?.promise === promise &&
+          this.ttlMs > 0
+        ) {
           this.cache.set(resolvedDataRoot, { report, expiresAt: this.now() + this.ttlMs });
         }
         return report;
       })
       .finally(() => {
-        if (this.inspectInFlight.get(resolvedDataRoot) === promise) {
+        if (this.inspectInFlight.get(resolvedDataRoot)?.promise === promise) {
           this.inspectInFlight.delete(resolvedDataRoot);
         }
       });
-    this.inspectInFlight.set(resolvedDataRoot, promise);
+    this.inspectInFlight.set(resolvedDataRoot, { promise, generation, fresh });
     return promise;
   }
 

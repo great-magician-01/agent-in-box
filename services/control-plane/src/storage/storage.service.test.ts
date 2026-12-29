@@ -391,6 +391,71 @@ describe("storage report and cleanup", () => {
     expect(spy).toHaveBeenCalledTimes(2);
   });
 
+  it("starts a fresh scan instead of joining an in-flight one and keeps its report cached", async () => {
+    const fixture = await createFixture({ reportTtlMs: 60_000 });
+    const internal = fixture.service as unknown as {
+      buildReport: (root: string, layout: unknown) => Promise<StorageReport>;
+    };
+    const staleReport = { root: "stale" } as unknown as StorageReport;
+    const freshReport = { root: "fresh" } as unknown as StorageReport;
+    let releaseStale!: (report: StorageReport) => void;
+    let releaseFresh!: (report: StorageReport) => void;
+    const staleGate = new Promise<StorageReport>((resolve) => {
+      releaseStale = resolve;
+    });
+    const freshGate = new Promise<StorageReport>((resolve) => {
+      releaseFresh = resolve;
+    });
+    const spy = vi
+      .spyOn(internal, "buildReport")
+      .mockReturnValueOnce(staleGate)
+      .mockReturnValueOnce(freshGate);
+
+    const stale = fixture.service.getReport();
+    const fresh = fixture.service.getReport({ fresh: true });
+    expect(spy).toHaveBeenCalledTimes(2);
+
+    releaseFresh(freshReport);
+    expect(await fresh).toBe(freshReport);
+    releaseStale(staleReport);
+    expect(await stale).toBe(staleReport);
+    // The older scan must not replace the refreshed cache entry.
+    expect(await fixture.service.getReport()).toBe(freshReport);
+  });
+
+  it("does not join a scan started before the report cache was invalidated", async () => {
+    const fixture = await createFixture({ reportTtlMs: 60_000 });
+    const internal = fixture.service as unknown as {
+      buildReport: (root: string, layout: unknown) => Promise<StorageReport>;
+    };
+    const staleReport = { root: "stale" } as unknown as StorageReport;
+    const currentReport = { root: "current" } as unknown as StorageReport;
+    let releaseStale!: (report: StorageReport) => void;
+    let releaseCurrent!: (report: StorageReport) => void;
+    const staleGate = new Promise<StorageReport>((resolve) => {
+      releaseStale = resolve;
+    });
+    const currentGate = new Promise<StorageReport>((resolve) => {
+      releaseCurrent = resolve;
+    });
+    const spy = vi
+      .spyOn(internal, "buildReport")
+      .mockReturnValueOnce(staleGate)
+      .mockReturnValueOnce(currentGate);
+
+    const stale = fixture.service.getReport();
+    fixture.service.invalidateReportCache();
+    const current = fixture.service.getReport();
+    expect(spy).toHaveBeenCalledTimes(2);
+
+    releaseCurrent(currentReport);
+    expect(await current).toBe(currentReport);
+    releaseStale(staleReport);
+    expect(await stale).toBe(staleReport);
+    // The pre-invalidation scan must not replace the newer cache entry.
+    expect(await fixture.service.getReport()).toBe(currentReport);
+  });
+
   it("reuses the report for the TTL, refreshes on demand and invalidates on changes", async () => {
     let nowMs = Date.parse("2026-11-10T00:00:00.000Z");
     const fixture = await createFixture({

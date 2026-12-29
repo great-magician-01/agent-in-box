@@ -82,6 +82,12 @@ interface LockHandle {
   release(): Promise<void>;
 }
 
+interface InFlightReport {
+  promise: Promise<StorageReport>;
+  generation: number;
+  fresh: boolean;
+}
+
 export interface StorageForceUnlockResult {
   released: boolean;
   previous: StorageLockInfo | null;
@@ -170,7 +176,7 @@ export class StorageService {
   private readonly pid: number;
   private readonly now: () => Date;
   private readonly reportTtlMs: number;
-  private readonly reportInFlight = new Map<string, Promise<StorageReport>>();
+  private readonly reportInFlight = new Map<string, InFlightReport>();
   private readonly reportCache = new Map<string, { report: StorageReport; expiresAt: number }>();
   private reportGeneration = 0;
 
@@ -841,13 +847,25 @@ export class StorageService {
       }
     }
     const existing = this.reportInFlight.get(root);
-    if (existing) return existing;
+    if (
+      existing &&
+      existing.generation === this.reportGeneration &&
+      (!options.fresh || existing.fresh)
+    ) {
+      return existing.promise;
+    }
     const layout = this.currentLayout();
     const generation = this.reportGeneration;
+    const fresh = options.fresh === true;
     const promise = this.buildReport(root, layout)
       .then((report) => {
-        // An invalidate while the scan was running must not cache stale usage.
-        if (generation === this.reportGeneration && this.reportTtlMs > 0) {
+        // An invalidate or a newer explicit refresh supersedes this scan;
+        // never let a stale scan repopulate the cache.
+        if (
+          generation === this.reportGeneration &&
+          this.reportInFlight.get(root)?.promise === promise &&
+          this.reportTtlMs > 0
+        ) {
           this.reportCache.set(root, {
             report,
             expiresAt: this.now().getTime() + this.reportTtlMs,
@@ -856,9 +874,9 @@ export class StorageService {
         return report;
       })
       .finally(() => {
-        if (this.reportInFlight.get(root) === promise) this.reportInFlight.delete(root);
+        if (this.reportInFlight.get(root)?.promise === promise) this.reportInFlight.delete(root);
       });
-    this.reportInFlight.set(root, promise);
+    this.reportInFlight.set(root, { promise, generation, fresh });
     return promise;
   }
 

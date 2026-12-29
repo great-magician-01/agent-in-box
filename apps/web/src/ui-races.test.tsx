@@ -235,6 +235,90 @@ describe("notification refresh", () => {
     const { result } = renderHook(() => useNotificationCenter(null, () => undefined));
     await waitFor(() => expect(result.current.error).toContain("network down"));
   });
+
+  it("retries a failed refresh with bounded backoff and stops once it recovers", async () => {
+    vi.useFakeTimers();
+    try {
+      notifications
+        .mockRejectedValueOnce(new Error("network down"))
+        .mockRejectedValueOnce(new Error("still down"))
+        .mockRejectedValueOnce(new Error("third failure"))
+        .mockResolvedValueOnce({ items: [], unread: 0 });
+      const { useNotificationCenter } = await import("./NotificationCenter");
+      const { result } = renderHook(() => useNotificationCenter(null, () => undefined));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(notifications).toHaveBeenCalledTimes(1);
+      expect(result.current.error).toContain("network down");
+
+      // First retry waits 2 seconds.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_999);
+      });
+      expect(notifications).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(notifications).toHaveBeenCalledTimes(2);
+      expect(result.current.error).toContain("still down");
+
+      // Second retry backs off to 4 seconds.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_999);
+      });
+      expect(notifications).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(notifications).toHaveBeenCalledTimes(3);
+      expect(result.current.error).toContain("third failure");
+
+      // Further retries stay capped at 5 seconds instead of growing unbounded.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_999);
+      });
+      expect(notifications).toHaveBeenCalledTimes(3);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(notifications).toHaveBeenCalledTimes(4);
+      expect(result.current.error).toBeNull();
+      expect(result.current.view).toEqual({ items: [], unread: 0 });
+
+      // Healthy again: no periodic polling resumes.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(notifications).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears the pending retry timer on unmount", async () => {
+    vi.useFakeTimers();
+    try {
+      notifications.mockRejectedValueOnce(new Error("network down"));
+      const { useNotificationCenter } = await import("./NotificationCenter");
+      const { result, unmount } = renderHook(() => useNotificationCenter(null, () => undefined));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(result.current.error).toContain("network down");
+      expect(notifications).toHaveBeenCalledTimes(1);
+
+      unmount();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(notifications).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("Select inside a modal", () => {

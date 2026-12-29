@@ -36,6 +36,8 @@ export interface NotificationCenterState {
 }
 
 const NOTIFIED_STORAGE_KEY = "agent-in-box:notified-notifications";
+const NOTIFICATION_RETRY_INITIAL_MS = 2_000;
+const NOTIFICATION_RETRY_MAX_MS = 5_000;
 
 function readNotified(): Set<string> {
   try {
@@ -68,10 +70,39 @@ export function useNotificationCenter(
   const inFlight = useRef(false);
   const queuedRefresh = useRef(false);
   const initialLoad = useRef(true);
+  const mountedRef = useRef(true);
+  const retryTimerRef = useRef<number | null>(null);
+  const retryDelayRef = useRef(NOTIFICATION_RETRY_INITIAL_MS);
+  const reloadRef = useRef<() => Promise<void>>(async () => undefined);
+
+  const clearRetryTimer = useCallback((): void => {
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleRetry = useCallback((): void => {
+    if (!mountedRef.current || retryTimerRef.current !== null) return;
+    const delay = retryDelayRef.current;
+    retryDelayRef.current = Math.min(NOTIFICATION_RETRY_MAX_MS, delay * 2);
+    retryTimerRef.current = window.setTimeout(() => {
+      retryTimerRef.current = null;
+      void reloadRef.current();
+    }, delay);
+  }, []);
 
   useEffect(() => {
     onOpenRef.current = onOpen;
   }, [onOpen]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearRetryTimer();
+    };
+  }, [clearRetryTimer]);
 
   const reload = useCallback(async (): Promise<void> => {
     if (inFlight.current) {
@@ -95,6 +126,8 @@ export function useNotificationCenter(
           }
           setView(next);
           setError(null);
+          clearRetryTimer();
+          retryDelayRef.current = NOTIFICATION_RETRY_INITIAL_MS;
           if (initialLoad.current) {
             // Do not replay historical unread items as native notifications
             // when the UI starts; only events after this first snapshot alert.
@@ -106,12 +139,17 @@ export function useNotificationCenter(
           }
         } catch (cause) {
           setError(cause instanceof Error ? cause.message : String(cause));
+          scheduleRetry();
         }
       } while (queuedRefresh.current);
     } finally {
       inFlight.current = false;
     }
-  }, [bridge]);
+  }, [bridge, clearRetryTimer, scheduleRetry]);
+
+  useEffect(() => {
+    reloadRef.current = reload;
+  }, [reload]);
 
   // Notification topics are pushed only to this subscription; other pages keep
   // using their own topic filters and reconnect full-sync keeps this fresh.
@@ -132,9 +170,10 @@ export function useNotificationCenter(
         await reload();
       } catch (cause) {
         setError(cause instanceof Error ? cause.message : String(cause));
+        scheduleRetry();
       }
     },
-    [reload],
+    [reload, scheduleRetry],
   );
 
   const dismiss = useCallback(
@@ -144,9 +183,10 @@ export function useNotificationCenter(
         await reload();
       } catch (cause) {
         setError(cause instanceof Error ? cause.message : String(cause));
+        scheduleRetry();
       }
     },
-    [reload],
+    [reload, scheduleRetry],
   );
 
   const markAllRead = useCallback(async (): Promise<void> => {
@@ -155,8 +195,9 @@ export function useNotificationCenter(
       await reload();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
+      scheduleRetry();
     }
-  }, [reload]);
+  }, [reload, scheduleRetry]);
 
   useEffect(() => {
     unreadOnlyRef.current = unreadOnly;

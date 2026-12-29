@@ -54,15 +54,15 @@ export function VmConsole({ session, vmName, onClose, onReconnect }: VmConsolePr
         setState("connected");
         setMessage(
           viewOnly
-            ? "只读观察中。此连接不获取 Execution Lease，也不会向虚拟机发送输入。"
-            : "已连接。鼠标、键盘和剪贴板输入均受当前人工 Lease 保护。",
+            ? "只读观察中。此连接不获取控制租约（Lease），也不会向虚拟机发送输入。"
+            : "已连接。鼠标、键盘和剪贴板输入均受当前人工控制租约（Lease）保护。",
         );
         if (viewOnly || !lease) return;
         heartbeat = window.setInterval(() => {
           void api.heartbeatVmLease(session.vmId, lease.id).catch((error: unknown) => {
             if (releasedRef.current || disposed) return;
             setState("error");
-            setMessage(`人工 Lease 已失效，输入已停止：${consoleError(error)}`);
+            setMessage(`人工控制租约已失效，输入已停止：${consoleError(error)}`);
             rfb.disconnect();
           });
         }, 5_000);
@@ -79,8 +79,8 @@ export function VmConsole({ session, vmName, onClose, onReconnect }: VmConsolePr
               ? "观察画面已断开。"
               : "观察画面异常断开，请重新连接。"
             : event.detail.clean
-              ? "控制台已断开。请重新连接以获取新的 Lease 和一次性票据。"
-              : "控制台异常断开或 Lease 已失效。旧连接不能继续输入，请重新连接。",
+              ? "控制台已断开。请重新连接以获取新的控制租约和一次性票据。"
+              : "控制台异常断开或控制租约已失效。旧连接不能继续输入，请重新连接。",
         );
       });
     }, 0);
@@ -187,7 +187,7 @@ export function VmConsole({ session, vmName, onClose, onReconnect }: VmConsolePr
           )}
           <button type="button" className="secondary sm" onClick={() => void close()}>
             <X aria-hidden="true" />
-            {viewOnly ? "关闭观察" : "关闭并释放 Lease"}
+            {viewOnly ? "关闭观察" : "关闭控制台并交还控制权"}
           </button>
         </div>
       </div>

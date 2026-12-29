@@ -11,12 +11,12 @@ import type {
   WorkerModelApi,
 } from "@agent-in-box/protocol";
 import { Cpu, Eye, EyeOff, KeyRound, Pencil, Plus, Sparkles, Trash2, X } from "lucide-react";
-import { api } from "./api";
+import { api, ApiRequestError } from "./api";
 import { credentialStatus } from "./desktop";
 import { formatDate } from "./format";
 import { Select } from "./Select";
 import { CUSTOM_PRESET_ID, PROVIDER_PRESETS } from "./provider-presets";
-import { ConfirmDialog, EmptyState, ErrorState, LoadingState, MoreMenu } from "./ui";
+import { ConfirmDialog, EmptyState, ErrorState, LoadingState, MoreMenu, useToast } from "./ui";
 
 interface ModelSettingsProps {
   bridge: DesktopBridge | null;
@@ -62,8 +62,15 @@ function draftFromProvider(provider: ModelProviderView): ProviderDraft {
   };
 }
 
-function selectionFrom(providerId: string, model: string): ModelSelection | null {
-  return providerId && model ? { providerId, model } : null;
+function selectionFrom(
+  providerId: string,
+  model: string,
+  providers: readonly ModelProviderView[],
+): ModelSelection | null {
+  if (!providerId || !model) return null;
+  const provider = providers.find((candidate) => candidate.id === providerId);
+  if (!provider?.models.some((candidate) => candidate.id === model)) return null;
+  return { providerId, model };
 }
 
 export function ModelSettings({
@@ -87,8 +94,12 @@ export function ModelSettings({
   const [confirmReplaceCredential, setConfirmReplaceCredential] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [providerError, setProviderError] = useState<string | null>(null);
+  const [selectionError, setSelectionError] = useState<string | null>(null);
+  const [credentialError, setCredentialError] = useState<string | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
+  const toast = useToast();
 
   const applyConfiguration = useCallback((next: ModelConfigurationView): void => {
     setConfiguration(next);
@@ -115,9 +126,9 @@ export function ModelSettings({
           ? current
           : (next.providers[0]?.id ?? ""),
       );
-      setError(null);
+      setLoadError(null);
     } catch (cause) {
-      setError(errorMessage(cause));
+      setLoadError(errorMessage(cause));
     } finally {
       setLoading(false);
     }
@@ -168,21 +179,18 @@ export function ModelSettings({
     setDraft(draftFromProvider(provider));
     setCredentialTarget(provider.id);
     setEditorOpen(true);
-    setMessage(null);
-    setError(null);
+    setProviderError(null);
   }
 
   function openNewProvider(): void {
     setDraft(emptyDraft());
     setEditorOpen(true);
-    setMessage(null);
-    setError(null);
+    setProviderError(null);
   }
 
   async function saveProvider(): Promise<void> {
+    setProviderError(null);
     setBusy(true);
-    setError(null);
-    setMessage(null);
     try {
       const models = draft.models
         .map((model) => ({
@@ -208,13 +216,13 @@ export function ModelSettings({
         models,
         enabled: draft.enabled,
       });
-      setMessage(`服务商 ${savedId} 已保存`);
+      toast.success(`服务商 ${savedId} 已保存`);
       setCredentialTarget(savedId);
       setEditorOpen(false);
       await load();
       onChanged?.();
     } catch (cause) {
-      setError(errorMessage(cause));
+      setProviderError(errorMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -238,10 +246,11 @@ export function ModelSettings({
     return providerId;
   }
 
-  async function persistCredential(providerId: string): Promise<void> {
+  async function persistCredential(providerId: string, inDialog = false): Promise<void> {
     if (!bridge) return;
     setBusy(true);
-    setError(null);
+    if (inDialog) setConfirmError(null);
+    else setCredentialError(null);
     try {
       const next = await bridge.credentials.save({
         kind: "model",
@@ -251,34 +260,42 @@ export function ModelSettings({
       setCredentials(next);
       setSecret("");
       setSecretVisible(false);
-      setMessage(`已保存 ${providerId} 的长期密钥到系统安全存储`);
+      if (inDialog) {
+        setConfirmReplaceCredential(false);
+        setConfirmError(null);
+      }
+      toast.success(`已保存 ${providerId} 的长期密钥到系统安全存储`);
     } catch (cause) {
-      setError(errorMessage(cause));
+      const message = errorMessage(cause);
+      if (inDialog) setConfirmError(message);
+      else setCredentialError(message);
     } finally {
       setBusy(false);
     }
   }
 
   async function saveCredential(): Promise<void> {
+    setCredentialError(null);
     if (!bridge) {
-      setError("浏览器模式不能保存长期模型密钥，请使用桌面应用");
+      setCredentialError("浏览器模式不能保存长期模型密钥，请在桌面应用中配置");
       return;
     }
     const targetId = credentialTarget.trim();
     if (!targetId) {
-      setError("请先选择一个服务商，或先保存服务商配置");
+      setCredentialError("请先选择一个服务商，或先保存服务商配置");
       return;
     }
     const providerId = credentialIdFor(targetId);
     if (!/^[a-z0-9][a-z0-9_-]{0,39}$/.test(providerId)) {
-      setError("凭据 Provider 标识必须是小写字母、数字、下划线或短横线");
+      setCredentialError("凭据 Provider 标识必须是小写字母、数字、下划线或短横线");
       return;
     }
     if (!secret.trim()) {
-      setError("请输入 API Key");
+      setCredentialError("请输入 API Key");
       return;
     }
     if (credentialIds.has(providerId)) {
+      setConfirmError(null);
       setConfirmReplaceCredential(true);
       return;
     }
@@ -288,69 +305,91 @@ export function ModelSettings({
   async function removeCredential(providerId: string): Promise<void> {
     if (!bridge) return;
     setBusy(true);
-    setError(null);
+    setConfirmError(null);
     try {
       setCredentials(await bridge.credentials.remove("model", providerId));
       setCredentialToRemove(null);
-      setMessage(`已删除 ${providerId} 的长期密钥`);
+      toast.success(`已删除 ${providerId} 的长期密钥`);
     } catch (cause) {
-      setError(errorMessage(cause));
+      setConfirmError(errorMessage(cause));
     } finally {
       setBusy(false);
     }
   }
 
   async function saveSelection(applyRouter: boolean): Promise<void> {
+    setSelectionError(null);
+    if (!workerProvider || !workerModel) {
+      setSelectionError("请选择 Worker 默认 Provider 和模型");
+      return;
+    }
+    const worker = selectionFrom(workerProvider, workerModel, providers);
+    if (!worker) {
+      setSelectionError("请选择该服务商下的模型");
+      return;
+    }
+    const router = selectionFrom(routerProvider, routerModel, providers);
+    if (applyRouter) {
+      if (!routerProvider || !routerModel) {
+        setSelectionError("请选择 Router Provider 和模型");
+        return;
+      }
+      if (!router) {
+        setSelectionError("请选择该服务商下的模型");
+        return;
+      }
+    } else if (!configuration?.routerLockedByEnv && (routerProvider || routerModel) && !router) {
+      setSelectionError("请选择该服务商下的模型");
+      return;
+    }
     setBusy(true);
-    setError(null);
-    setMessage(null);
     try {
-      const worker = selectionFrom(workerProvider, workerModel);
-      const router = selectionFrom(routerProvider, routerModel);
-      if (!worker) throw new Error("请选择 Worker 默认 Provider 和模型");
-      if (applyRouter) {
-        if (!router) throw new Error("请选择 Router Provider 和模型");
+      if (applyRouter && router) {
         await api.routerConfigure(router);
       }
       const body: ModelConfigurationUpdate = { worker };
       if (!configuration?.routerLockedByEnv) body.router = router;
       const next = await api.updateModelConfiguration(body);
       applyConfiguration(next);
-      setMessage(
-        applyRouter
-          ? "Worker 默认与 Router 模型已保存；Router 空闲时会使用新模型启动会话"
-          : "Worker 默认模型已保存",
+      toast.success(
+        applyRouter ? "Worker 默认与 Router 模型已保存" : "Worker 默认模型已保存",
+        applyRouter ? { description: "Router 空闲时会使用新模型启动会话。" } : undefined,
       );
       onChanged?.();
     } catch (cause) {
-      setError(errorMessage(cause));
+      setSelectionError(errorMessage(cause));
     } finally {
       setBusy(false);
     }
   }
 
   async function validateSelected(): Promise<void> {
-    const selected = selectionFrom(workerProvider, workerModel);
+    setSelectionError(null);
+    if (!workerProvider || !workerModel) {
+      setSelectionError("请选择要验证的 Worker Provider 和模型");
+      return;
+    }
+    const selected = selectionFrom(workerProvider, workerModel, providers);
     if (!selected) {
-      setError("请选择要验证的 Worker Provider 和模型");
+      setSelectionError("请选择该服务商下的模型");
       return;
     }
     setBusy(true);
-    setError(null);
-    setMessage(null);
     try {
       const result = await api.validateModel(selected);
       if (!result.ok) {
-        setError(result.error?.message ?? "模型验证失败");
-      } else {
-        setMessage(
-          `模型验证通过（${result.latencyMs ?? 0} ms）${
-            result.supportsImage ? "，支持虚拟机图片输入" : "；该模型仅适合文本对话"
-          }`,
+        setSelectionError(
+          result.error?.message ?? "模型验证失败，请检查服务商配置与 API Key 后重试",
         );
+      } else {
+        toast.success("模型验证通过", {
+          description: `响应 ${result.latencyMs ?? 0} ms · ${
+            result.supportsImage ? "支持虚拟机图片输入" : "仅适合文本对话"
+          }`,
+        });
       }
     } catch (cause) {
-      setError(errorMessage(cause));
+      setSelectionError(errorMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -362,6 +401,18 @@ export function ModelSettings({
 
   function modelsFor(providerId: string): ModelDefinition[] {
     return providerOptions().find((provider) => provider.id === providerId)?.models ?? [];
+  }
+
+  function changeWorkerProvider(providerId: string): void {
+    setWorkerProvider(providerId);
+    setWorkerModel(modelsFor(providerId)[0]?.id ?? "");
+    setSelectionError(null);
+  }
+
+  function changeRouterProvider(providerId: string): void {
+    setRouterProvider(providerId);
+    setRouterModel(modelsFor(providerId)[0]?.id ?? "");
+    setSelectionError(null);
   }
 
   const selectedProvider = providers.find((provider) => provider.id === draft.id);
@@ -380,10 +431,10 @@ export function ModelSettings({
   if (!configuration) {
     return (
       <div className="stack lg model-settings">
-        {error ? (
+        {loadError ? (
           <ErrorState
             title="模型配置没有加载出来"
-            message={error}
+            message={loadError}
             onRetry={() => {
               setLoading(true);
               void load();
@@ -416,16 +467,16 @@ export function ModelSettings({
 
   return (
     <div className="stack lg model-settings">
-      {error && (
+      {loadError && (
         <ErrorState
-          message={error}
+          title="模型配置没有刷新完成"
+          message={loadError}
           onRetry={() => {
             setLoading(true);
             void load();
           }}
         />
       )}
-      {message && <div className="notice ok">{message}</div>}
 
       <section className="card">
         <div className="card-h">
@@ -505,6 +556,7 @@ export function ModelSettings({
             </button>
           </div>
           <div className="card-b">
+            {providerError && <ErrorState title="服务商没有保存" message={providerError} />}
             {!selectedProvider && (
               <label className="field">
                 <span>从预设创建（仍可修改）</span>
@@ -688,7 +740,7 @@ export function ModelSettings({
               <Select
                 value={workerProvider}
                 aria-label="Worker 默认服务商"
-                onChange={(event) => setWorkerProvider(event.target.value)}
+                onChange={(event) => changeWorkerProvider(event.target.value)}
               >
                 <option value="">选择服务商</option>
                 {providerOptions().map((provider) => (
@@ -700,7 +752,10 @@ export function ModelSettings({
               <Select
                 value={workerModel}
                 aria-label="Worker 默认模型"
-                onChange={(event) => setWorkerModel(event.target.value)}
+                onChange={(event) => {
+                  setWorkerModel(event.target.value);
+                  setSelectionError(null);
+                }}
               >
                 <option value="">选择模型</option>
                 {modelsFor(workerProvider).map((model) => (
@@ -725,7 +780,7 @@ export function ModelSettings({
                 value={routerProvider}
                 aria-label="Router 服务商"
                 disabled={routerLocked}
-                onChange={(event) => setRouterProvider(event.target.value)}
+                onChange={(event) => changeRouterProvider(event.target.value)}
               >
                 <option value="">选择服务商</option>
                 {providerOptions().map((provider) => (
@@ -738,7 +793,10 @@ export function ModelSettings({
                 value={routerModel}
                 aria-label="Router 模型"
                 disabled={routerLocked}
-                onChange={(event) => setRouterModel(event.target.value)}
+                onChange={(event) => {
+                  setRouterModel(event.target.value);
+                  setSelectionError(null);
+                }}
               >
                 <option value="">选择模型</option>
                 {modelsFor(routerProvider).map((model) => (
@@ -749,6 +807,7 @@ export function ModelSettings({
               </Select>
             </div>
           </div>
+          {selectionError && <ErrorState title="默认模型设置没有完成" message={selectionError} />}
           <div className="sp-actions sp-block-actions">
             <button
               type="button"
@@ -805,6 +864,7 @@ export function ModelSettings({
             </div>
           ) : (
             <>
+              {credentialError && <ErrorState title="密钥操作没有完成" message={credentialError} />}
               <div className="row">
                 <div className="row-main">
                   <strong>保存 API Key</strong>
@@ -889,7 +949,10 @@ export function ModelSettings({
                             description: "删除后需要重新输入",
                             icon: Trash2,
                             danger: true,
-                            onSelect: () => setCredentialToRemove(item.providerId),
+                            onSelect: () => {
+                              setConfirmError(null);
+                              setCredentialToRemove(item.providerId);
+                            },
                           },
                         ]}
                       />
@@ -913,10 +976,14 @@ export function ModelSettings({
         confirmLabel="删除密钥"
         danger
         busy={busy}
+        error={confirmError}
         onConfirm={() => {
           if (credentialToRemove) void removeCredential(credentialToRemove);
         }}
-        onCancel={() => setCredentialToRemove(null)}
+        onCancel={() => {
+          setCredentialToRemove(null);
+          setConfirmError(null);
+        }}
       />
 
       <ConfirmDialog
@@ -926,12 +993,15 @@ export function ModelSettings({
         confirmLabel="替换密钥"
         danger
         busy={busy}
+        error={confirmError}
         onConfirm={() => {
           const targetId = credentialTarget.trim();
-          setConfirmReplaceCredential(false);
-          if (targetId) void persistCredential(credentialIdFor(targetId));
+          if (targetId) void persistCredential(credentialIdFor(targetId), true);
         }}
-        onCancel={() => setConfirmReplaceCredential(false)}
+        onCancel={() => {
+          setConfirmReplaceCredential(false);
+          setConfirmError(null);
+        }}
       />
     </div>
   );
@@ -944,5 +1014,7 @@ function fallbackSelection(providers: ModelProviderView[]): ModelSelection | nul
 }
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  if (error instanceof ApiRequestError) return error.message;
+  if (error instanceof Error && /[\u4e00-\u9fff]/.test(error.message)) return error.message;
+  return "操作没有完成，请检查网络连接或控制平面状态后重试";
 }

@@ -20,6 +20,7 @@ import { OnboardingWizard } from "./OnboardingWizard";
 import { BootstrapMonitor } from "./BootstrapMonitor";
 import { WorkspaceSidebar } from "./WorkspaceSidebar";
 import type { ObserverTab } from "./ObserverSidebar";
+import { ToastProvider } from "./ui";
 import { useMediaQuery } from "./useMediaQuery";
 import {
   DEFAULT_ROUTE,
@@ -213,13 +214,15 @@ export function App(): React.JSX.Element {
   }
 
   return (
-    <AuthenticatedApp
-      bridge={bridge}
-      desktopStatus={desktopStatus}
-      desktopError={desktopError}
-      authInfo={auth.info}
-      onLogout={(info) => publishAuth(info, true)}
-    />
+    <ToastProvider>
+      <AuthenticatedApp
+        bridge={bridge}
+        desktopStatus={desktopStatus}
+        desktopError={desktopError}
+        authInfo={auth.info}
+        onLogout={(info) => publishAuth(info, true)}
+      />
+    </ToastProvider>
   );
 }
 

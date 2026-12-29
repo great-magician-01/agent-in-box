@@ -69,12 +69,7 @@ body .vm-page .vm-resbar {
   flex: none;
 }
 
-/* ---------- 全局反馈 / 快捷创建 / 服务提示 ---------- */
-body .vm-page .vm-feedback {
-  margin: 0;
-  flex: none;
-}
-
+/* ---------- 快捷创建 / 服务提示 ---------- */
 body .vm-page .vm-quick,
 body .vm-page .vm-supervisor {
   margin: 0;
@@ -180,6 +175,28 @@ body .vm-page .vm-tech code {
 
 body .vm-page .vm-list-error .state-error {
   padding: 12px 14px;
+}
+
+.vm-snap-error {
+  display: grid;
+  gap: 8px;
+}
+
+body .vm-page .vm-snap-error .state-error {
+  padding: 12px 14px;
+}
+
+.vm-runtime .vm-op-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: 1 0 100%;
+  min-width: 0;
+}
+
+.vm-runtime .vm-op-error button {
+  flex: none;
 }
 
 .vm-item {

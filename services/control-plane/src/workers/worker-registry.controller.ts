@@ -36,11 +36,13 @@ export class WorkerRegistryController {
     @Query("projectId") projectId?: string,
     @Query("query") query?: string,
     @Query("limit") limit?: string,
+    @Query("offset") offset?: string,
   ): Promise<WorkerArchiveSearchResult> {
     return this.registry.searchArchives({
       ...(projectId?.trim() ? { projectId: projectId.trim() } : {}),
       ...(query?.trim() ? { query: query.trim() } : {}),
       limit: parseLimit(limit, 25),
+      offset: parseLimit(offset, 0),
     });
   }
 

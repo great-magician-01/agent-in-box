@@ -92,20 +92,6 @@ body .archive-roster .roster-chip .r-badge {
   font-weight: 600;
 }
 
-/* ---------- 恢复成功提示 ---------- */
-body .archive-restore-note {
-  position: relative;
-  margin-bottom: 0;
-  padding-right: 48px;
-}
-
-body .archive-restore-note .archive-note-close {
-  position: absolute;
-  top: 7px;
-  right: 7px;
-  color: currentColor;
-}
-
 /* ---------- 左列：搜索与列表 ---------- */
 body .archive-browser {
   gap: 10px;
@@ -168,6 +154,15 @@ body .archive-results {
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+body .archive-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 12px 2px 4px;
 }
 
 body .arch-item {

@@ -2083,6 +2083,8 @@ export interface WorkerArchiveRecord {
 
 export interface WorkerArchiveSearchResult {
   items: WorkerArchiveRecord[];
+  /** Archives matching the query, ignoring limit and offset. */
+  total: number;
   query: string;
   projectId: Id | null;
   searchedAt: IsoTimestamp;

@@ -286,6 +286,10 @@ body .onb-step {
   align-content: start;
 }
 
+body .onb .notice {
+  margin-bottom: 0;
+}
+
 body .onb-step > p.onb-sub {
   margin: -8px 0 0;
   color: var(--muted);

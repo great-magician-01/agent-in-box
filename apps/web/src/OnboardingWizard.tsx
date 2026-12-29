@@ -206,13 +206,12 @@ export function OnboardingWizard({
     }
   }
 
-  async function submit(): Promise<void> {
+  async function finishOnboarding(
+    preferredModelProvider: string | null,
+    credentialsConfigured: boolean,
+  ): Promise<void> {
     if (!storage?.ok) {
       setError("请先确认保存目录可用");
-      return;
-    }
-    if (!validation?.ok) {
-      setError("请先完成模型验证");
       return;
     }
     setSubmitting(true);
@@ -226,8 +225,8 @@ export function OnboardingWizard({
         },
         security: initialState.security,
         displayName: initialState.localUser?.displayName ?? "本机管理员",
-        preferredModelProvider: validation.providerId,
-        credentialsConfigured: true,
+        preferredModelProvider,
+        credentialsConfigured,
       });
       window.localStorage.setItem("agent-in-box:bootstrap-autostart", "1");
       if (!result.restartRequired) {
@@ -242,10 +241,29 @@ export function OnboardingWizard({
     }
   }
 
+  async function skipModelSetup(): Promise<void> {
+    // Browser mode cannot persist a credential: finish onboarding without a
+    // model so the user can configure it in the desktop app later.
+    await finishOnboarding(null, false);
+  }
+
+  async function submit(): Promise<void> {
+    const verified = validation;
+    if (!verified?.ok) {
+      setError("请先完成模型验证");
+      return;
+    }
+    await finishOnboarding(verified.providerId, true);
+  }
+
   function handlePrimary(): void {
     if (step === "storage") {
       setError(null);
       setStep("model");
+      return;
+    }
+    if (!bridge) {
+      void skipModelSetup();
       return;
     }
     // One primary action: validate first, then complete with the same click path.
@@ -266,9 +284,11 @@ export function OnboardingWizard({
         ? "正在连接并验证…"
         : submitting
           ? "正在保存并启动…"
-          : validation?.ok
-            ? "完成，开始自动准备"
-            : "验证并完成";
+          : !bridge
+            ? "跳过，稍后在桌面应用中配置"
+            : validation?.ok
+              ? "完成，开始自动准备"
+              : "验证并完成";
 
   return (
     <div className="onb">
@@ -390,6 +410,17 @@ export function OnboardingWizard({
                 </p>
               ))}
               {storageBusy && !storage && <LoadingState label="正在检查保存目录…" />}
+              {error && <ErrorState message={error} />}
+            </div>
+          ) : bridge === null ? (
+            <div className="onb-step">
+              <h1>连接你的 AI 模型</h1>
+              <div className="notice info" role="status">
+                <strong>浏览器无法保存密钥；请在桌面应用中完成模型配置。</strong>
+                <span>
+                  现在可以跳过这一步，先完成保存目录设置并开始准备虚拟机；之后在桌面应用中配置模型即可开始对话。
+                </span>
+              </div>
               {error && <ErrorState message={error} />}
             </div>
           ) : (

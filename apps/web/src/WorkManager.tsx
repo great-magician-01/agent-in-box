@@ -48,6 +48,9 @@ export function WorkManager({
   const [revision, setRevision] = useState(0);
   const [projectVersion, setProjectVersion] = useState(0);
   const [taskVersion, setTaskVersion] = useState(0);
+  const [detailTick, setDetailTick] = useState(0);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const [taskDetailError, setTaskDetailError] = useState<string | null>(null);
   const [focusedConversationId, setFocusedConversationId] = useState<string | null>(null);
   const [focusedWorkerId, setFocusedWorkerId] = useState<string | null>(null);
   const [projectTab, setProjectTab] = useState<ProjectTab>("overview");
@@ -56,6 +59,7 @@ export function WorkManager({
   const projectSignatureRef = useRef<string | null>(null);
   const taskSignatureRef = useRef<string | null>(null);
   const handledWorkerFocusRef = useRef<string | null>(null);
+  const pendingProjectScrollRef = useRef(false);
   const inFlightRef = useRef(false);
   const queuedRefreshRef = useRef(false);
 
@@ -106,7 +110,7 @@ export function WorkManager({
           }
           setError(null);
         } catch (cause) {
-          setError(errorMessage(cause));
+          setError(errorMessage(cause, "无法读取任务看板，请检查控制平面连接后重试。"));
         }
       } while (queuedRefreshRef.current);
     } finally {
@@ -158,7 +162,10 @@ export function WorkManager({
         if (active) setProjectDetail(detail);
       })
       .catch((cause: unknown) => {
-        if (active) setError(errorMessage(cause));
+        if (active) {
+          pendingProjectScrollRef.current = false;
+          setError(errorMessage(cause, "无法读取项目详情，请稍后重试。"));
+        }
       });
     return () => {
       active = false;
@@ -168,21 +175,28 @@ export function WorkManager({
   useEffect(() => {
     if (!selectedTaskId) {
       setTaskDetail(null);
+      setTaskDetailError(null);
       return;
     }
     let active = true;
+    setTaskDetailError(null);
     void api
       .taskDetail(selectedTaskId, { eventLimit: 200 })
       .then((detail) => {
-        if (active) setTaskDetail(detail);
+        if (active) {
+          setTaskDetail(detail);
+          setTaskDetailError(null);
+        }
       })
       .catch((cause: unknown) => {
-        if (active) setError(errorMessage(cause));
+        if (active) {
+          setTaskDetailError(errorMessage(cause, "无法读取任务详情，请稍后重试。"));
+        }
       });
     return () => {
       active = false;
     };
-  }, [selectedTaskId, taskVersion]);
+  }, [selectedTaskId, taskVersion, detailTick]);
 
   const selectProject = useCallback((projectId: string) => {
     const changed = selectedProjectRef.current !== projectId;
@@ -199,29 +213,52 @@ export function WorkManager({
     [selectProject, onProjectSelected],
   );
 
+  // 从任务页跳转到项目页：先路由到目标项目，等项目详情到位后再定位到详情区。
+  const openProject = useCallback(
+    (projectId: string) => {
+      pendingProjectScrollRef.current = true;
+      setProjectTab("overview");
+      selectProjectDetail(projectId);
+    },
+    [selectProjectDetail],
+  );
+
+  const retryTaskDetail = useCallback(() => {
+    setTaskDetailError(null);
+    setDetailTick((value) => value + 1);
+  }, []);
+
+  const refreshNow = useCallback(() => {
+    setRefreshTick((value) => value + 1);
+    setDetailTick((value) => value + 1);
+    void load(true);
+  }, [load]);
+
   const selectedDetail = projectDetail?.project.id === selectedProjectId ? projectDetail : null;
 
-  // Opening a conversation or a Worker switches the project detail to the
-  // tab that owns it before scrolling, so the anchor always exists.
   useEffect(() => {
-    if (view !== "projects" || !selectedDetail || !focusedConversationId) return;
-    if (projectTab !== "sessions") {
-      setProjectTab("sessions");
-      return;
-    }
+    if (view !== "projects" || !selectedDetail || !pendingProjectScrollRef.current) return;
+    pendingProjectScrollRef.current = false;
     document
-      .getElementById("conversation-" + focusedConversationId)
-      ?.scrollIntoView({ behavior: "smooth", block: "center" });
-    setFocusedConversationId(null);
-  }, [view, selectedDetail, focusedConversationId, projectTab]);
+      .getElementById("project-detail")
+      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, [view, selectedDetail]);
 
-  const openConversation = useCallback((projectId: string, conversationId: string) => {
-    const changed = selectedProjectRef.current !== projectId;
-    selectedProjectRef.current = projectId;
-    setSelectedProjectId(projectId);
-    if (changed) setProjectDetail(null);
-    setFocusedConversationId(conversationId);
-  }, []);
+  // Opening a conversation jumps straight into its Worker chat in ProjectManager;
+  // ProjectManager switches to the sessions tab and consumes focusConversationId.
+  const openConversation = useCallback(
+    (projectId: string, conversationId: string) => {
+      const changed = selectedProjectRef.current !== projectId;
+      selectedProjectRef.current = projectId;
+      setSelectedProjectId(projectId);
+      if (changed) setProjectDetail(null);
+      setProjectTab("sessions");
+      setFocusedConversationId(conversationId);
+      // 任务页与项目页共用同一个 WorkManager：切换路由后定位 effect 才会生效。
+      onProjectSelected(projectId);
+    },
+    [onProjectSelected],
+  );
 
   const openWorker = useCallback(
     (projectId: string, workerId: string) => {
@@ -240,6 +277,7 @@ export function WorkManager({
   );
 
   const clearWorkerFocus = useCallback(() => setFocusedWorkerId(null), []);
+  const clearConversationFocus = useCallback(() => setFocusedConversationId(null), []);
 
   useEffect(() => {
     if (view !== "projects" || !focusedWorkerId || !selectedDetail) return;
@@ -270,33 +308,41 @@ export function WorkManager({
   const streamNotice =
     streamState !== "live" ? (
       <p className="muted small work-stream" aria-live="polite">
-        正在更新连接…
+        <span>连接中断，正在重连…</span>{" "}
+        <button type="button" className="link-button" onClick={refreshNow}>
+          刷新
+        </button>
       </p>
     ) : null;
 
   return (
     <div className="work-manager">
       {showStreamChrome ? streamNotice : null}
-      {showStreamChrome && error ? (
+      {showStreamChrome && error && !(view === "tasks" && board === null) ? (
         <div className="notice work-error" role="alert">
           {error}
         </div>
       ) : null}
       {view === "archive" ? (
-        <WorkerRegistryPanel revision={revision} onChanged={() => load(true)} />
+        <WorkerRegistryPanel revision={revision + refreshTick} onChanged={() => load(true)} />
       ) : view === "tasks" ? (
         <TaskBoard
           board={board}
+          boardError={error}
           selectedProject={selectedDetail}
           taskDetail={taskDetail}
+          taskDetailError={taskDetailError}
           selectedTaskId={selectedTaskId}
-          revision={taskVersion}
+          revision={taskVersion + refreshTick}
           onSelectTask={selectTask}
           onSelectProject={selectProject}
+          onOpenProject={openProject}
           onOpenConversation={openConversation}
           onOpenWorker={openWorker}
           {...(onOpenVmConsole ? { onOpenVmConsole } : {})}
           onChanged={() => load(true)}
+          onRetryBoard={() => void load(true)}
+          onRetryTaskDetail={retryTaskDetail}
         />
       ) : (
         <ProjectManager
@@ -318,12 +364,15 @@ export function WorkManager({
           {...(onOpenVmConsole ? { onOpenVmConsole } : {})}
           onWorkerFocusApplied={clearWorkerFocus}
           focusWorkerId={focusedWorkerId}
+          focusConversationId={focusedConversationId}
+          onConversationFocusApplied={clearConversationFocus}
         />
       )}
     </div>
   );
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+function errorMessage(error: unknown, fallback = "操作没有完成，请稍后重试。"): string {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return /[\u3400-\u9fff]/.test(message) ? message : fallback;
 }

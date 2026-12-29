@@ -4,11 +4,21 @@ import type { InboxFileRecord } from "@agent-in-box/protocol";
 import { Download, FileText, Inbox, Trash2, UploadCloud } from "lucide-react";
 import { api } from "./api";
 import { formatBytes, formatDate } from "./format";
-import { ConfirmDialog, EmptyState, ErrorState, LoadingState, MoreMenu } from "./ui";
+import { ConfirmDialog, EmptyState, ErrorState, LoadingState, MoreMenu, useToast } from "./ui";
 
 interface FileInboxPanelProps {
   projectId: string | null;
   revision?: number;
+}
+
+interface UploadFailure {
+  file: File;
+  reason: string;
+}
+
+interface UploadResult {
+  succeeded: number;
+  failures: UploadFailure[];
 }
 
 export function InboxDownloadLink({ file }: { file: InboxFileRecord }): React.JSX.Element {
@@ -29,17 +39,25 @@ export function FileInboxPanel({
   revision = 0,
 }: FileInboxPanelProps): React.JSX.Element {
   const [files, setFiles] = useState<InboxFileRecord[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [removeError, setRemoveError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [dragging, setDragging] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<{
+    current: number;
+    total: number;
+  } | null>(null);
+  const [cancellingUpload, setCancellingUpload] = useState(false);
+  const [uploadResult, setUploadResult] = useState<UploadResult | null>(null);
   const [pendingRemove, setPendingRemove] = useState<InboxFileRecord | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const uploadControllerRef = useRef<AbortController | null>(null);
   const dragDepth = useRef(0);
   const projectEpoch = useRef(0);
   const loadRequest = useRef(0);
   const operationEpoch = useRef(0);
+  const toast = useToast();
 
   const load = useCallback(async (): Promise<void> => {
     const targetProjectId = projectId;
@@ -49,10 +67,10 @@ export function FileInboxPanel({
       const result = await api.inbox(targetProjectId);
       if (projectEpoch.current !== epoch || loadRequest.current !== request) return;
       setFiles(result.items);
-      setError(null);
+      setLoadError(null);
     } catch (cause) {
       if (projectEpoch.current !== epoch || loadRequest.current !== request) return;
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setLoadError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       if (projectEpoch.current === epoch && loadRequest.current === request) {
         setLoading(false);
@@ -67,14 +85,19 @@ export function FileInboxPanel({
     dragDepth.current = 0;
     // Never render the previous project's files or action state under a new ID.
     setFiles([]);
-    setError(null);
+    setLoadError(null);
+    setRemoveError(null);
     setBusy(false);
     setLoading(true);
     setDragging(false);
-    setMessage(null);
+    setUploadProgress(null);
+    setCancellingUpload(false);
+    setUploadResult(null);
     setPendingRemove(null);
     if (inputRef.current) inputRef.current.value = "";
     return () => {
+      uploadControllerRef.current?.abort();
+      uploadControllerRef.current = null;
       if (projectEpoch.current !== epoch) return;
       projectEpoch.current += 1;
       operationEpoch.current += 1;
@@ -86,40 +109,94 @@ export function FileInboxPanel({
     void load();
   }, [load, revision]);
 
-  async function upload(list: FileList | File[]): Promise<void> {
-    const selected = [...list];
+  function cancelUpload(): void {
+    if (!uploadControllerRef.current || cancellingUpload) return;
+    setCancellingUpload(true);
+    uploadControllerRef.current.abort();
+  }
+
+  async function upload(input: FileList | File[]): Promise<void> {
+    const selected = [...input];
     if (selected.length === 0 || busy) return;
+    const targetProjectId = projectId;
+    const epoch = projectEpoch.current;
+    const operation = ++operationEpoch.current;
+    const controller = new AbortController();
+    uploadControllerRef.current = controller;
     setBusy(true);
-    setError(null);
-    setMessage(null);
-    let uploaded = 0;
+    setCancellingUpload(false);
+    setUploadResult(null);
+    setRemoveError(null);
+    let succeeded = 0;
+    let cancelled = false;
+    const failures: UploadFailure[] = [];
+    const total = selected.length;
+    const isCurrent = (): boolean =>
+      projectEpoch.current === epoch && operationEpoch.current === operation;
     try {
-      for (const file of selected) {
-        await api.uploadInboxFile(file, projectId);
-        uploaded += 1;
+      for (let index = 0; index < total; index += 1) {
+        if (controller.signal.aborted) {
+          cancelled = true;
+          break;
+        }
+        const file = selected[index];
+        if (!file) continue;
+        if (isCurrent()) setUploadProgress({ current: index + 1, total });
+        try {
+          await api.uploadInboxFile(file, targetProjectId, controller.signal);
+          succeeded += 1;
+        } catch (cause) {
+          if (controller.signal.aborted) {
+            cancelled = true;
+            break;
+          }
+          failures.push({
+            file,
+            reason: cause instanceof Error ? cause.message : String(cause),
+          });
+        }
       }
-      setMessage("已投递 " + uploaded + " 个文件到本地数据目录。");
+      if (!isCurrent()) return;
+      // Refresh even after cancellation so files already uploaded are listed.
       await load();
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (!isCurrent()) return;
+      if (cancelled) {
+        toast.info("已取消投递", {
+          description:
+            succeeded > 0
+              ? "已保留投递成功的 " + succeeded + " 个文件，剩余文件未继续上传。"
+              : "已停止上传剩余文件。",
+        });
+        if (failures.length > 0) setUploadResult({ succeeded, failures });
+      } else if (failures.length === 0) {
+        toast.success("已投递 " + succeeded + " 个文件到本机投递目录");
+      } else {
+        setUploadResult({ succeeded, failures });
+      }
     } finally {
-      setBusy(false);
+      if (uploadControllerRef.current === controller) {
+        uploadControllerRef.current = null;
+      }
+      if (isCurrent()) {
+        setUploadProgress(null);
+        setCancellingUpload(false);
+        setBusy(false);
+      }
     }
   }
 
   async function remove(file: InboxFileRecord): Promise<void> {
     setBusy(true);
-    setError(null);
-    setMessage(null);
+    setRemoveError(null);
     try {
       await api.deleteInboxFile(file.id);
-      setMessage("已从 inbox 移除「" + file.originalName + "」。");
+      setPendingRemove(null);
+      toast.success("已从本机投递目录移除「" + file.originalName + "」");
       await load();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setRemoveError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setBusy(false);
-      setPendingRemove(null);
     }
   }
 
@@ -133,7 +210,7 @@ export function FileInboxPanel({
       </div>
       <div className="card-b stack">
         <p className="muted small">
-          上传到宿主 inbox，不会自动进入虚拟机；需要 Guest 使用时由 Worker 或人工传输。
+          文件会投递到本机投递目录，不会自动进入虚拟机；需要 Guest 使用时由 Worker 或人工传输。
         </p>
         <div
           className={dragging ? "drop-zone dragging" : "drop-zone"}
@@ -163,8 +240,12 @@ export function FileInboxPanel({
             <UploadCloud />
           </span>
           <div className="drop-copy">
-            <strong>{busy ? "正在投递…" : "把文件拖到这里"}</strong>
-            <span className="muted small">或点击选择文件，文件只保存在本机数据目录。</span>
+            <strong>
+              {uploadProgress
+                ? "正在投递 " + uploadProgress.current + " / " + uploadProgress.total
+                : "把文件拖到这里"}
+            </strong>
+            <span className="muted small">或点击选择文件，文件只保存在本机投递目录。</span>
           </div>
           <button
             type="button"
@@ -174,6 +255,16 @@ export function FileInboxPanel({
           >
             选择文件
           </button>
+          {uploadProgress ? (
+            <button
+              type="button"
+              className="ghost sm"
+              disabled={cancellingUpload}
+              onClick={cancelUpload}
+            >
+              {cancellingUpload ? "正在取消…" : "取消投递"}
+            </button>
+          ) : null}
           <input
             ref={inputRef}
             type="file"
@@ -187,14 +278,32 @@ export function FileInboxPanel({
           />
         </div>
 
-        {message ? (
-          <div className="notice ok" role="status">
-            {message}
+        {uploadResult && uploadResult.failures.length > 0 ? (
+          <div className="notice upload-failures" role="alert">
+            <strong>
+              成功 {uploadResult.succeeded} 个，失败 {uploadResult.failures.length} 个：
+            </strong>
+            <ul>
+              {uploadResult.failures.map((failure, index) => (
+                <li key={failure.file.name + ":" + index}>
+                  {failure.file.name} — {failure.reason}
+                </li>
+              ))}
+            </ul>
+            <button
+              type="button"
+              className="secondary sm"
+              disabled={busy}
+              onClick={() => void upload(uploadResult.failures.map((failure) => failure.file))}
+            >
+              重试失败的文件
+            </button>
           </div>
         ) : null}
-        {error ? <ErrorState message={error} onRetry={() => void load()} /> : null}
 
-        {loading && files.length === 0 ? (
+        {loadError ? (
+          <ErrorState title="投递文件没有加载" message={loadError} onRetry={() => void load()} />
+        ) : loading && files.length === 0 ? (
           <LoadingState label="正在读取投递文件…" />
         ) : files.length === 0 ? (
           <EmptyState
@@ -222,11 +331,14 @@ export function FileInboxPanel({
                       {
                         id: "remove",
                         label: "删除文件…",
-                        description: "仅从本机 inbox 移除",
+                        description: "仅从本机投递目录移除",
                         icon: Trash2,
                         danger: true,
                         disabled: busy,
-                        onSelect: () => setPendingRemove(file),
+                        onSelect: () => {
+                          setRemoveError(null);
+                          setPendingRemove(file);
+                        },
                       },
                     ]}
                   />
@@ -242,16 +354,21 @@ export function FileInboxPanel({
         title="删除这个投递文件？"
         description={
           pendingRemove
-            ? "会从本机 inbox 移除「" + pendingRemove.originalName + "」，此操作不可撤销。"
+            ? "会从本机投递目录移除「" + pendingRemove.originalName + "」，此操作不可撤销。"
             : ""
         }
         confirmLabel="删除文件"
         danger
         busy={busy}
+        busyLabel="正在删除…"
+        error={removeError}
         onConfirm={() => {
           if (pendingRemove) void remove(pendingRemove);
         }}
-        onCancel={() => setPendingRemove(null)}
+        onCancel={() => {
+          setPendingRemove(null);
+          setRemoveError(null);
+        }}
       />
     </section>
   );

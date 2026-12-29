@@ -1,10 +1,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
+import type { Request, Response } from "express";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { DatabaseService } from "../persistence/database.service";
 import { createTestContext, type TestContext } from "../persistence/testing/fixtures";
+import { InboxController } from "./inbox.controller";
 import { InboxService, sanitizeFileName } from "./inbox.service";
 
 let ctx: TestContext;
@@ -107,6 +110,84 @@ describe("InboxService", () => {
     const record = await upload("../../etc/passwd", "safe");
     expect(record.originalName).toBe("passwd");
     expect(fs.readdirSync(directory).every((name) => !name.includes(".."))).toBe(true);
+  });
+
+  it("aborts an in-flight upload, removes partial bytes and writes no record", async () => {
+    const abort = new AbortController();
+    let pulls = 0;
+    const stream = new Readable({
+      read() {
+        pulls += 1;
+        if (pulls === 1) {
+          this.push(Buffer.from("partial-bytes"));
+          return;
+        }
+        // Client disconnects before the next bytes arrive.
+        abort.abort();
+      },
+    });
+
+    await expect(
+      inbox.upload({
+        fileName: "partial.bin",
+        contentType: "application/octet-stream",
+        projectId: ctx.projectId,
+        stream,
+        declaredBytes: 30,
+        signal: abort.signal,
+      }),
+    ).rejects.toMatchObject({ code: "conflict", message: "投递已取消" });
+
+    expect(await inbox.list()).toHaveLength(0);
+    expect(fs.existsSync(directory) ? fs.readdirSync(directory) : []).toHaveLength(0);
+  });
+
+  it("rejects an already-cancelled signal without touching storage", async () => {
+    const abort = new AbortController();
+    abort.abort();
+    await expect(
+      inbox.upload({
+        fileName: "cancelled.txt",
+        contentType: "text/plain",
+        projectId: null,
+        stream: Readable.from([Buffer.from("never written")]),
+        declaredBytes: 12,
+        signal: abort.signal,
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(await inbox.list()).toHaveLength(0);
+    expect(fs.readdirSync(directory)).toHaveLength(0);
+  });
+});
+
+describe("InboxController upload cancellation signal", () => {
+  it("aborts the upload signal when the client disconnects before a response finishes", async () => {
+    let receivedSignal: AbortSignal | undefined;
+    const service = {
+      upload: (input: { signal?: AbortSignal }) =>
+        new Promise<never>((_resolve, reject) => {
+          receivedSignal = input.signal;
+          input.signal?.addEventListener("abort", () => reject(new Error("cancelled")), {
+            once: true,
+          });
+        }),
+    } as unknown as InboxService;
+    const controller = new InboxController(service);
+    const response = new EventEmitter() as EventEmitter & {
+      writableFinished: boolean;
+    };
+    response.writableFinished = false;
+    const request = { headers: { "content-length": "10" } } as unknown as Request;
+
+    const pending = controller.upload(request, response as unknown as Response, "a.bin");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(receivedSignal).toBeInstanceOf(AbortSignal);
+    expect(receivedSignal?.aborted).toBe(false);
+    // Simulate socket close before response completion.
+    response.emit("close");
+    await expect(pending).rejects.toThrow("cancelled");
+    expect(receivedSignal?.aborted).toBe(true);
+    expect(response.listenerCount("close")).toBe(0);
   });
 });
 

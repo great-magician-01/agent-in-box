@@ -48,25 +48,31 @@ import {
   PageBody,
   PageHead,
   ScrollArea,
+  useToast,
   type MoreMenuItem,
 } from "./ui";
 import { useModalFocus } from "./useModalFocus";
 
 interface TaskBoardProps {
   board: TaskBoardSnapshot | null;
+  boardError: string | null;
   selectedProject: ProjectDetail | null;
   taskDetail: TaskDetail | null;
+  taskDetailError: string | null;
   selectedTaskId: string | null;
   revision: number;
   onSelectTask(taskId: string | null): void;
   onSelectProject(projectId: string): void;
+  onOpenProject(projectId: string): void;
   onOpenConversation(projectId: string, conversationId: string): void;
   onOpenWorker?(projectId: string, workerId: string): void;
   onOpenVmConsole?(vmId: string): void;
   onChanged(): Promise<void>;
+  onRetryBoard(): void;
+  onRetryTaskDetail(): void;
 }
 
-type RunAction = <T>(action: () => Promise<T>) => Promise<T | null>;
+type RunAction = <T>(action: () => Promise<T>, successMessage?: string) => Promise<T | null>;
 type TaskScope = "all" | "active" | "approval" | "queued" | "done" | "failed";
 
 const DETAIL_TABS = [
@@ -200,17 +206,23 @@ const TASK_EVENT_LABELS: Record<string, string> = {
 
 export function TaskBoard({
   board,
+  boardError,
   selectedProject,
   taskDetail,
+  taskDetailError,
   selectedTaskId,
   revision,
   onSelectTask,
   onSelectProject,
+  onOpenProject,
   onOpenConversation,
   onOpenWorker,
   onOpenVmConsole,
   onChanged,
+  onRetryBoard,
+  onRetryTaskDetail,
 }: TaskBoardProps): React.JSX.Element {
+  const toast = useToast();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -240,18 +252,27 @@ export function TaskBoard({
   }>({ nextOffset: null, truncated: false });
   const traceRequest = useRef(0);
   const eventsRequest = useRef(0);
+  const hasOlderLoadedRef = useRef(false);
+  const detailRef = useRef<HTMLElement | null>(null);
+  const detailScrollRef = useRef<HTMLDivElement | null>(null);
   const [cancelTarget, setCancelTarget] = useState<TaskBoardItem | null>(null);
   const [rejectTarget, setRejectTarget] = useState<{ id: string; summary: string } | null>(null);
   const tabsId = useId();
   const createPanelRef = useModalFocus<HTMLFormElement>(createOpen, closeCreate);
 
   useEffect(() => {
-    // Invalidate any in-flight page request for the previous task.
+    // Invalidate any in-flight page request for the previous task and drop
+    // every page loaded for the previous task. Same-task refreshes keep them.
     traceRequest.current += 1;
     eventsRequest.current += 1;
+    hasOlderLoadedRef.current = false;
     setTrace(null);
     setTraceLoading(false);
     setTraceLoadingOlder(false);
+    setOlderEvents([]);
+    setEventsLoadingOlder(false);
+    setEventPaging({ nextOffset: null, truncated: false });
+    setError(null);
   }, [selectedTaskId]);
 
   // The trace read model is expensive; only fetch it for tabs that display it.
@@ -261,17 +282,21 @@ export function TaskBoard({
     const request = ++traceRequest.current;
     let active = true;
     setTraceLoading(true);
+    setTraceLoadingOlder(false);
     void api
       .taskTrace(selectedTaskId, { limit: TRACE_PAGE_SIZE })
       .then((next) => {
         if (active && request === traceRequest.current) {
-          setTrace(next);
+          // 同一任务实时刷新时保留已加载的更早页，只把新首页合并去重进去。
+          setTrace((current) =>
+            current && current.taskId === next.taskId ? mergeTracePages(current, next) : next,
+          );
           setTraceLoading(false);
         }
       })
       .catch((cause: unknown) => {
         if (active && request === traceRequest.current) {
-          setError(errorMessage(cause));
+          setError(errorMessage(cause, "加载执行轨迹失败，请稍后重试。"));
           setTraceLoading(false);
         }
       });
@@ -346,13 +371,14 @@ export function TaskBoard({
     return labels;
   }, [board]);
 
-  async function run<T>(action: () => Promise<T>): Promise<T | null> {
+  async function run<T>(action: () => Promise<T>, successMessage?: string): Promise<T | null> {
     if (busy) return null;
     setBusy(true);
     setError(null);
     try {
       const result = await action();
       await onChanged();
+      if (successMessage) toast.success(successMessage);
       return result;
     } catch (cause) {
       setError(errorMessage(cause));
@@ -382,27 +408,45 @@ export function TaskBoard({
       setObjective("");
       setDependencyId("");
       setCreateOpen(false);
+      toast.success("任务已创建并入队");
       onSelectTask(result.task.id);
     }
   }
 
   async function confirmCancel(): Promise<void> {
     if (!cancelTarget) return;
-    const result = await run(() => api.cancelTask(cancelTarget.id, "用户从看板取消"));
+    const result = await run(() => api.cancelTask(cancelTarget.id, "用户从看板取消"), "任务已取消");
     if (result) setCancelTarget(null);
   }
 
   async function confirmReject(): Promise<void> {
     if (!rejectTarget) return;
-    const result = await run(() => api.rejectApproval(rejectTarget.id, "界面拒绝"));
+    const result = await run(
+      () => api.rejectApproval(rejectTarget.id, "界面拒绝"),
+      "已拒绝这次操作",
+    );
     if (result) setRejectTarget(null);
   }
 
   function jumpToProject(projectId: string): void {
-    onSelectProject(projectId);
-    document
-      .getElementById("project-detail")
-      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    // 任务页与项目页共用 WorkManager；切到项目视图并等详情到位后由它定位。
+    onOpenProject(projectId);
+  }
+
+  function scrollDetailToTop(): void {
+    requestAnimationFrame(() => {
+      if (detailScrollRef.current) detailScrollRef.current.scrollTop = 0;
+    });
+  }
+
+  function selectTaskAndFocus(taskId: string): void {
+    onSelectTask(taskId);
+    if (
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(max-width: 1120px)").matches
+    ) {
+      requestAnimationFrame(() => detailRef.current?.scrollIntoView({ block: "start" }));
+    }
   }
 
   const detail = taskDetail?.task.id === selectedTaskId ? taskDetail : null;
@@ -412,14 +456,15 @@ export function TaskBoard({
     (trace as Partial<TaskTraceView>).truncated === true &&
     typeof trace.nextOffset === "number";
 
-  // A fresh first page invalidates any previously prepended older pages.
+  // 同一个任务实时刷新时保留已加载的更早事件；只有还没翻过页时才跟随新首页更新游标。
   useEffect(() => {
-    eventsRequest.current += 1;
-    setOlderEvents([]);
-    setEventPaging({
-      nextOffset:
-        detail && typeof detail.eventsNextOffset === "number" ? detail.eventsNextOffset : null,
-      truncated: detail?.eventsTruncated === true,
+    setEventPaging((current) => {
+      if (hasOlderLoadedRef.current) return current;
+      return {
+        nextOffset:
+          detail && typeof detail.eventsNextOffset === "number" ? detail.eventsNextOffset : null,
+        truncated: detail?.eventsTruncated === true,
+      };
     });
   }, [detail]);
 
@@ -454,8 +499,11 @@ export function TaskBoard({
       const older = await api.taskTrace(taskId, { limit: TRACE_PAGE_SIZE, offset });
       if (request !== traceRequest.current) return;
       setTrace((current) => (current ? mergeTracePages(older, current) : older));
+      scrollDetailToTop();
     } catch (cause) {
-      if (request === traceRequest.current) setError(errorMessage(cause));
+      if (request === traceRequest.current) {
+        setError(errorMessage(cause, "加载更早的轨迹失败，请稍后重试。"));
+      }
     } finally {
       if (request === traceRequest.current) setTraceLoadingOlder(false);
     }
@@ -473,13 +521,17 @@ export function TaskBoard({
         eventOffset: offset,
       });
       if (request !== eventsRequest.current) return;
+      hasOlderLoadedRef.current = true;
       setOlderEvents((current) => mergeRecords(page.events, current));
       setEventPaging({
         nextOffset: typeof page.eventsNextOffset === "number" ? page.eventsNextOffset : null,
         truncated: page.eventsTruncated === true,
       });
+      scrollDetailToTop();
     } catch (cause) {
-      if (request === eventsRequest.current) setError(errorMessage(cause));
+      if (request === eventsRequest.current) {
+        setError(errorMessage(cause, "加载更早的事件失败，请稍后重试。"));
+      }
     } finally {
       if (request === eventsRequest.current) setEventsLoadingOlder(false);
     }
@@ -491,6 +543,7 @@ export function TaskBoard({
   const filtersActive = Boolean(
     projectFilter || vmFilter || workerFilter || query || scope !== "all",
   );
+  const detailActionError = error && !createOpen && !cancelTarget && !rejectTarget ? error : null;
 
   function resetFilters(): void {
     setProjectFilter("");
@@ -555,7 +608,7 @@ export function TaskBoard({
         description: "清空阻塞状态并重新进入队列",
         icon: ListRestart,
         disabled: busy,
-        onSelect: () => void run(() => api.requeueTask(task.id)),
+        onSelect: () => void run(() => api.requeueTask(task.id), "任务已重新排队"),
       });
     }
     if (task.status === "failed") {
@@ -565,7 +618,7 @@ export function TaskBoard({
         description: "使用同一目标重新执行",
         icon: RefreshCw,
         disabled: busy,
-        onSelect: () => void run(() => api.retryTask(task.id)),
+        onSelect: () => void run(() => api.retryTask(task.id), "任务已重新提交"),
       });
     }
     if (onOpenVmConsole) {
@@ -597,11 +650,14 @@ export function TaskBoard({
       actionItems.push({
         id: "cancel",
         label: "取消任务",
-        description: "中止当前桌面操作并标记为已取消",
+        description: "停止当前桌面操作并标记为已取消",
         icon: Ban,
         danger: true,
         disabled: busy,
-        onSelect: () => setCancelTarget(task),
+        onSelect: () => {
+          setError(null);
+          setCancelTarget(task);
+        },
       });
     }
   }
@@ -725,9 +781,16 @@ export function TaskBoard({
         </div>
       ) : null}
 
-      {error && !createOpen ? <ErrorState message={error} /> : null}
-
-      {board === null ? (
+      {board === null && boardError ? (
+        <PageBody className="tasks-loading">
+          <ErrorState
+            title="任务看板没有加载完成"
+            message={boardError}
+            onRetry={onRetryBoard}
+            retryLabel="重新加载"
+          />
+        </PageBody>
+      ) : board === null ? (
         <PageBody className="tasks-loading">
           <LoadingState label="正在读取任务看板…" />
         </PageBody>
@@ -780,7 +843,7 @@ export function TaskBoard({
                             : "未分配"
                         }
                         selected={task.id === selectedTaskId}
-                        onSelect={() => onSelectTask(task.id)}
+                        onSelect={() => selectTaskAndFocus(task.id)}
                       />
                     ))}
                   </tbody>
@@ -802,7 +865,7 @@ export function TaskBoard({
           </ScrollArea>
 
           {!selectedTaskId ? (
-            <aside className="card detail col fixed" aria-label="任务详情">
+            <aside className="card detail col fixed" aria-label="任务详情" ref={detailRef}>
               <ScrollArea className="detail-body">
                 <EmptyState
                   title="选择一个任务"
@@ -810,8 +873,32 @@ export function TaskBoard({
                 />
               </ScrollArea>
             </aside>
+          ) : taskDetailError ? (
+            <aside className="card detail col fixed" aria-label="任务详情" ref={detailRef}>
+              <div className="detail-head">
+                <div className="d-top">
+                  <span className="spacer" />
+                  <button
+                    type="button"
+                    className="ibtn"
+                    aria-label="关闭详情"
+                    onClick={() => onSelectTask(null)}
+                  >
+                    <X aria-hidden="true" />
+                  </button>
+                </div>
+                <h2>任务详情没有加载完成</h2>
+              </div>
+              <ScrollArea className="detail-body">
+                <ErrorState
+                  message={taskDetailError}
+                  onRetry={onRetryTaskDetail}
+                  retryLabel="重新加载"
+                />
+              </ScrollArea>
+            </aside>
           ) : !detail ? (
-            <aside className="card detail col fixed" aria-label="任务详情">
+            <aside className="card detail col fixed" aria-label="任务详情" ref={detailRef}>
               <div className="detail-head">
                 <div className="d-top">
                   <span className="spacer" />
@@ -831,7 +918,7 @@ export function TaskBoard({
               </ScrollArea>
             </aside>
           ) : (
-            <aside className="card detail col fixed" aria-label="任务详情">
+            <aside className="card detail col fixed" aria-label="任务详情" ref={detailRef}>
               <div className="detail-head">
                 <div className="d-top">
                   <TaskStatusPill status={detail.task.status} />
@@ -851,6 +938,12 @@ export function TaskBoard({
                 </div>
                 <h2 title={detail.task.objective}>{detail.task.objective}</h2>
               </div>
+
+              {detailActionError ? (
+                <div className="tasks-detail-error">
+                  <ErrorState message={detailActionError} />
+                </div>
+              ) : null}
 
               <div
                 className="tabs"
@@ -908,14 +1001,18 @@ export function TaskBoard({
                     onOpenConversation={() =>
                       onOpenConversation(detail.task.projectId, detail.task.originConversationId)
                     }
-                    onSelectTask={onSelectTask}
+                    onSelectTask={selectTaskAndFocus}
                     onApprove={(approvalId) => {
-                      void run(() => api.approveApproval(approvalId, "界面批准"));
+                      void run(() => api.approveApproval(approvalId, "界面批准"), "已批准这次操作");
                     }}
-                    onReject={(approvalId, summary) => setRejectTarget({ id: approvalId, summary })}
+                    onReject={(approvalId, summary) => {
+                      setError(null);
+                      setRejectTarget({ id: approvalId, summary });
+                    }}
                     onResolveHuman={(verificationId) => {
-                      void run(() =>
-                        api.resolveHumanVerification(verificationId, "界面确认人工处理完成"),
+                      void run(
+                        () => api.resolveHumanVerification(verificationId, "界面确认人工处理完成"),
+                        "已确认人工处理完成，任务恢复执行",
                       );
                     }}
                     onShowScreenshots={showScreenshots}
@@ -926,6 +1023,7 @@ export function TaskBoard({
 
               {detailTab === "trace" ? (
                 <ScrollArea
+                  ref={detailScrollRef}
                   className="detail-body"
                   role="tabpanel"
                   aria-labelledby={tabsId + "-tab-trace"}
@@ -969,6 +1067,7 @@ export function TaskBoard({
 
               {detailTab === "events" ? (
                 <ScrollArea
+                  ref={detailScrollRef}
                   className="detail-body"
                   role="tabpanel"
                   aria-labelledby={tabsId + "-tab-events"}
@@ -1120,12 +1219,15 @@ export function TaskBoard({
       <ConfirmDialog
         open={cancelTarget !== null}
         title="取消这个任务？"
-        description="当前桌面操作会被中止，任务将标记为已取消。"
+        description="当前桌面操作会被停止，任务将标记为已取消。"
         confirmLabel="取消任务"
         cancelLabel="保留任务"
         danger
         busy={busy}
-        onCancel={() => setCancelTarget(null)}
+        onCancel={() => {
+          setCancelTarget(null);
+          setError(null);
+        }}
         onConfirm={() => void confirmCancel()}
       >
         {cancelTarget ? <p className="tasks-confirm-target">「{cancelTarget.objective}」</p> : null}
@@ -1140,7 +1242,10 @@ export function TaskBoard({
         cancelLabel="再想想"
         danger
         busy={busy}
-        onCancel={() => setRejectTarget(null)}
+        onCancel={() => {
+          setRejectTarget(null);
+          setError(null);
+        }}
         onConfirm={() => void confirmReject()}
       >
         {rejectTarget ? <p className="tasks-confirm-target">{rejectTarget.summary}</p> : null}
@@ -1492,6 +1597,21 @@ function TraceTab({
 
   return (
     <>
+      {hasOlder ? (
+        <div className="tasks-pager">
+          <button
+            type="button"
+            className="secondary sm"
+            disabled={loadingOlder}
+            aria-busy={loadingOlder}
+            onClick={onLoadOlder}
+          >
+            {loadingOlder ? "正在加载更早的记录…" : "加载更早"}
+          </button>
+          <span className="xs muted">更早的记录会显示在列表顶部</span>
+        </div>
+      ) : null}
+
       {execution ? (
         <dl className="kv">
           <dt>执行窗口</dt>
@@ -1586,20 +1706,6 @@ function TraceTab({
             ))}
           </ul>
         </section>
-      ) : null}
-
-      {hasOlder ? (
-        <div className="action-row">
-          <button
-            type="button"
-            className="secondary sm"
-            disabled={loadingOlder}
-            aria-busy={loadingOlder}
-            onClick={onLoadOlder}
-          >
-            {loadingOlder ? "正在加载更早的记录…" : "加载更早"}
-          </button>
-        </div>
       ) : null}
     </>
   );
@@ -1715,7 +1821,10 @@ function ArtifactsTab({
               className="secondary sm"
               disabled={busy}
               onClick={() =>
-                void onAction(() => api.verifyTaskArtifact(detail.task.id, artifact.id))
+                void onAction(
+                  () => api.verifyTaskArtifact(detail.task.id, artifact.id),
+                  "产物校验完成",
+                )
               }
             >
               {artifact.verifiedAt ? "重新校验" : "校验产物"}
@@ -1744,6 +1853,21 @@ function EventsTab({
 
   return (
     <>
+      {hasOlder ? (
+        <div className="tasks-pager">
+          <button
+            type="button"
+            className="secondary sm"
+            disabled={loadingOlder}
+            aria-busy={loadingOlder}
+            onClick={onLoadOlder}
+          >
+            {loadingOlder ? "正在加载更早的事件…" : "加载更早"}
+          </button>
+          <span className="xs muted">更早的记录会显示在列表顶部</span>
+        </div>
+      ) : null}
+
       <ul className="tasks-feed">
         {events.map((event) => {
           const description = describeTaskEvent(event);
@@ -1761,19 +1885,6 @@ function EventsTab({
           );
         })}
       </ul>
-      {hasOlder ? (
-        <div className="action-row">
-          <button
-            type="button"
-            className="secondary sm"
-            disabled={loadingOlder}
-            aria-busy={loadingOlder}
-            onClick={onLoadOlder}
-          >
-            {loadingOlder ? "正在加载更早的事件…" : "加载更早"}
-          </button>
-        </div>
-      ) : null}
     </>
   );
 }
@@ -1810,7 +1921,7 @@ function PriorityEditor({
         type="button"
         className="link-button"
         disabled={busy || value === task.priority}
-        onClick={() => void onAction(() => api.setTaskPriority(task.id, value))}
+        onClick={() => void onAction(() => api.setTaskPriority(task.id, value), "优先级已更新")}
       >
         保存
       </button>
@@ -1980,6 +2091,7 @@ export function mergeTracePages(older: TaskTraceView, current: TaskTraceView): T
   };
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+function errorMessage(error: unknown, fallback = "操作没有完成，请稍后重试。"): string {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return /[\u3400-\u9fff]/.test(message) ? message : fallback;
 }

@@ -259,6 +259,26 @@ body .tasks-page .detail .tabs {
   padding: 0 10px;
 }
 
+body .tasks-page .tasks-detail-error {
+  flex: none;
+  padding: 10px 18px 0;
+}
+
+body .tasks-page .tasks-pager {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+body .tasks-page .tasks-loading .state-error {
+  width: min(100%, 520px);
+}
+
 body .tasks-page .detail .tabs .tab {
   height: 36px;
   padding: 0 9px;

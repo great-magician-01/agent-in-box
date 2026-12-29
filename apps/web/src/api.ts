@@ -516,7 +516,7 @@ export const api = {
     apiFetch<InboxFileListResponse>(
       `/api/v1/inbox${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`,
     ),
-  uploadInboxFile: (file: File, projectId?: string | null) =>
+  uploadInboxFile: (file: File, projectId?: string | null, signal?: AbortSignal) =>
     apiFetch<InboxFileRecord>(
       `/api/v1/inbox/upload${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`,
       {
@@ -527,6 +527,7 @@ export const api = {
           "content-type": file.type || "application/octet-stream",
         },
         body: file,
+        ...(signal ? { signal } : {}),
       },
       { timeoutMs: null },
     ),
@@ -722,11 +723,14 @@ export const api = {
     apiFetch<ActiveRosterView>(
       `/api/v1/registry/workers${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`,
     ),
-  searchWorkerArchives: (input: { projectId?: string; query?: string; limit?: number } = {}) => {
+  searchWorkerArchives: (
+    input: { projectId?: string; query?: string; limit?: number; offset?: number } = {},
+  ) => {
     const query = new URLSearchParams();
     if (input.projectId) query.set("projectId", input.projectId);
     if (input.query) query.set("query", input.query);
     if (input.limit !== undefined) query.set("limit", String(input.limit));
+    if (input.offset !== undefined) query.set("offset", String(input.offset));
     const encoded = query.toString();
     return apiFetch<WorkerArchiveSearchResult>(
       `/api/v1/registry/archives${encoded ? `?${encoded}` : ""}`,

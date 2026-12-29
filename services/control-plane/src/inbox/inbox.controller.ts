@@ -47,6 +47,7 @@ export class InboxController {
   @HttpCode(HttpStatus.OK)
   async upload(
     @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
     @Headers("x-file-name") fileName?: string,
     @Headers("x-project-id") projectId?: string,
     @Headers("content-type") contentType?: string,
@@ -56,13 +57,26 @@ export class InboxController {
       typeof declaredHeader === "string" && declaredHeader.trim() !== ""
         ? Number(declaredHeader)
         : null;
-    return this.inbox.upload({
-      fileName: fileName?.trim() || "dropped-file",
-      contentType: contentType ?? "application/octet-stream",
-      projectId: projectId?.trim() || null,
-      stream: request,
-      declaredBytes,
-    });
+    // If the browser cancels fetch (or closes the tab) mid-upload the socket
+    // closes before any response is written; propagate that to the file stream
+    // so no partial inbox entry is committed.
+    const abort = new AbortController();
+    const onClose = (): void => {
+      if (!response.writableFinished) abort.abort();
+    };
+    response.on("close", onClose);
+    try {
+      return await this.inbox.upload({
+        fileName: fileName?.trim() || "dropped-file",
+        contentType: contentType ?? "application/octet-stream",
+        projectId: projectId?.trim() || null,
+        stream: request,
+        declaredBytes,
+        signal: abort.signal,
+      });
+    } finally {
+      response.off("close", onClose);
+    }
   }
 
   @Get(":id/content")

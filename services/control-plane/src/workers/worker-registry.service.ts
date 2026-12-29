@@ -82,15 +82,23 @@ export class WorkerRegistryService {
     projectId?: string;
     query?: string;
     limit?: number;
+    offset?: number;
   }): Promise<WorkerArchiveSearchResult> {
     const query = input.query?.trim() ?? "";
     const projectId = input.projectId?.trim() || null;
-    const items = await this.archives.search({
+    const filters = {
       ...(projectId ? { projectId } : {}),
       ...(query ? { query } : {}),
-      ...(input.limit !== undefined ? { limit: input.limit } : {}),
-    });
-    return { items, query, projectId, searchedAt: nowIso() };
+    };
+    const [items, total] = await Promise.all([
+      this.archives.search({
+        ...filters,
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+        ...(input.offset !== undefined ? { offset: input.offset } : {}),
+      }),
+      this.archives.countSearch(filters),
+    ]);
+    return { items, total, query, projectId, searchedAt: nowIso() };
   }
 
   /**

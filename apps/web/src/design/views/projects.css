@@ -253,15 +253,13 @@ body .form-grid .span-2 {
   grid-column: 1 / -1;
 }
 
-body .conversation-form {
+body .conversation-actions {
   display: flex;
-  align-items: flex-end;
-  gap: 8px;
-}
-
-body .conversation-form .field {
-  flex: 1;
-  min-width: 0;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
 }
 
 body .binding-list {
@@ -412,6 +410,20 @@ body .drop-zone > button {
   justify-self: end;
 }
 
+body .upload-failures ul {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+body .upload-failures button {
+  justify-self: start;
+}
+
 /* ---------- 备份 ---------- */
 body .backup-create {
   display: flex;
@@ -557,15 +569,55 @@ body .worker-switch-model button {
   min-height: 38px;
 }
 
+body .worker-message-wrap {
+  position: relative;
+  min-width: 0;
+}
+
 body .projects-page .worker-messages {
-  display: grid;
-  gap: 8px;
+  display: block;
   max-height: 360px;
   padding: 10px;
   overflow-y: auto;
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--surface-2);
+}
+
+body .projects-page .worker-messages-inner {
+  display: grid;
+  gap: 8px;
+  align-content: start;
+}
+
+body .worker-jump {
+  position: absolute;
+  bottom: 10px;
+  left: 50%;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transform: translateX(-50%);
+}
+
+body .worker-jump:hover {
+  background: var(--surface-2);
+}
+
+body .worker-jump svg {
+  width: 14px;
+  height: 14px;
 }
 
 body .projects-page .worker-messages .empty {
@@ -733,11 +785,7 @@ body .project-dialog .form-grid {
     margin-top: 4px;
   }
 
-  body .conversation-form {
-    align-items: stretch;
-    flex-direction: column;
-  }
-
+  body .conversation-actions,
   body .file-actions {
     align-self: flex-end;
   }

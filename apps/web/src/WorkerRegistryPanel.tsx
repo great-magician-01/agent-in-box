@@ -26,17 +26,20 @@ import {
 } from "lucide-react";
 import { api } from "./api";
 import { formatBytes, formatDate, TASK_STATUS_LABELS, VM_POWER_STATE_LABELS } from "./format";
-import { EmptyState, ErrorState, LoadingState, Page, PageBody, PageHead } from "./ui";
+import {
+  ConfirmDialog,
+  EmptyState,
+  ErrorState,
+  LoadingState,
+  Page,
+  PageBody,
+  PageHead,
+  useToast,
+} from "./ui";
 
 interface WorkerRegistryPanelProps {
   revision: number;
   onChanged(): void;
-}
-
-interface RestoreNotice {
-  restoreMode: "native" | "summary";
-  notice: string | null;
-  source: "worker" | "archive";
 }
 
 type ArchiveFilter = string; // "all" | "artifacts" | "project:<id>"
@@ -89,6 +92,7 @@ const ARCHIVE_BLOCKER_LABELS: Record<string, string> = {
 };
 
 const FILTER_PROJECT_PREFIX = "project:";
+const ARCHIVE_PAGE_SIZE = 25;
 
 export function WorkerRegistryPanel({
   revision,
@@ -100,16 +104,25 @@ export function WorkerRegistryPanel({
   const [vmNames, setVmNames] = useState<ReadonlyMap<string, string>>(new Map());
   const [query, setQuery] = useState("");
   const queryRef = useRef("");
+  const appliedQueryRef = useRef("");
   const searchRef = useRef<HTMLInputElement | null>(null);
+  const detailRef = useRef<HTMLElement | null>(null);
   const [filter, setFilter] = useState<ArchiveFilter>("all");
   const [selectedWorkerId, setSelectedWorkerId] = useState<string | null>(null);
   const [selectedArchiveId, setSelectedArchiveId] = useState<string | null>(null);
   const [summary, setSummary] = useState<WorkerSummaryView | null>(null);
   const [summaryLoading, setSummaryLoading] = useState(false);
+  const [summaryTick, setSummaryTick] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [restore, setRestore] = useState<RestoreNotice | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+  const [restoreTarget, setRestoreTarget] = useState<WorkerArchiveRecord | null>(null);
+  const toast = useToast();
 
   useEffect(() => {
     queryRef.current = query;
@@ -117,12 +130,18 @@ export function WorkerRegistryPanel({
 
   const load = useCallback(async (archiveQuery?: string): Promise<void> => {
     setLoading(true);
-    setError(null);
+    setLoadError(null);
+    setLoadMoreError(null);
     try {
       const trimmed = (archiveQuery ?? queryRef.current).trim();
+      appliedQueryRef.current = trimmed;
       const [rosterResult, archivesResult, projectsResult, vmsResult] = await Promise.allSettled([
         api.activeRoster(),
-        api.searchWorkerArchives(trimmed ? { query: trimmed } : {}),
+        api.searchWorkerArchives({
+          ...(trimmed ? { query: trimmed } : {}),
+          limit: ARCHIVE_PAGE_SIZE,
+          offset: 0,
+        }),
         api.projects(),
         api.vms(),
       ]);
@@ -141,11 +160,35 @@ export function WorkerRegistryPanel({
         setVmNames(vms);
       }
     } catch (cause) {
-      setError(errorMessage(cause));
+      setLoadError(errorMessage(cause, "无法读取归档列表，请检查控制平面连接后重试。"));
     } finally {
       setLoading(false);
     }
   }, []);
+
+  async function loadMoreArchives(): Promise<void> {
+    if (loadingMore || archives === null) return;
+    if (archives.items.length >= archives.total) return;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    try {
+      const page = await api.searchWorkerArchives({
+        ...(appliedQueryRef.current ? { query: appliedQueryRef.current } : {}),
+        limit: ARCHIVE_PAGE_SIZE,
+        offset: archives.items.length,
+      });
+      setArchives((current) => {
+        if (!current) return page;
+        const seen = new Set(current.items.map((item) => item.id));
+        const appended = page.items.filter((item) => !seen.has(item.id));
+        return { ...current, items: [...current.items, ...appended], total: page.total };
+      });
+    } catch (cause) {
+      setLoadMoreError(errorMessage(cause, "没有加载到更多归档，请稍后重试。"));
+    } finally {
+      setLoadingMore(false);
+    }
+  }
 
   useEffect(() => {
     void load();
@@ -160,13 +203,19 @@ export function WorkerRegistryPanel({
     let active = true;
     setSummaryLoading(true);
     setSummary(null);
+    setSummaryError(null);
     void api
       .workerSummary(selectedWorkerId)
       .then((next) => {
-        if (active) setSummary(next);
+        if (active) {
+          setSummary(next);
+          setSummaryError(null);
+        }
       })
       .catch((cause: unknown) => {
-        if (active) setError(errorMessage(cause));
+        if (active) {
+          setSummaryError(errorMessage(cause, "无法读取 Worker 摘要，请稍后重试。"));
+        }
       })
       .finally(() => {
         if (active) setSummaryLoading(false);
@@ -174,7 +223,7 @@ export function WorkerRegistryPanel({
     return () => {
       active = false;
     };
-  }, [selectedWorkerId, revision]);
+  }, [selectedWorkerId, revision, summaryTick]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent): void {
@@ -188,19 +237,19 @@ export function WorkerRegistryPanel({
 
   async function resumeWorker(workerId: string): Promise<void> {
     setBusy(true);
-    setError(null);
-    setRestore(null);
+    setActionError(null);
     try {
       const result = await api.workerResume(workerId, { mode: "auto" });
-      setRestore({
-        restoreMode: result.restoreMode,
-        notice: result.notice,
-        source: "worker",
+      toast.success("Worker 会话已恢复", {
+        description:
+          "恢复方式：" +
+          (result.restoreMode === "native" ? "原生会话" : "摘要语义恢复") +
+          (result.notice ? "。" + result.notice : ""),
       });
-      await load();
+      await load(appliedQueryRef.current);
       onChanged();
     } catch (cause) {
-      setError(errorMessage(cause));
+      setActionError(errorMessage(cause, "请检查 Worker 状态后重试。"));
     } finally {
       setBusy(false);
     }
@@ -208,8 +257,7 @@ export function WorkerRegistryPanel({
 
   async function restoreArchive(archive: WorkerArchiveRecord): Promise<void> {
     setBusy(true);
-    setError(null);
-    setRestore(null);
+    setRestoreError(null);
     try {
       await api.createWorker({
         projectId: archive.projectId,
@@ -217,15 +265,15 @@ export function WorkerRegistryPanel({
         conversationId: archive.conversationId,
         restoreArchiveId: archive.id,
       });
-      setRestore({
-        restoreMode: "summary",
-        notice: "已按归档摘要启动新的 Worker 会话；截图和环境变化已注入首回合。",
-        source: "archive",
+      setRestoreTarget(null);
+      toast.success("已从归档恢复为新的 Worker 会话", {
+        description: "已按归档摘要启动新的 Worker 会话；截图和环境变化已注入首回合。",
       });
-      await load();
+      await load(appliedQueryRef.current);
       onChanged();
     } catch (cause) {
-      setError(errorMessage(cause));
+      const detail = errorMessage(cause, "请检查归档状态和项目虚拟机后重试。");
+      setRestoreError(detail.startsWith("恢复没有成功") ? detail : "恢复没有成功：" + detail);
     } finally {
       setBusy(false);
     }
@@ -253,13 +301,30 @@ export function WorkerRegistryPanel({
     name: projectNames.get(projectId) ?? "未命名项目",
   }));
 
+  function focusDetailOnNarrow(): void {
+    if (
+      typeof window.matchMedia !== "function" ||
+      !window.matchMedia("(max-width: 1000px)").matches
+    ) {
+      return;
+    }
+    requestAnimationFrame(() => detailRef.current?.scrollIntoView({ block: "start" }));
+  }
+
   function selectWorker(workerId: string): void {
-    setSelectedWorkerId((current) => (current === workerId ? null : workerId));
+    const next = selectedWorkerId === workerId ? null : workerId;
+    setSelectedWorkerId(next);
+    setActionError(null);
+    if (next) focusDetailOnNarrow();
   }
 
   function selectArchiveFilter(next: ArchiveFilter): void {
     setFilter(next);
     setSelectedWorkerId(null);
+    setSelectedArchiveId(null);
+    setLoadMoreError(null);
+    // 筛选变化时回到第一页，避免分页游标混用。
+    void load(appliedQueryRef.current);
   }
 
   function clearFilters(): void {
@@ -267,12 +332,14 @@ export function WorkerRegistryPanel({
     setQuery("");
     queryRef.current = "";
     setSelectedWorkerId(null);
+    setSelectedArchiveId(null);
     void load("");
   }
 
   function onSearchSubmit(event: React.FormEvent<HTMLFormElement>): void {
     event.preventDefault();
     setSelectedWorkerId(null);
+    setSelectedArchiveId(null);
     void load(query);
   }
 
@@ -280,8 +347,14 @@ export function WorkerRegistryPanel({
     setQuery("");
     queryRef.current = "";
     setSelectedWorkerId(null);
+    setSelectedArchiveId(null);
     void load("");
     searchRef.current?.focus();
+  }
+
+  function retrySummary(): void {
+    setSummaryError(null);
+    setSummaryTick((value) => value + 1);
   }
 
   const initialLoading = loading && archives === null;
@@ -313,27 +386,9 @@ export function WorkerRegistryPanel({
         )}
       </div>
 
-      {restore && (
-        <div className="notice ok archive-restore-note" role="status">
-          <strong>
-            {restore.source === "archive" ? "已从归档恢复为新的 Worker 会话" : "Worker 会话已恢复"}
-          </strong>
-          <span className="small">
-            恢复方式：{restore.restoreMode === "native" ? "原生会话" : "摘要语义恢复"}
-          </span>
-          {restore.notice && <span className="small">{restore.notice}</span>}
-          <button
-            type="button"
-            className="ibtn archive-note-close"
-            aria-label="关闭恢复提示"
-            onClick={() => setRestore(null)}
-          >
-            <X aria-hidden="true" />
-          </button>
-        </div>
+      {loadError && (
+        <ErrorState title="归档没有加载完成" message={loadError} onRetry={() => void load()} />
       )}
-
-      {error && <ErrorState title="归档没有加载完成" message={error} onRetry={() => void load()} />}
 
       <PageBody className="split wide archive-body">
         <div className="stack col fixed archive-browser">
@@ -376,7 +431,7 @@ export function WorkerRegistryPanel({
               aria-pressed={filter === "all"}
               onClick={() => selectArchiveFilter("all")}
             >
-              全部<span className="count">{archiveItems.length}</span>
+              全部<span className="count">{archives?.total ?? archiveItems.length}</span>
             </button>
             <button
               type="button"
@@ -431,6 +486,9 @@ export function WorkerRegistryPanel({
                       onClick={() => {
                         setSelectedArchiveId(archive.id);
                         setSelectedWorkerId(null);
+                        setActionError(null);
+                        setRestoreError(null);
+                        focusDetailOnNarrow();
                       }}
                     >
                       <span className="a-title">{archiveTitle(archive)}</span>
@@ -450,11 +508,40 @@ export function WorkerRegistryPanel({
                 ))}
               </ul>
             )}
+            {archives !== null && archives.total > 0 ? (
+              <div className="archive-pager">
+                <span className="muted xs">
+                  已显示 {archiveItems.length} / 共 {archives.total} 条
+                </span>
+                {archives.total > archiveItems.length ? (
+                  <button
+                    type="button"
+                    className="secondary sm"
+                    disabled={loadingMore}
+                    aria-busy={loadingMore}
+                    onClick={() => void loadMoreArchives()}
+                  >
+                    {loadingMore ? "正在加载更多…" : "加载更多"}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+            {loadMoreError ? (
+              <ErrorState
+                title="没有加载到更多归档"
+                message={loadMoreError}
+                onRetry={() => void loadMoreArchives()}
+              />
+            ) : null}
           </div>
         </div>
 
         {selectedWorkerId ? (
-          <aside className="card detail archive-detail col fixed" aria-label="Worker 摘要">
+          <aside
+            className="card detail archive-detail col fixed"
+            aria-label="Worker 摘要"
+            ref={detailRef}
+          >
             <div className="detail-head">
               <div className="d-top">
                 {workerSummary ? (
@@ -490,6 +577,12 @@ export function WorkerRegistryPanel({
             <div className="detail-body col-scroll" data-scroll>
               {summaryLoading ? (
                 <LoadingState label="正在读取 Worker 摘要…" />
+              ) : summaryError ? (
+                <ErrorState
+                  title="摘要没有加载完成"
+                  message={summaryError}
+                  onRetry={retrySummary}
+                />
               ) : workerSummary ? (
                 <WorkerSummaryDetail
                   summary={workerSummary}
@@ -497,6 +590,7 @@ export function WorkerRegistryPanel({
                   projectLabel={projectName(projectNames, workerSummary.worker.projectId)}
                   vmLabel={vmName(vmNames, workerSummary.worker.vmId)}
                   busy={busy}
+                  error={actionError}
                   onResume={() => void resumeWorker(workerSummary.worker.id)}
                 />
               ) : (
@@ -509,7 +603,11 @@ export function WorkerRegistryPanel({
             </div>
           </aside>
         ) : selectedArchive ? (
-          <aside className="card detail archive-detail col fixed" aria-label="归档详情">
+          <aside
+            className="card detail archive-detail col fixed"
+            aria-label="归档详情"
+            ref={detailRef}
+          >
             <div className="detail-head">
               <div className="d-top">
                 <span className={pillClass(ARCHIVE_STATUS_META[selectedArchive.status].tone)}>
@@ -589,12 +687,18 @@ export function WorkerRegistryPanel({
                 <button
                   type="button"
                   className="primary"
-                  disabled={busy}
+                  disabled={busy || selectedArchive.status === "superseded"}
                   aria-busy={busy}
-                  onClick={() => void restoreArchive(selectedArchive)}
+                  aria-describedby={
+                    selectedArchive.status === "superseded" ? "archive-superseded-note" : undefined
+                  }
+                  onClick={() => {
+                    setRestoreError(null);
+                    setRestoreTarget(selectedArchive);
+                  }}
                 >
                   <RotateCcw aria-hidden="true" />
-                  {busy ? "恢复中…" : "恢复会话"}
+                  恢复会话
                 </button>
                 <button
                   type="button"
@@ -606,16 +710,26 @@ export function WorkerRegistryPanel({
                   删除记录…
                 </button>
               </div>
-              <p className="muted xs detail-note">
-                恢复后会重新观察桌面，并注入离开期间的环境变化。
-              </p>
+              {selectedArchive.status === "superseded" ? (
+                <p className="muted xs detail-note" id="archive-superseded-note">
+                  这份归档已被更新的归档替代
+                </p>
+              ) : (
+                <p className="muted xs detail-note">
+                  恢复后会重新观察桌面，并注入离开期间的环境变化。
+                </p>
+              )}
               <p className="muted xs detail-note" id="archive-delete-hint">
                 当前控制平面还没有提供删除归档记录的接口，删除记录暂不可用。
               </p>
             </div>
           </aside>
         ) : (
-          <aside className="card detail archive-detail col fixed" aria-label="归档详情">
+          <aside
+            className="card detail archive-detail col fixed"
+            aria-label="归档详情"
+            ref={detailRef}
+          >
             <div className="detail-body col-scroll" data-scroll>
               <EmptyState
                 icon={<Archive aria-hidden="true" />}
@@ -630,6 +744,27 @@ export function WorkerRegistryPanel({
           </aside>
         )}
       </PageBody>
+
+      <ConfirmDialog
+        open={restoreTarget !== null}
+        title="从这份归档恢复会话？"
+        description="将按这份归档的摘要启动一个新的 Worker 会话，并占用该项目的虚拟机。"
+        confirmLabel="恢复会话"
+        cancelLabel="取消"
+        busy={busy}
+        busyLabel="正在恢复…"
+        error={restoreError}
+        onCancel={() => {
+          if (busy) return;
+          setRestoreTarget(null);
+          setRestoreError(null);
+        }}
+        onConfirm={() => {
+          if (restoreTarget) void restoreArchive(restoreTarget);
+        }}
+      >
+        {restoreTarget ? <p className="detail-copy small">{archiveTitle(restoreTarget)}</p> : null}
+      </ConfirmDialog>
     </Page>
   );
 }
@@ -672,6 +807,7 @@ interface WorkerSummaryDetailProps {
   projectLabel: string;
   vmLabel: string;
   busy: boolean;
+  error: string | null;
   onResume(): void;
 }
 
@@ -681,11 +817,13 @@ function WorkerSummaryDetail({
   projectLabel,
   vmLabel,
   busy,
+  error,
   onResume,
 }: WorkerSummaryDetailProps): React.JSX.Element {
   const meta = WORKER_STATUS_META[summary.worker.status];
   const latest = summary.latestArchive;
   const activeCard = card ?? summary.card;
+  const canResume = summary.worker.status === "archived" || summary.worker.status === "failed";
   return (
     <>
       <dl className="kv">
@@ -760,7 +898,7 @@ function WorkerSummaryDetail({
         )}
       </section>
 
-      {latest && (
+      {canResume ? (
         <>
           <div className="detail-actions">
             <button
@@ -777,7 +915,12 @@ function WorkerSummaryDetail({
           <p className="muted xs detail-note">
             优先使用原生会话；格式不兼容时会回退到摘要语义恢复。
           </p>
+          {error ? <ErrorState title="恢复没有成功" message={error} /> : null}
         </>
+      ) : (
+        <p className="muted xs detail-note">
+          这个 Worker 正在运行或空闲，不需要恢复；要回到历史会话，请在下方归档列表中选择对应归档
+        </p>
       )}
     </>
   );
@@ -907,6 +1050,7 @@ function clock(date: Date): string {
   return hours + ":" + minutes;
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+function errorMessage(error: unknown, fallback = "操作没有完成，请稍后重试。"): string {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return /[\u3400-\u9fff]/.test(message) ? message : fallback;
 }

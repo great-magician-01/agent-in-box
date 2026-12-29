@@ -39,6 +39,7 @@ import {
   ErrorState,
   LoadingState,
   MoreMenu,
+  useToast,
   type MoreMenuItem,
 } from "./ui";
 
@@ -154,12 +155,18 @@ interface DialogCopy {
   danger: boolean;
 }
 
+type BotErrorScope = "device" | "accounts" | "accountForm" | "identity" | "chats";
+
 export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
   const [overview, setOverview] = useState<BotOverview | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<{
+    scope: BotErrorScope;
+    message: string;
+  } | null>(null);
+  const [dialogError, setDialogError] = useState<string | null>(null);
   const [showAccountForm, setShowAccountForm] = useState(false);
   const [secretVisible, setSecretVisible] = useState(false);
   const [form, setForm] = useState<AccountForm>(EMPTY_FORM);
@@ -168,14 +175,15 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
   const [accessCode, setAccessCode] = useState<{ code: string; expiresAt: string } | null>(null);
   const [testMessages, setTestMessages] = useState<Record<string, string>>({});
   const [pending, setPending] = useState<PendingConfirm | null>(null);
+  const toast = useToast();
 
   const reload = useCallback(async (silent = false): Promise<void> => {
     if (!silent) setLoading(true);
     try {
       setOverview(await api.bots());
-      setError(null);
+      setLoadError(null);
     } catch (cause) {
-      setError(errorMessage(cause));
+      setLoadError(errorMessage(cause));
     } finally {
       setLoading(false);
     }
@@ -192,26 +200,54 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
     return () => window.clearInterval(timer);
   }, [reload]);
 
-  async function run(action: () => Promise<void>): Promise<void> {
+  async function run(action: () => Promise<void>, scope: BotErrorScope): Promise<void> {
     setBusy(true);
-    setError(null);
-    setMessage(null);
+    setActionError(null);
     try {
       await action();
+      // Polling and event refreshes only update data; a successful refresh
+      // must not erase feedback that belongs to the operation the user ran.
       await reload(true);
     } catch (cause) {
-      setError(errorMessage(cause));
+      setActionError({ scope, message: errorMessage(cause) });
     } finally {
       setBusy(false);
     }
   }
 
+  function openPending(next: PendingConfirm): void {
+    setDialogError(null);
+    setPending(next);
+  }
+
+  function actionErrorNotice(scope: BotErrorScope): React.JSX.Element | null {
+    if (actionError?.scope !== scope) return null;
+    return (
+      <div className="notice sp-notice-row" role="alert">
+        <span>{actionError.message}</span>
+        <button
+          type="button"
+          className="ibtn"
+          aria-label="关闭错误提示"
+          title="关闭"
+          onClick={() => setActionError(null)}
+        >
+          <X aria-hidden="true" />
+        </button>
+      </div>
+    );
+  }
+
   async function saveAccount(): Promise<void> {
     const appId = form.appId.trim();
     if (!appId) {
-      setError("App ID 不能为空");
+      setActionError({
+        scope: "accountForm",
+        message: "App ID 不能为空，请填写平台应用的 App ID 后再保存",
+      });
       return;
     }
+    const secretValue = form.secret.trim();
     const credentialProviderId =
       form.credentialProviderId.trim() || defaultCredentialId(form.platform, appId);
     const config = {
@@ -222,11 +258,11 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
       ...(form.intents.trim() ? { intents: Number(form.intents.trim()) } : {}),
     };
     await run(async () => {
-      if (bridge && form.secret.trim()) {
+      if (bridge && secretValue) {
         await bridge.credentials.save({
           kind: "bot",
           providerId: credentialProviderId,
-          secret: form.secret.trim(),
+          secret: secretValue,
         });
       }
       const created = await api.createBotAccount({
@@ -240,78 +276,87 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
       setForm(EMPTY_FORM);
       setSecretVisible(false);
       setShowAccountForm(false);
-      setMessage(
-        bridge
-          ? "机器人账号已保存。Secret 已写入系统安全存储。"
-          : "机器人账号已保存。未检测到桌面凭据桥；请在开发凭据文件中提供 Secret 后再启用连接。",
-      );
-      if (!bridge && form.secret.trim()) {
-        const tested = await api.testBotAccount(created.id, { secret: form.secret.trim() });
-        setMessage(
-          tested.ok
-            ? "临时连接测试成功；但 Secret 未持久化，请配置开发凭据文件后再启用。"
-            : `连接测试失败：${tested.lastError ?? "未知错误"}`,
-        );
+      if (!bridge && secretValue) {
+        try {
+          const tested = await api.testBotAccount(created.id, { secret: secretValue });
+          if (tested.ok) {
+            toast.success("机器人账号已保存", {
+              description: "临时连接测试成功；但 Secret 未持久化，请配置开发凭据文件后再启用。",
+            });
+          } else {
+            toast.error("机器人账号已保存，但连接测试失败", {
+              description: `${tested.lastError ?? "未知错误"}。请检查 Secret 与平台配置后再启用。`,
+            });
+          }
+        } catch (cause) {
+          toast.error("机器人账号已保存，但连接测试失败", {
+            description: `${errorMessage(cause)}。请检查 Secret 与平台配置后再启用。`,
+          });
+        }
+      } else if (bridge) {
+        toast.success("机器人账号已保存", { description: "Secret 已写入系统安全存储。" });
+      } else {
+        toast.success("机器人账号已保存", {
+          description: "未检测到桌面凭据桥；请在开发凭据文件中提供 Secret 后再启用连接。",
+        });
       }
-    });
+    }, "accountForm");
   }
 
   async function toggleAccount(account: BotAccountView): Promise<void> {
     await run(async () => {
       await api.updateBotAccount(account.id, { enabled: !account.enabled });
-    });
+      toast.success(account.enabled ? "已停用机器人" : "已启用机器人");
+    }, "accounts");
   }
 
   async function testAccount(account: BotAccountView): Promise<void> {
     await run(async () => {
       const result = await api.testBotAccount(account.id);
-      setMessage(
-        result.ok
-          ? `${account.name} 连接测试成功。`
-          : `${account.name} 连接测试失败：${result.lastError ?? "未知错误"}`,
-      );
-    });
+      if (!result.ok) {
+        throw new Error(
+          `${account.name || platformLabel(account.platform)} 连接测试失败：${
+            result.lastError ?? "未知错误"
+          }。请检查平台凭据与网络后重试。`,
+        );
+      }
+      toast.success(`${account.name || platformLabel(account.platform)} 连接测试成功`);
+    }, "accounts");
   }
 
-  async function disconnectAccount(account: BotAccountView): Promise<void> {
-    await run(async () => {
-      await api.disconnectBotAccount(account.id);
-    });
-  }
-
-  async function deleteAccount(account: BotAccountView): Promise<void> {
+  async function deleteAccountRecord(account: BotAccountView): Promise<void> {
     const sharedCredential = (overview?.accounts ?? []).some(
       (candidate) =>
         candidate.id !== account.id &&
         candidate.credentialProviderId === account.credentialProviderId,
     );
-    await run(async () => {
-      await api.deleteBotAccount(account.id);
-      if (!sharedCredential && bridge) {
-        try {
-          await bridge.credentials.remove("bot", account.credentialProviderId);
-        } catch (cause) {
-          // The account is already gone; surface the leftover secret instead of
-          // pretending the credential was removed.
-          setMessage(
-            `机器人已删除，但安全存储中的凭据清理失败：${
-              cause instanceof Error ? cause.message : String(cause)
-            }`,
-          );
-        }
+    await api.deleteBotAccount(account.id);
+    if (!sharedCredential && bridge) {
+      try {
+        await bridge.credentials.remove("bot", account.credentialProviderId);
+      } catch (cause) {
+        // The account is already gone; surface the leftover secret instead of
+        // pretending the credential was removed.
+        toast.error("机器人已删除，但安全存储中的凭据没有清理", {
+          description: `${errorMessage(cause)}。请在系统安全存储中手动删除。`,
+        });
       }
-    });
+    }
   }
 
   async function setDeviceActive(active: boolean): Promise<void> {
     await run(async () => {
       await api.setBotDevice({ active });
-    });
+      toast.success(active ? "已绑定此电脑" : "已解除本机绑定");
+    }, "device");
   }
 
   async function saveIdentity(): Promise<void> {
     if (!identityForm.platformUserId.trim()) {
-      setError("平台用户 ID 不能为空");
+      setActionError({
+        scope: "identity",
+        message: "平台用户 ID 不能为空，请填写后再添加",
+      });
       return;
     }
     await run(async () => {
@@ -324,18 +369,13 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
         bound: true,
       });
       setIdentityForm(EMPTY_IDENTITY);
-    });
-  }
-
-  async function removeIdentity(identity: BotIdentityRecord): Promise<void> {
-    await run(async () => {
-      await api.deleteBotIdentity(identity.platform, identity.platformUserId);
-    });
+      toast.success("平台用户绑定已添加");
+    }, "identity");
   }
 
   async function saveChat(): Promise<void> {
     if (!chatForm.conversationId.trim()) {
-      setError("会话 ID 不能为空");
+      setActionError({ scope: "chats", message: "会话 ID 不能为空，请填写后再保存" });
       return;
     }
     await run(async () => {
@@ -348,7 +388,8 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
         ...(chatForm.projectId.trim() ? { projectId: chatForm.projectId.trim() } : {}),
       });
       setChatForm(EMPTY_CHAT);
-    });
+      toast.success("会话白名单已保存");
+    }, "chats");
   }
 
   async function toggleChat(chat: BotChatRecord): Promise<void> {
@@ -360,37 +401,16 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
         title: chat.title,
         allowed: !chat.allowed,
       });
-    });
-  }
-
-  async function removeChat(chat: BotChatRecord): Promise<void> {
-    await run(async () => {
-      await api.deleteBotChat(chat.platform, chat.conversationId);
-    });
+      toast.success(chat.allowed ? "已移出白名单" : "已加入白名单");
+    }, "chats");
   }
 
   async function generateCode(): Promise<void> {
     await run(async () => {
       const created = await api.createBotAccessCode({ role: "admin" });
       setAccessCode({ code: created.code, expiresAt: created.expiresAt });
-    });
-  }
-
-  async function sendTest(account: BotAccountView): Promise<void> {
-    const conversationId = (testMessages[account.id] ?? "").trim();
-    if (!conversationId) {
-      setError("请先填写测试会话 ID");
-      return;
-    }
-    await run(async () => {
-      await api.sendBotTestMessage(account.id, {
-        accountId: account.id,
-        conversationId,
-        text: "Agent-in-Box 机器人测试消息。",
-      });
-      setTestMessages((current) => ({ ...current, [account.id]: "" }));
-      setMessage("测试消息已加入发送队列。若连接未就绪，会在连接后重试。");
-    });
+      toast.success("已生成一次性绑定码");
+    }, "identity");
   }
 
   function accountMenu(account: BotAccountView): MoreMenuItem[] {
@@ -400,7 +420,7 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
         label: "发送测试消息…",
         description: "向指定会话发送一条消息",
         icon: Send,
-        onSelect: () => setPending({ kind: "test-message", account }),
+        onSelect: () => openPending({ kind: "test-message", account }),
       },
     ];
     if (account.state === "connected") {
@@ -410,7 +430,7 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
         description: "机器人将停止收发消息",
         icon: Unplug,
         danger: true,
-        onSelect: () => setPending({ kind: "disconnect-account", account }),
+        onSelect: () => openPending({ kind: "disconnect-account", account }),
       });
     } else {
       items.push({
@@ -421,7 +441,8 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
         onSelect: () => {
           void run(async () => {
             await api.reconnectBotAccount(account.id);
-          });
+            toast.success("已重新连接机器人");
+          }, "accounts");
         },
       });
     }
@@ -437,7 +458,7 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
       description: "同时清理事件与待发送消息",
       icon: Trash2,
       danger: true,
-      onSelect: () => setPending({ kind: "delete-account", account }),
+      onSelect: () => openPending({ kind: "delete-account", account }),
     });
     return items;
   }
@@ -503,36 +524,70 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
     }
   }
 
-  function confirmPending(): void {
+  async function confirmPending(): Promise<void> {
     const current = pending;
     if (!current) return;
-    setPending(null);
-    switch (current.kind) {
-      case "delete-account":
-        void deleteAccount(current.account);
-        break;
-      case "disconnect-account":
-        void disconnectAccount(current.account);
-        break;
-      case "unbind-device":
-        void setDeviceActive(false);
-        break;
-      case "remove-identity":
-        void removeIdentity(current.identity);
-        break;
-      case "remove-chat":
-        void removeChat(current.chat);
-        break;
-      case "test-message":
-        void sendTest(current.account);
-        break;
+    setDialogError(null);
+    setActionError(null);
+    setBusy(true);
+    try {
+      switch (current.kind) {
+        case "delete-account":
+          await deleteAccountRecord(current.account);
+          toast.success("机器人已删除");
+          break;
+        case "disconnect-account":
+          await api.disconnectBotAccount(current.account.id);
+          toast.success("已断开机器人连接");
+          break;
+        case "unbind-device":
+          await api.setBotDevice({ active: false });
+          toast.success("已解除本机绑定");
+          break;
+        case "remove-identity":
+          await api.deleteBotIdentity(current.identity.platform, current.identity.platformUserId);
+          toast.success("已移除平台用户绑定");
+          break;
+        case "remove-chat":
+          await api.deleteBotChat(current.chat.platform, current.chat.conversationId);
+          toast.success("已删除会话白名单");
+          break;
+        case "test-message": {
+          const conversationId = (testMessages[current.account.id] ?? "").trim();
+          if (!conversationId) {
+            setDialogError("请先填写测试会话 ID，再发送测试消息");
+            return;
+          }
+          await api.sendBotTestMessage(current.account.id, {
+            accountId: current.account.id,
+            conversationId,
+            text: "Agent-in-Box 机器人测试消息。",
+          });
+          setTestMessages((value) => ({ ...value, [current.account.id]: "" }));
+          toast.success("测试消息已加入发送队列", {
+            description: "若连接未就绪，会在连接后重试。",
+          });
+          break;
+        }
+      }
+      setPending(null);
+      await reload(true);
+    } catch (cause) {
+      setDialogError(errorMessage(cause));
+    } finally {
+      setBusy(false);
     }
   }
 
   return (
     <div className="stack lg bot-manager">
-      {error && <ErrorState message={error} onRetry={() => void reload()} />}
-      {message && <div className="notice ok">{message}</div>}
+      {loadError && (
+        <ErrorState
+          title="机器人状态没有刷新完成"
+          message={loadError}
+          onRetry={() => void reload()}
+        />
+      )}
 
       {loading && !overview ? (
         <section className="card">
@@ -550,6 +605,7 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
               </span>
             </div>
             <div className="card-b tight">
+              {actionErrorNotice("device")}
               <div className="row">
                 <div className="row-main">
                   <strong>{overview.deviceName}</strong>
@@ -569,7 +625,7 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
                           description: "机器人将停止收发消息",
                           icon: Unplug,
                           danger: true,
-                          onSelect: () => setPending({ kind: "unbind-device" }),
+                          onSelect: () => openPending({ kind: "unbind-device" }),
                         },
                       ]}
                     />
@@ -598,7 +654,12 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
                     type="button"
                     className="btn ghost sm"
                     disabled={busy}
-                    onClick={() => void api.reconcileBots().then(() => reload(true))}
+                    onClick={() =>
+                      void run(async () => {
+                        await api.reconcileBots();
+                        toast.success("已处理机器人队列");
+                      }, "device")
+                    }
                   >
                     <RefreshCw aria-hidden="true" />
                     立即处理队列
@@ -621,7 +682,10 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
                 <button
                   type="button"
                   className="btn ghost sm"
-                  onClick={() => setShowAccountForm(false)}
+                  onClick={() => {
+                    setShowAccountForm(false);
+                    setActionError(null);
+                  }}
                 >
                   <X aria-hidden="true" />
                   收起
@@ -638,6 +702,7 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
               )}
             </div>
             <div className="card-b tight">
+              {actionErrorNotice("accounts")}
               {overview.accounts.length === 0 ? (
                 <EmptyState
                   icon={<Bot aria-hidden="true" />}
@@ -700,6 +765,7 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
 
             {showAccountForm && (
               <div className="card-b sp-account-form">
+                {actionErrorNotice("accountForm")}
                 <h3 className="sp-subhead">添加机器人</h3>
                 <p className="muted small">
                   飞书使用官方 WebSocket；QQ 使用 Bot API v2
@@ -867,7 +933,10 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
                   <button
                     type="button"
                     className="btn ghost"
-                    onClick={() => setShowAccountForm(false)}
+                    onClick={() => {
+                      setShowAccountForm(false);
+                      setActionError(null);
+                    }}
                   >
                     取消
                   </button>
@@ -898,6 +967,7 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
               </button>
             </div>
             <div className="card-b tight">
+              {actionErrorNotice("identity")}
               {accessCode ? (
                 <div className="sp-code-box">
                   <div>
@@ -946,7 +1016,7 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
                             description: "该用户将不能再发起管理操作",
                             icon: Trash2,
                             danger: true,
-                            onSelect: () => setPending({ kind: "remove-identity", identity }),
+                            onSelect: () => openPending({ kind: "remove-identity", identity }),
                           },
                         ]}
                       />
@@ -1038,6 +1108,7 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
               <span className="muted small">{overview.chats.length} 个会话</span>
             </div>
             <div className="card-b tight">
+              {actionErrorNotice("chats")}
               <p className="muted small sp-note">
                 单聊由已绑定用户授权；群聊必须显式加入白名单。未授权群消息会被静默忽略，避免机器人在无关群中响应。
               </p>
@@ -1086,7 +1157,7 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
                             description: "机器人将不再响应这个会话",
                             icon: Trash2,
                             danger: true,
-                            onSelect: () => setPending({ kind: "remove-chat", chat }),
+                            onSelect: () => openPending({ kind: "remove-chat", chat }),
                           },
                         ]}
                       />
@@ -1270,7 +1341,7 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
             </div>
           </section>
         </>
-      ) : (
+      ) : loadError ? null : (
         <section className="card">
           <EmptyState
             icon={<Bot aria-hidden="true" />}
@@ -1290,8 +1361,12 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
           open
           {...dialogCopy(pending)}
           busy={busy}
-          onConfirm={confirmPending}
-          onCancel={() => setPending(null)}
+          error={dialogError}
+          onConfirm={() => void confirmPending()}
+          onCancel={() => {
+            setPending(null);
+            setDialogError(null);
+          }}
         >
           {pending.kind === "test-message" && (
             <label className="field">
@@ -1299,12 +1374,13 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
               <input
                 className="input"
                 value={testMessages[pending.account.id] ?? ""}
-                onChange={(event) =>
+                onChange={(event) => {
+                  setDialogError(null);
                   setTestMessages((current) => ({
                     ...current,
                     [pending.account.id]: event.target.value,
-                  }))
-                }
+                  }));
+                }}
                 placeholder={
                   pending.account.platform === "qq"
                     ? "c2c:<openid> 或 group:<openid>"
@@ -1340,5 +1416,6 @@ function stateClass(state: BotRuntimeState): string {
 
 function errorMessage(error: unknown): string {
   if (error instanceof ApiRequestError) return error.message;
-  return error instanceof Error ? error.message : String(error);
+  if (error instanceof Error && /[\u4e00-\u9fff]/.test(error.message)) return error.message;
+  return "操作没有完成，请检查网络连接或控制平面状态后重试";
 }

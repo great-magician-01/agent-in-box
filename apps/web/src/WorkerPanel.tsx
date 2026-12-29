@@ -1,5 +1,12 @@
 /* eslint-disable react-hooks/set-state-in-effect -- worker snapshots refresh from server events */
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import type {
   ConversationMessageRecord,
   ModelConfigurationView,
@@ -19,6 +26,12 @@ import { ConfirmDialog, EmptyState, ErrorState, LoadingState, MoreMenu, useToast
 interface WorkerPanelProps {
   project: ProjectDetail;
   revision: number;
+  workers: WorkerView[];
+  workersProjectId: string | null;
+  loadingWorkers: boolean;
+  workersError: string | null;
+  setWorkers: Dispatch<SetStateAction<WorkerView[]>>;
+  onReloadWorkers(): void;
   focusWorkerId?: string | null;
   onFocusApplied?(): void;
   focusConversationId?: string | null;
@@ -73,6 +86,12 @@ function pickConversationWorker(items: WorkerView[]): WorkerView | null {
 export function WorkerPanel({
   project,
   revision,
+  workers,
+  workersProjectId,
+  loadingWorkers,
+  workersError,
+  setWorkers,
+  onReloadWorkers,
   focusWorkerId,
   onFocusApplied,
   focusConversationId = null,
@@ -80,8 +99,6 @@ export function WorkerPanel({
   onFocusConversationApplied,
   onChanged,
 }: WorkerPanelProps): React.JSX.Element {
-  const [workers, setWorkers] = useState<WorkerView[]>([]);
-  const [workersProjectId, setWorkersProjectId] = useState<string | null>(null);
   const [selectedWorkerId, setSelectedWorkerId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ConversationMessageRecord[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(true);
@@ -91,13 +108,10 @@ export function WorkerPanel({
       "",
   );
   const [busy, setBusy] = useState(false);
-  const [loadingWorkers, setLoadingWorkers] = useState(true);
-  const [workersError, setWorkersError] = useState<string | null>(null);
   const [messagesError, setMessagesError] = useState<string | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
-  const [focusToken, setFocusToken] = useState(0);
   const [missingConversationId, setMissingConversationId] = useState<string | null>(null);
   const [missingStartError, setMissingStartError] = useState<string | null>(null);
   const [composerFocusToken, setComposerFocusToken] = useState(0);
@@ -110,8 +124,6 @@ export function WorkerPanel({
   const [switchModel, setSwitchModel] = useState("");
   const [confirmKind, setConfirmKind] = useState<"abort" | "archive" | "switch" | null>(null);
   const [confirmError, setConfirmError] = useState<string | null>(null);
-  const pendingFocusRef = useRef<string | null>(null);
-  const pendingFocusComposerRef = useRef(false);
   const onFocusConversationAppliedRef = useRef(onFocusConversationApplied);
   const toast = useToast();
 
@@ -155,85 +167,49 @@ export function WorkerPanel({
   }, [project.bindings]);
 
   useEffect(() => {
-    // Never show the previous project's Worker roster while the new one loads.
-    setWorkers([]);
-    setWorkersProjectId(null);
+    // Never show the previous project's Worker selection while the new one loads.
     setSelectedWorkerId(null);
     setMessages([]);
-    setWorkersError(null);
     setMessagesError(null);
     setConfigError(null);
     setActionError(null);
     setConfirmError(null);
-    setLoadingWorkers(true);
     setConfirmKind(null);
     setMissingConversationId(null);
     setMissingStartError(null);
     setComposerFocusToken(0);
     setConversationScrollToken(0);
-    pendingFocusRef.current = null;
   }, [projectId]);
 
   useEffect(() => {
-    let active = true;
-    setLoadingWorkers(true);
-    void api
-      .workers(projectId)
-      .then((items) => {
-        if (!active) return;
-        setWorkers(items);
-        setWorkersProjectId(projectId);
-        setWorkersError(null);
-        setSelectedWorkerId((current) => {
-          if (current && items.some((item) => item.worker.id === current)) return current;
-          return items[0]?.worker.id ?? null;
-        });
-        const focusId = pendingFocusRef.current;
-        if (!focusId) return;
-        pendingFocusRef.current = null;
-        const matches = items.filter((item) => item.worker.conversationId === focusId);
-        const preferred = pickConversationWorker(matches);
-        if (preferred) {
-          setSelectedWorkerId(preferred.worker.id);
-          setConversationScrollToken((value) => value + 1);
-          setMissingConversationId(null);
-          setMissingStartError(null);
-          if (pendingFocusComposerRef.current) {
-            setComposerFocusToken((value) => value + 1);
-          }
-        } else {
-          setMissingConversationId(focusId);
-        }
-        document
-          .getElementById("worker-panel")
-          ?.scrollIntoView({ behavior: "smooth", block: "start" });
-        onFocusConversationAppliedRef.current?.();
-      })
-      .catch((cause: unknown) => {
-        if (!active) return;
-        setWorkersError(errorMessage(cause));
-        if (pendingFocusRef.current) {
-          pendingFocusRef.current = null;
-          onFocusConversationAppliedRef.current?.();
-        }
-      })
-      .finally(() => {
-        if (active) setLoadingWorkers(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [projectId, revision, reloadToken, focusToken]);
+    if (workersProjectId !== projectId) return;
+    setSelectedWorkerId((current) => {
+      if (current && workers.some((item) => item.worker.id === current)) return current;
+      return workers[0]?.worker.id ?? null;
+    });
+  }, [workers, workersProjectId, projectId]);
 
-  // A conversation focus request refetches the roster first so a Worker the
-  // parent just created for that conversation is visible before we decide it
-  // is missing.
+  // The shared roster already includes Workers created locally, so focusing a
+  // conversation selects from it directly without refetching the Worker list.
   useEffect(() => {
-    if (!focusConversationId) return;
-    pendingFocusRef.current = focusConversationId;
-    pendingFocusComposerRef.current = focusComposer;
-    setFocusToken((value) => value + 1);
-  }, [focusConversationId, focusComposer]);
+    if (!focusConversationId || workersProjectId !== projectId) return;
+    if (loadingWorkers && workers.length === 0) return;
+    const matches = workers.filter((item) => item.worker.conversationId === focusConversationId);
+    const preferred = pickConversationWorker(matches);
+    if (preferred) {
+      setSelectedWorkerId(preferred.worker.id);
+      setConversationScrollToken((value) => value + 1);
+      setMissingConversationId(null);
+      setMissingStartError(null);
+      if (focusComposer) {
+        setComposerFocusToken((value) => value + 1);
+      }
+    } else {
+      setMissingConversationId(focusConversationId);
+    }
+    document.getElementById("worker-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    onFocusConversationAppliedRef.current?.();
+  }, [focusConversationId, focusComposer, workers, workersProjectId, projectId, loadingWorkers]);
 
   // The project view may set a focus request before the Worker list has
   // loaded. Apply it once the list settles, then let the parent clear it so a
@@ -330,11 +306,11 @@ export function WorkerPanel({
     selected !== null && !connected && ["archived", "failed"].includes(selected.worker.status);
 
   const retryLoad = useCallback((): void => {
-    setWorkersError(null);
     setMessagesError(null);
     setConfigError(null);
+    onReloadWorkers();
     setReloadToken((value) => value + 1);
-  }, []);
+  }, [onReloadWorkers]);
 
   const run = useCallback(
     async (
@@ -372,11 +348,9 @@ export function WorkerPanel({
         ...current.filter((item) => item.worker.id !== created.worker.id),
         created,
       ]);
-      setWorkersProjectId(projectId);
       setSelectedWorkerId(created.worker.id);
       setMissingConversationId(null);
       setMissingStartError(null);
-      setReloadToken((value) => value + 1);
       toast.success("已启动 Worker");
     });
   }
@@ -392,11 +366,9 @@ export function WorkerPanel({
         ...current.filter((item) => item.worker.id !== created.worker.id),
         created,
       ]);
-      setWorkersProjectId(projectId);
       setSelectedWorkerId(created.worker.id);
       setMissingConversationId(null);
       setMissingStartError(null);
-      setReloadToken((value) => value + 1);
       toast.success("已为会话启动 Worker");
       onChanged();
     } catch (cause) {
@@ -420,9 +392,8 @@ export function WorkerPanel({
         ...current.filter((item) => item.worker.id !== created.worker.id),
         created,
       ]);
-      setWorkersProjectId(projectId);
       setSelectedWorkerId(created.worker.id);
-      setReloadToken((value) => value + 1);
+      onReloadWorkers();
       toast.success("已切换到 " + switchProvider + " / " + switchModel, {
         description: "已创建新的 Worker 会话",
       });
@@ -445,6 +416,7 @@ export function WorkerPanel({
     setActionError(null);
     try {
       const result = await api.workerResume(workerId, { mode });
+      onReloadWorkers();
       toast.success("已恢复 Worker 会话", {
         description:
           "恢复方式：" +

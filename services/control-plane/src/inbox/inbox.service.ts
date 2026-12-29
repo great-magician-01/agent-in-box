@@ -131,6 +131,7 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
     projectId: string | null;
     stream: Readable;
     declaredBytes?: number | null;
+    signal?: AbortSignal;
   }): Promise<InboxFileRecord> {
     const previous = this.uploadChain;
     let release!: () => void;
@@ -151,7 +152,9 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
     projectId: string | null;
     stream: Readable;
     declaredBytes?: number | null;
+    signal?: AbortSignal;
   }): Promise<InboxFileRecord> {
+    throwIfUploadCancelled(input.signal);
     const name = sanitizeFileName(input.fileName);
     if (input.declaredBytes !== undefined && input.declaredBytes !== null) {
       if (!Number.isFinite(input.declaredBytes) || input.declaredBytes < 0) {
@@ -188,6 +191,7 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
+    throwIfUploadCancelled(input.signal);
     await fs.promises.mkdir(this.directory(), { recursive: true, mode: 0o700 });
     const id = randomUUID();
     const storedPath = path.join(this.directory(), `${id}-${name}`);
@@ -195,8 +199,15 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
     const hash = createHash("sha256");
     let size = 0;
     const output = fs.createWriteStream(temporary, { mode: 0o600 });
+    const onAbort = (): void => {
+      input.stream.destroy();
+      output.destroy();
+    };
+    input.signal?.addEventListener("abort", onAbort, { once: true });
     try {
+      throwIfUploadCancelled(input.signal);
       for await (const chunk of input.stream) {
+        throwIfUploadCancelled(input.signal);
         const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
         size += buffer.length;
         if (alreadyUsed + size > this.totalBytes) {
@@ -214,6 +225,11 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
         hash.update(buffer);
         if (!output.write(buffer)) {
           await new Promise<void>((resolve, reject) => {
+            const cleanup = (): void => {
+              output.off("drain", onDrain);
+              output.off("error", onError);
+              output.off("close", onClose);
+            };
             const onDrain = (): void => {
               cleanup();
               resolve();
@@ -222,25 +238,38 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
               cleanup();
               reject(error);
             };
-            const cleanup = (): void => {
-              output.off("drain", onDrain);
-              output.off("error", onError);
+            const onClose = (): void => {
+              cleanup();
+              reject(new Error("Inbox upload write stream closed before drain"));
             };
             output.once("drain", onDrain);
             output.once("error", onError);
+            output.once("close", onClose);
           });
+          throwIfUploadCancelled(input.signal);
         }
+      }
+      // A socket closed cleanly after partial bytes can end iteration without an
+      // error; never commit a stream that did not finish normally.
+      throwIfUploadCancelled(input.signal);
+      if (input.stream.readableAborted) {
+        throw new PersistenceError("conflict", "投递已取消");
       }
       await new Promise<void>((resolve, reject) => {
         output.once("error", reject);
         output.end(resolve);
       });
+      throwIfUploadCancelled(input.signal);
       await fs.promises.rename(temporary, storedPath);
+      throwIfUploadCancelled(input.signal);
     } catch (error) {
       output.destroy();
       await fs.promises.rm(temporary, { force: true }).catch(() => undefined);
       await fs.promises.rm(storedPath, { force: true }).catch(() => undefined);
+      throwIfUploadCancelled(input.signal);
       throw error;
+    } finally {
+      input.signal?.removeEventListener("abort", onAbort);
     }
 
     const createdAt = nowIso(this.now());
@@ -377,6 +406,12 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
       throw new PersistenceError("not_found", `投递文件不存在：${id}`);
     }
     return row;
+  }
+}
+
+function throwIfUploadCancelled(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) {
+    throw new PersistenceError("conflict", "投递已取消");
   }
 }
 

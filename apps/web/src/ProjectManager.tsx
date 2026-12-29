@@ -165,6 +165,8 @@ interface ProjectManagerProps {
   onOpenVmConsole?(vmId: string): void;
   onWorkerFocusApplied(): void;
   focusWorkerId?: string | null;
+  focusConversationId?: string | null;
+  onConversationFocusApplied?(): void;
 }
 
 export function ProjectManager({
@@ -186,6 +188,8 @@ export function ProjectManager({
   onOpenVmConsole,
   onWorkerFocusApplied,
   focusWorkerId,
+  focusConversationId,
+  onConversationFocusApplied,
 }: ProjectManagerProps): React.JSX.Element {
   const [busy, setBusy] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
@@ -213,6 +217,8 @@ export function ProjectManager({
   const [sessionActionError, setSessionActionError] = useState<string | null>(null);
   const [startingConversationId, setStartingConversationId] = useState<string | null>(null);
   const [workers, setWorkers] = useState<WorkerView[]>([]);
+  const [workersProjectId, setWorkersProjectId] = useState<string | null>(null);
+  const [loadingWorkers, setLoadingWorkers] = useState(true);
   const [workersError, setWorkersError] = useState<string | null>(null);
   const [workersToken, setWorkersToken] = useState(0);
   const [focusRequest, setFocusRequest] = useState<{
@@ -310,6 +316,8 @@ export function ProjectManager({
 
   useEffect(() => {
     setWorkers([]);
+    setWorkersProjectId(null);
+    setLoadingWorkers(true);
     setWorkersError(null);
     setSessionActionError(null);
     setFocusRequest(null);
@@ -318,30 +326,51 @@ export function ProjectManager({
     setConversationDialogError(null);
   }, [detailProjectId]);
 
+  // Single owner of the project's Worker roster: WorkerPanel shares this list
+  // instead of issuing its own request on every refresh.
   useEffect(() => {
-    if (!detailProjectId) {
-      setWorkers([]);
-      return;
-    }
+    if (!detailProjectId || selectedTab !== "sessions") return;
     let active = true;
+    setLoadingWorkers(true);
     void api
       .workers(detailProjectId)
       .then((items) => {
         if (!active) return;
         setWorkers(items);
+        setWorkersProjectId(detailProjectId);
         setWorkersError(null);
       })
       .catch((cause: unknown) => {
-        if (active) setWorkersError(errorMessageOf(cause));
+        if (!active) return;
+        setWorkersProjectId(detailProjectId);
+        setWorkersError(errorMessageOf(cause));
+      })
+      .finally(() => {
+        if (active) setLoadingWorkers(false);
       });
     return () => {
       active = false;
     };
-  }, [detailProjectId, revision, workersToken]);
+  }, [detailProjectId, selectedTab, revision, workersToken]);
+
+  const reloadWorkers = useCallback(() => {
+    setWorkersToken((value) => value + 1);
+  }, []);
 
   const handleFocusConversationApplied = useCallback(() => {
     setFocusRequest(null);
   }, []);
+
+  // Requests from outside ProjectManager (e.g. TaskBoard) open the conversation
+  // directly in the Worker chat below instead of stopping on its list row.
+  useEffect(() => {
+    if (!focusConversationId || !detail) return;
+    if (detail.project.archivedAt == null) {
+      onSelectTab("sessions");
+      setFocusRequest({ conversationId: focusConversationId, focusComposer: false });
+    }
+    onConversationFocusApplied?.();
+  }, [focusConversationId, detail, onSelectTab, onConversationFocusApplied]);
 
   async function savePolicy(event: React.FormEvent): Promise<void> {
     event.preventDefault();
@@ -924,13 +953,6 @@ export function ProjectManager({
                           <span className="muted small">{sessionCount} 个会话</span>
                         </div>
                         <div className="card-b stack">
-                          {workersError ? (
-                            <ErrorState
-                              title="Worker 状态没有加载"
-                              message={workersError}
-                              onRetry={() => setWorkersToken((value) => value + 1)}
-                            />
-                          ) : null}
                           {sessionActionError ? (
                             <div className="notice" role="alert">
                               {sessionActionError}
@@ -972,13 +994,7 @@ export function ProjectManager({
                                           type="button"
                                           className="secondary sm"
                                           disabled={busy || conversationBusy}
-                                          onClick={() => {
-                                            onSelectTab("sessions");
-                                            setFocusRequest({
-                                              conversationId: conversation.id,
-                                              focusComposer: false,
-                                            });
-                                          }}
+                                          onClick={() => openConversation(conversation.id)}
                                         >
                                           打开对话
                                         </button>
@@ -1024,6 +1040,12 @@ export function ProjectManager({
                         <WorkerPanel
                           project={detail}
                           revision={revision}
+                          workers={workers}
+                          workersProjectId={workersProjectId}
+                          loadingWorkers={loadingWorkers}
+                          workersError={workersError}
+                          setWorkers={setWorkers}
+                          onReloadWorkers={reloadWorkers}
                           focusWorkerId={focusWorkerId ?? null}
                           onFocusApplied={onWorkerFocusApplied}
                           focusConversationId={focusRequest?.conversationId ?? null}

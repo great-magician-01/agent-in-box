@@ -48,9 +48,11 @@ export function FileInboxPanel({
     current: number;
     total: number;
   } | null>(null);
+  const [cancellingUpload, setCancellingUpload] = useState(false);
   const [uploadResult, setUploadResult] = useState<UploadResult | null>(null);
   const [pendingRemove, setPendingRemove] = useState<InboxFileRecord | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const uploadControllerRef = useRef<AbortController | null>(null);
   const dragDepth = useRef(0);
   const projectEpoch = useRef(0);
   const loadRequest = useRef(0);
@@ -89,10 +91,13 @@ export function FileInboxPanel({
     setLoading(true);
     setDragging(false);
     setUploadProgress(null);
+    setCancellingUpload(false);
     setUploadResult(null);
     setPendingRemove(null);
     if (inputRef.current) inputRef.current.value = "";
     return () => {
+      uploadControllerRef.current?.abort();
+      uploadControllerRef.current = null;
       if (projectEpoch.current !== epoch) return;
       projectEpoch.current += 1;
       operationEpoch.current += 1;
@@ -104,41 +109,79 @@ export function FileInboxPanel({
     void load();
   }, [load, revision]);
 
+  function cancelUpload(): void {
+    if (!uploadControllerRef.current || cancellingUpload) return;
+    setCancellingUpload(true);
+    uploadControllerRef.current.abort();
+  }
+
   async function upload(input: FileList | File[]): Promise<void> {
     const selected = [...input];
     if (selected.length === 0 || busy) return;
+    const targetProjectId = projectId;
+    const epoch = projectEpoch.current;
+    const operation = ++operationEpoch.current;
+    const controller = new AbortController();
+    uploadControllerRef.current = controller;
     setBusy(true);
+    setCancellingUpload(false);
     setUploadResult(null);
     setRemoveError(null);
     let succeeded = 0;
+    let cancelled = false;
     const failures: UploadFailure[] = [];
     const total = selected.length;
+    const isCurrent = (): boolean =>
+      projectEpoch.current === epoch && operationEpoch.current === operation;
     try {
       for (let index = 0; index < total; index += 1) {
+        if (controller.signal.aborted) {
+          cancelled = true;
+          break;
+        }
         const file = selected[index];
         if (!file) continue;
-        setUploadProgress({ current: index + 1, total });
+        if (isCurrent()) setUploadProgress({ current: index + 1, total });
         try {
-          await api.uploadInboxFile(file, projectId);
+          await api.uploadInboxFile(file, targetProjectId, controller.signal);
           succeeded += 1;
         } catch (cause) {
+          if (controller.signal.aborted) {
+            cancelled = true;
+            break;
+          }
           failures.push({
             file,
             reason: cause instanceof Error ? cause.message : String(cause),
           });
         }
       }
-      setUploadProgress(null);
-      // Refresh no matter which files succeeded so the list matches the server.
+      if (!isCurrent()) return;
+      // Refresh even after cancellation so files already uploaded are listed.
       await load();
-      if (failures.length === 0) {
+      if (!isCurrent()) return;
+      if (cancelled) {
+        toast.info("已取消投递", {
+          description:
+            succeeded > 0
+              ? "已保留投递成功的 " + succeeded + " 个文件，剩余文件未继续上传。"
+              : "已停止上传剩余文件。",
+        });
+        if (failures.length > 0) setUploadResult({ succeeded, failures });
+      } else if (failures.length === 0) {
         toast.success("已投递 " + succeeded + " 个文件到本机投递目录");
       } else {
         setUploadResult({ succeeded, failures });
       }
     } finally {
-      setUploadProgress(null);
-      setBusy(false);
+      if (uploadControllerRef.current === controller) {
+        uploadControllerRef.current = null;
+      }
+      if (isCurrent()) {
+        setUploadProgress(null);
+        setCancellingUpload(false);
+        setBusy(false);
+      }
     }
   }
 
@@ -212,6 +255,16 @@ export function FileInboxPanel({
           >
             选择文件
           </button>
+          {uploadProgress ? (
+            <button
+              type="button"
+              className="ghost sm"
+              disabled={cancellingUpload}
+              onClick={cancelUpload}
+            >
+              {cancellingUpload ? "正在取消…" : "取消投递"}
+            </button>
+          ) : null}
           <input
             ref={inputRef}
             type="file"

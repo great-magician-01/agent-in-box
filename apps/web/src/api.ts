@@ -516,7 +516,7 @@ export const api = {
     apiFetch<InboxFileListResponse>(
       `/api/v1/inbox${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`,
     ),
-  uploadInboxFile: (file: File, projectId?: string | null) =>
+  uploadInboxFile: (file: File, projectId?: string | null, signal?: AbortSignal) =>
     apiFetch<InboxFileRecord>(
       `/api/v1/inbox/upload${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`,
       {
@@ -527,6 +527,7 @@ export const api = {
           "content-type": file.type || "application/octet-stream",
         },
         body: file,
+        ...(signal ? { signal } : {}),
       },
       { timeoutMs: null },
     ),

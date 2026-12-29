@@ -1,0 +1,96 @@
+import type { VmInstanceView, VmPowerState } from "@agent-in-box/protocol";
+import { Monitor, Play, Plus, Power } from "lucide-react";
+import { VM_POWER_STATE_LABELS } from "../format";
+import type { VmAction } from "./types";
+
+export function VmPrimaryAction({
+  selectedView,
+  selectedPower,
+  selectedBusy,
+  supervisorAvailable,
+  createBusy,
+  openManualCreate,
+  showConsole,
+  resumeVm,
+  startVm,
+}: {
+  selectedView: VmInstanceView | null;
+  selectedPower: VmPowerState | null;
+  selectedBusy: VmAction | undefined;
+  supervisorAvailable: boolean;
+  createBusy: boolean;
+  openManualCreate(): void;
+  showConsole(view: VmInstanceView): void;
+  resumeVm(view: VmInstanceView): void;
+  startVm(view: VmInstanceView): void;
+}): React.JSX.Element {
+  if (!selectedView) {
+    return (
+      <button
+        type="button"
+        className="primary"
+        onClick={() => openManualCreate()}
+        disabled={!supervisorAvailable || createBusy}
+        title={supervisorAvailable ? undefined : "虚拟机服务尚未连接"}
+      >
+        <Plus aria-hidden="true" />
+        新建虚拟机
+      </button>
+    );
+  }
+  if (!supervisorAvailable) {
+    return (
+      <button type="button" className="primary" disabled title="虚拟机服务尚未连接">
+        <Power aria-hidden="true" />
+        暂不可用
+      </button>
+    );
+  }
+  if (selectedPower === "starting" || selectedPower === "stopping") {
+    return (
+      <button type="button" className="primary" disabled aria-busy="true">
+        {VM_POWER_STATE_LABELS[selectedPower]}…
+      </button>
+    );
+  }
+  if (selectedPower === "running") {
+    return (
+      <button
+        type="button"
+        className="primary"
+        onClick={() => showConsole(selectedView)}
+        disabled={Boolean(selectedBusy)}
+        aria-busy={selectedBusy === "console"}
+      >
+        <Monitor aria-hidden="true" />
+        {selectedBusy === "console" ? "正在获取控制台…" : "打开控制台"}
+      </button>
+    );
+  }
+  if (selectedPower === "suspended") {
+    return (
+      <button
+        type="button"
+        className="primary"
+        onClick={() => resumeVm(selectedView)}
+        disabled={Boolean(selectedBusy)}
+        aria-busy={selectedBusy === "resume"}
+      >
+        <Play aria-hidden="true" />
+        {selectedBusy === "resume" ? "恢复中…" : "恢复运行"}
+      </button>
+    );
+  }
+  return (
+    <button
+      type="button"
+      className="primary"
+      onClick={() => startVm(selectedView)}
+      disabled={Boolean(selectedBusy)}
+      aria-busy={selectedBusy === "start"}
+    >
+      <Play aria-hidden="true" />
+      {selectedBusy === "start" ? "启动中…" : selectedPower === "error" ? "尝试启动" : "启动"}
+    </button>
+  );
+}

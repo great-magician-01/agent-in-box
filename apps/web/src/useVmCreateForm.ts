@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import type { HostInspectionReport, ImageRecord, VmInstanceView } from "@agent-in-box/protocol";
 import { api } from "./api";
+import { errorMessage } from "./errorMessage";
+import { useMountedRef } from "./useMountedRef";
 import {
   createVmRequest,
   deriveVmCreatePolicy,
-  errorMessage,
   windowsImageDefaults,
   type VmCreatePolicy,
 } from "./vm-manager.policy";
@@ -47,14 +48,7 @@ export function useVmCreateForm(input: UseVmCreateFormInput): VmCreateFormContro
   const [memoryInput, setMemoryInput] = useState("4");
   const [diskInput, setDiskInput] = useState("20");
   const [seedInput, setSeedInput] = useState("");
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+  const mountedRef = useMountedRef();
 
   const policy = useMemo(
     () =>

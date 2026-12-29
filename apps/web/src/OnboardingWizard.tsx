@@ -22,7 +22,8 @@ import type {
   StorageValidation,
   WorkerModelApi,
 } from "@agent-in-box/protocol";
-import { api, ApiRequestError } from "./api";
+import { api } from "./api";
+import { errorMessage } from "./errorMessage";
 import { chooseDirectory, credentialStatus } from "./desktop";
 import { DATA_ROOT_SOURCE_LABELS, formatBytes } from "./format";
 import { Select } from "./Select";
@@ -672,9 +673,4 @@ function preferredModel<T extends { id: string; input?: readonly string[] }>(
     (models.find((item) => (item.input ?? ["text", "image"]).includes("image")) ?? models[0])?.id ??
     ""
   );
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof ApiRequestError) return error.message;
-  return error instanceof Error ? error.message : String(error);
 }

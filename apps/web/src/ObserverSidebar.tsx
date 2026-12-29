@@ -10,6 +10,7 @@ import type {
   WorkerView,
 } from "@agent-in-box/protocol";
 import { api } from "./api";
+import { errorMessage } from "./errorMessage";
 import { Select } from "./Select";
 import { ConfirmDialog, ScrollArea } from "./ui";
 import { useModalFocus } from "./useModalFocus";
@@ -404,8 +405,4 @@ export function ObserverSidebar({
       />
     </aside>
   );
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

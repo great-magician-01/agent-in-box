@@ -32,6 +32,7 @@ import type {
   OnboardingCompleteResult,
   OnboardingState,
   CreateProjectBackupRequest,
+  DataRetentionSettings,
   DiagnosticsReport,
   CreateVmSnapshotRequest,
   ProjectBackupImpact,
@@ -569,6 +570,7 @@ export const api = {
     resourcePolicy?: ResourcePolicy;
     security?: SecuritySettings;
     workerLifecycle?: { autoArchiveEnabled: boolean; idleTimeoutMs: number };
+    retention?: DataRetentionSettings;
   }) =>
     apiFetch<SettingsView>("/api/v1/settings", {
       method: "PATCH",

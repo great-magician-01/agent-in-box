@@ -39,7 +39,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
   readonly backupsDirectory: string;
   lastMigrationBackup: MigrationBackupInfo | null = null;
   private readonly logger = new Logger(DatabaseService.name);
-  private readonly appDatabase: AppDatabase;
+  readonly appDatabase: AppDatabase;
   private readonly databaseExisted: boolean;
   private readonly backupKeep: number;
   private readonly checkpointTask: PeriodicTask;
@@ -116,6 +116,10 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     // long read or backup holds a snapshot, the WAL can outgrow the auto
     // threshold, and this folds committed frames back without blocking writers.
     this.checkpointTask.start();
+    // Legacy auto_vacuum conversion and retention index creation deliberately
+    // run in DataRetentionService after HTTP listening. Doing a whole-database
+    // VACUUM or building indexes on a large historical table here can exceed
+    // the desktop startup timeout and leave the user in a restart loop.
   }
 
   async onModuleDestroy(): Promise<void> {

@@ -249,14 +249,7 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
       await fs.promises.rename(temporary, storedPath);
       throwIfUploadCancelled(input.signal);
     } catch (error) {
-      output.destroy();
-      // Windows refuses to unlink a file while the write stream still holds its
-      // handle; wait for close before removing the temporary upload.
-      if (!output.closed) {
-        await new Promise<void>((resolve) => {
-          output.once("close", () => resolve());
-        });
-      }
+      await closeWriteStream(output);
       await fs.promises.rm(temporary, { force: true }).catch(() => undefined);
       await fs.promises.rm(storedPath, { force: true }).catch(() => undefined);
       throwIfUploadCancelled(input.signal);
@@ -400,6 +393,23 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
     }
     return row;
   }
+}
+
+/**
+ * Destroys the write stream and waits until its file handle is closed. On
+ * Windows a file whose handle is still open is only marked for deletion and
+ * stays visible in directory listings, so removing the partial upload before
+ * "close" leaves it behind.
+ */
+async function closeWriteStream(output: fs.WriteStream): Promise<void> {
+  if (output.closed) return;
+  await new Promise<void>((resolve) => {
+    // A close failure must not become an unhandled "error" event; "close"
+    // follows it either way.
+    output.once("error", () => undefined);
+    output.once("close", () => resolve());
+    output.destroy();
+  });
 }
 
 function throwIfUploadCancelled(signal: AbortSignal | undefined): void {

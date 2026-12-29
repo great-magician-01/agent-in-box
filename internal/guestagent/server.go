@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -44,6 +45,24 @@ const (
 
 func validScreenshotSize(width, height int) bool {
 	return width > 0 && height > 0 && int64(width)*int64(height) <= maxScreenshotPixels
+}
+
+// Screenshot compression trades guest CPU for payload size. BestSpeed cuts
+// the encode time of a 1080p frame by roughly two thirds and grows the PNG by
+// 20-50% (BenchmarkScreenshotEncode). The extra bytes cost the host almost
+// nothing, but they are uploaded again to the model provider, so the level
+// can be lowered for a slow uplink.
+func screenshotEncoder() *png.Encoder {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("AGENT_IN_BOX_SCREENSHOT_PNG_LEVEL"))) {
+	case "default":
+		return &png.Encoder{CompressionLevel: png.DefaultCompression}
+	case "bestcompression":
+		return &png.Encoder{CompressionLevel: png.BestCompression}
+	case "none":
+		return &png.Encoder{CompressionLevel: png.NoCompression}
+	default:
+		return &png.Encoder{CompressionLevel: png.BestSpeed}
+	}
 }
 
 // Desktop is implemented by the in-guest display driver (X11 first).
@@ -391,7 +410,7 @@ func (s *Server) screenshot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "screenshot_too_large", "screenshot exceeds the pixel budget")
 		return
 	}
-	if err := png.Encode(&buffer, capture); err != nil {
+	if err := screenshotEncoder().Encode(&buffer, capture); err != nil {
 		writeError(w, http.StatusInternalServerError, "screenshot_failed", err.Error())
 		return
 	}

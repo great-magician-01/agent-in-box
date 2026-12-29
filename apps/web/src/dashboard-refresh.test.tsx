@@ -25,11 +25,13 @@ const resourcePolicy = {
 };
 const security = { requireApprovalForSensitiveActions: false };
 const workerLifecycle = { autoArchiveEnabled: true, idleTimeoutMs: 1_800_000 };
+const retention = { chatRetentionDays: 365 };
 
 const settingsView = {
   resourcePolicy,
   security,
   workerLifecycle,
+  retention,
   dataRoot: "/data",
   dataRootSource: "default" as const,
   onboarding: {} as OnboardingState,

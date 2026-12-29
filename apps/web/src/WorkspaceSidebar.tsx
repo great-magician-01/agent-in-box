@@ -19,6 +19,7 @@ import {
 import type { ProjectView, WorkerView } from "@agent-in-box/protocol";
 import type { AppView } from "./routes";
 import { api, subscribeTaskEvents } from "./api";
+import { errorMessage } from "./errorMessage";
 import {
   THEME_LABELS,
   applyThemePreference,
@@ -471,8 +472,4 @@ export function WorkspaceSidebar({
       </div>
     </aside>
   );
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

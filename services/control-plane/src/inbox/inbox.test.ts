@@ -158,6 +158,58 @@ describe("InboxService", () => {
     expect(await inbox.list()).toHaveLength(0);
     expect(fs.readdirSync(directory)).toHaveLength(0);
   });
+
+  it("removes partial bytes across many aborted uploads under IO load", async () => {
+    // Windows keeps a file visible in directory listings while a handle to
+    // it is open, even after it was removed. Concurrent IO makes the write
+    // stream's handle close late, which used to leave the partial upload
+    // behind once upload() had already rejected.
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "agent-in-box-inbox-noise-"));
+    let noisy = true;
+    const noise = (async () => {
+      const payload = Buffer.alloc(1024 * 1024, 1);
+      let index = 0;
+      while (noisy) {
+        await fs.promises.writeFile(path.join(scratch, `noise-${index++ % 8}.bin`), payload);
+      }
+    })();
+    const leftovers: string[] = [];
+    try {
+      for (let attempt = 0; attempt < 300; attempt += 1) {
+        const abort = new AbortController();
+        let pulls = 0;
+        const stream = new Readable({
+          read() {
+            pulls += 1;
+            if (pulls === 1) {
+              this.push(Buffer.from("partial-bytes"));
+              return;
+            }
+            abort.abort();
+          },
+        });
+        await expect(
+          inbox.upload({
+            fileName: "partial.bin",
+            contentType: "application/octet-stream",
+            projectId: ctx.projectId,
+            stream,
+            declaredBytes: 30,
+            signal: abort.signal,
+          }),
+        ).rejects.toMatchObject({ code: "conflict", message: "投递已取消" });
+        const files = fs.existsSync(directory) ? fs.readdirSync(directory) : [];
+        if (files.length > 0 && leftovers.length < 3) {
+          leftovers.push(`attempt ${attempt}: ${files.length} file(s), first ${files[0]}`);
+        }
+      }
+    } finally {
+      noisy = false;
+      await noise;
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+    expect(leftovers).toEqual([]);
+  }, 120_000);
 });
 
 describe("InboxController upload cancellation signal", () => {

@@ -8,6 +8,7 @@ import type {
   TaskStreamState,
 } from "@agent-in-box/protocol";
 import { api, subscribeTaskEvents } from "./api";
+import { userFacingError } from "./errorMessage";
 import { ProjectManager, type ProjectTab } from "./ProjectManager";
 import { RouterPanel } from "./RouterPanel";
 import { TaskBoard } from "./TaskBoard";
@@ -110,7 +111,7 @@ export function WorkManager({
           }
           setError(null);
         } catch (cause) {
-          setError(errorMessage(cause, "无法读取任务看板，请检查控制平面连接后重试。"));
+          setError(userFacingError(cause, "无法读取任务看板，请检查控制平面连接后重试。"));
         }
       } while (queuedRefreshRef.current);
     } finally {
@@ -164,7 +165,7 @@ export function WorkManager({
       .catch((cause: unknown) => {
         if (active) {
           pendingProjectScrollRef.current = false;
-          setError(errorMessage(cause, "无法读取项目详情，请稍后重试。"));
+          setError(userFacingError(cause, "无法读取项目详情，请稍后重试。"));
         }
       });
     return () => {
@@ -190,7 +191,7 @@ export function WorkManager({
       })
       .catch((cause: unknown) => {
         if (active) {
-          setTaskDetailError(errorMessage(cause, "无法读取任务详情，请稍后重试。"));
+          setTaskDetailError(userFacingError(cause, "无法读取任务详情，请稍后重试。"));
         }
       });
     return () => {
@@ -370,9 +371,4 @@ export function WorkManager({
       )}
     </div>
   );
-}
-
-function errorMessage(error: unknown, fallback = "操作没有完成，请稍后重试。"): string {
-  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-  return /[\u3400-\u9fff]/.test(message) ? message : fallback;
 }

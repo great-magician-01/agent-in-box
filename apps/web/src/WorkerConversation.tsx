@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowDown, MessageSquare, PlugZap, Send, Square } from "lucide-react";
 import type { ConversationMessageRecord, WorkerView } from "@agent-in-box/protocol";
 import { api, subscribeTaskEvents } from "./api";
+import { errorMessage } from "./errorMessage";
 import { MarkdownContent } from "./MarkdownContent";
 import { useConversationScroll } from "./useConversationScroll";
 import {
@@ -395,8 +396,4 @@ function formatClock(value: string): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "";
   return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

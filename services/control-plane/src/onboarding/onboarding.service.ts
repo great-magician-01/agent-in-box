@@ -2,6 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import { Injectable, Optional } from "@nestjs/common";
 import type {
+  DataRetentionSettings,
   OnboardingCompleteResult,
   OnboardingState,
   ResourcePolicy,
@@ -11,6 +12,10 @@ import type {
 } from "@agent-in-box/protocol";
 import { PersistenceError } from "../persistence/errors";
 import { HostInspectionService } from "../host/host-inspection.service";
+import {
+  normalizeRetentionSettings,
+  type RetentionSettingsState,
+} from "../persistence/retention-settings";
 import { SettingsService } from "../settings/settings.service";
 import {
   normalizeDisplayName,
@@ -129,6 +134,14 @@ export class OnboardingService {
     return this.settings.workerLifecyclePolicy();
   }
 
+  retentionSettingsState(): Promise<RetentionSettingsState> {
+    return this.settings.retentionSettingsState();
+  }
+
+  async retentionSettings(): Promise<DataRetentionSettings> {
+    return (await this.retentionSettingsState()).settings;
+  }
+
   async updateSettings(body: unknown): Promise<OnboardingState> {
     const input = asRecord(body);
     const resourcePolicy =
@@ -141,11 +154,14 @@ export class OnboardingService {
       input.workerLifecycle === undefined
         ? undefined
         : normalizeWorkerLifecyclePolicy(input.workerLifecycle);
+    const retention =
+      input.retention === undefined ? undefined : normalizeRetentionSettings(input.retention);
 
     await this.settings.updatePreferences({
       ...(resourcePolicy ? { resourcePolicy } : {}),
       ...(security ? { security } : {}),
       ...(workerLifecycle ? { workerLifecycle } : {}),
+      ...(retention ? { retention } : {}),
     });
     this.invalidateCachedReports();
 

@@ -1206,7 +1206,11 @@ export function Dashboard({
               {settingsSection === "runtime" && (
                 <div className="set-panel">
                   <Suspense fallback={<LoadingState label="正在加载运行环境…" />}>
-                    <VmRuntimeSettings bridge={bridge} host={host} onRefreshHost={reload} />
+                    <VmRuntimeSettings
+                      bridge={bridge}
+                      host={host}
+                      onRefreshHost={() => reload(true)}
+                    />
                   </Suspense>
 
                   {settings ? (

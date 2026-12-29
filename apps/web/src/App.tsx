@@ -11,6 +11,7 @@ import type {
   RuntimeInfo,
 } from "@agent-in-box/protocol";
 import { api, setCsrfToken, UNAUTHORIZED_EVENT } from "./api";
+import { errorMessage } from "./errorMessage";
 import type { RestartRequest } from "./Dashboard";
 import { useDesktop } from "./desktop";
 import { CONTROL_PLANE_STATE_LABELS } from "./format";
@@ -22,6 +23,7 @@ import { WorkspaceSidebar } from "./WorkspaceSidebar";
 import type { ObserverTab } from "./ObserverSidebar";
 import { ToastProvider } from "./ui";
 import { useMediaQuery } from "./useMediaQuery";
+import { usePolling } from "./usePolling";
 import {
   DEFAULT_ROUTE,
   parseRoute,
@@ -105,7 +107,7 @@ export function App(): React.JSX.Element {
             ? { state: "checking" }
             : {
                 state: "unreachable",
-                message: error instanceof Error ? error.message : String(error),
+                message: errorMessage(error),
               },
         );
       }
@@ -476,28 +478,32 @@ function AuthenticatedApp({
     });
   }, [onboarding, pendingRestart, connection]);
 
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      if (document.hidden) return;
+  // Only poll while offline or waiting for a restart to finish; a healthy app
+  // relies on its event stream instead of a permanent 3s timer.
+  usePolling(
+    async () => {
       if (connection.state === "offline") {
-        void refresh(true);
+        await refresh(true);
         return;
       }
-      if (pendingRestart) {
-        void api
-          .health()
-          .then((health) => {
-            if (health.startedAt !== pendingRestart.previousStartedAt) {
-              setPendingRestart(null);
-              setRestartMessage(null);
-              void refresh(true);
-            }
-          })
-          .catch(() => undefined);
+      if (!pendingRestart) return;
+      try {
+        const health = await api.health();
+        if (health.startedAt !== pendingRestart.previousStartedAt) {
+          setPendingRestart(null);
+          setRestartMessage(null);
+          void refresh(true);
+        }
+      } catch {
+        // The next tick retries while the restart is still pending.
       }
-    }, 3000);
-    return () => window.clearInterval(timer);
-  }, [connection.state, pendingRestart, refresh]);
+    },
+    {
+      intervalMs: 3000,
+      enabled: connection.state === "offline" || pendingRestart !== null,
+      refreshOnVisible: false,
+    },
+  );
 
   const completed = useCallback(
     async (result: OnboardingCompleteResult) => {
@@ -889,8 +895,4 @@ function AuthenticatedApp({
       )}
     </div>
   );
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

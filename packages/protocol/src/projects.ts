@@ -1,0 +1,152 @@
+// Projects, task board projections and task commands.
+
+import type { Id, IsoTimestamp, OsFamily, VmPowerState } from "./common";
+import type {
+  ConversationRecord,
+  ProjectAgentConfig,
+  ProjectRecord,
+  ProjectVmBindingRecord,
+  ProjectWorkspaceConfig,
+  TaskEventRecord,
+  TaskRecord,
+  VmInstanceRecord,
+  WorkerRecord,
+} from "./records";
+import type { VmActiveWorkerView, VmProjectReference } from "./vm-lifecycle";
+import type { ResourceReport } from "./host";
+
+/* Phase 5: projects, durable per-VM queues and task board projections. */
+export interface ProjectActivityRecord {
+  id: number;
+  projectId: Id;
+  type: string;
+  payload: unknown;
+  createdAt: IsoTimestamp;
+}
+
+export interface TaskArtifactRecord {
+  id: Id;
+  projectId: Id;
+  taskId: Id;
+  name: string;
+  relativePath: string;
+  mediaType: string;
+  sizeBytes: number;
+  sha256: string;
+  createdAt: IsoTimestamp;
+  verifiedAt: IsoTimestamp | null;
+}
+
+export interface ProjectBindingView {
+  binding: ProjectVmBindingRecord;
+  vm: VmInstanceRecord;
+  sharedProjects: VmProjectReference[];
+  sharedActiveTaskCount: number;
+  /** Workers of this project currently attached to this VM. */
+  activeWorkers: VmActiveWorkerView[];
+  /** Active tasks of this project on this VM, including waiting states. */
+  queueDepth: number;
+}
+
+export interface ProjectView {
+  project: ProjectRecord;
+  bindings: ProjectBindingView[];
+  conversationCount: number;
+  activeTaskCount: number;
+  activeWorkerCount: number;
+}
+
+export interface ProjectDetail extends ProjectView {
+  conversations: ConversationRecord[];
+  activities: ProjectActivityRecord[];
+  artifacts: TaskArtifactRecord[];
+}
+
+export interface ProjectCreateRequest {
+  name: string;
+  description?: string;
+  workspaceConfig?: ProjectWorkspaceConfig;
+  agentConfig?: ProjectAgentConfig;
+}
+
+export interface ProjectUpdateRequest {
+  name?: string;
+  description?: string;
+  workspaceConfig?: ProjectWorkspaceConfig;
+  agentConfig?: ProjectAgentConfig;
+}
+
+export interface ProjectBindingRequest {
+  vmId: Id;
+  guestWorkspacePath: string;
+  isPrimary?: boolean;
+}
+
+export interface ProjectBindingUpdateRequest {
+  guestWorkspacePath?: string;
+  isPrimary?: boolean;
+}
+
+export interface TaskCreateRequest {
+  projectId: Id;
+  vmId: Id;
+  originConversationId?: Id;
+  objective: string;
+  priority?: number;
+  parentTaskId?: Id | null;
+  dependsOn?: Id[];
+}
+
+export interface TaskCreateResult {
+  task: TaskRecord;
+  created: boolean;
+}
+
+export interface TaskBoardItem extends TaskRecord {
+  dependencyIds: Id[];
+  /** One-based position among runnable queued tasks on this VM; null otherwise. */
+  queuePosition: number | null;
+  /** Power state of the task's target VM at snapshot time. */
+  vmPowerState: VmPowerState;
+  /** Guest OS of the task's target VM at snapshot time. */
+  vmOsFamily: OsFamily;
+}
+
+export interface TaskBoardSnapshot {
+  tasks: TaskBoardItem[];
+  projects: ProjectRecord[];
+  vms: VmInstanceRecord[];
+  workers: WorkerRecord[];
+  /** Filled by the HTTP board route so all pages share one resource read model. */
+  resources?: ResourceReport;
+  snapshotAt: IsoTimestamp;
+  eventCursor: number;
+}
+
+export interface TaskDetail {
+  task: TaskBoardItem;
+  dependencies: TaskRecord[];
+  events: TaskEventRecord[];
+  artifacts: TaskArtifactRecord[];
+  /** True when older events exist beyond the returned page. */
+  eventsTruncated: boolean;
+  /**
+   * Offset for the next older events page (`eventOffset` query parameter);
+   * null when the returned page already reaches the oldest event.
+   */
+  eventsNextOffset: number | null;
+}
+
+export interface TaskArtifactInput {
+  relativePath: string;
+  sha256: string;
+  sizeBytes?: number;
+  name?: string;
+  mediaType?: string;
+}
+
+export interface TaskCompletionInput {
+  summary: string;
+  result?: unknown;
+  artifacts?: TaskArtifactInput[];
+}

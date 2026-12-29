@@ -18,6 +18,7 @@ import type {
 } from "@agent-in-box/protocol";
 import { ACTIVE_TASK_STATUSES } from "@agent-in-box/protocol";
 import { nowIso } from "../persistence/time";
+import { PeriodicTask } from "../runtime/periodic-task";
 import { KYSELY } from "../persistence/tokens";
 import type { DatabaseSchema } from "../persistence/schema";
 import { OutboxRepository } from "../persistence/repositories/outbox-repository";
@@ -83,7 +84,7 @@ export class ResourceManagerService implements OnModuleInit, OnModuleDestroy {
   private readonly now: () => Date;
   private readonly tickIntervalMs: number;
   private readonly autoTick: boolean;
-  private timer: NodeJS.Timeout | null = null;
+  private readonly tickTask: PeriodicTask;
   private ticking = false;
   private stopped = false;
   private reconcilePromise: Promise<ResourceReconcileResult> | null = null;
@@ -104,18 +105,23 @@ export class ResourceManagerService implements OnModuleInit, OnModuleDestroy {
     const defaultTick = Number.isFinite(envTick) && envTick > 0 ? envTick : 5000;
     this.tickIntervalMs = Math.max(1000, options.tickIntervalMs ?? defaultTick);
     this.autoTick = options.autoTick ?? true;
+    this.tickTask = new PeriodicTask({
+      name: "resources.reconcile",
+      intervalMs: this.tickIntervalMs,
+      runImmediately: true,
+      logger: this.logger,
+      task: () => this.tick(),
+    });
   }
 
   onModuleInit(): void {
     if (!this.autoTick) return;
-    setTimeout(() => void this.tick(), 0).unref();
-    this.timer = setInterval(() => void this.tick(), this.tickIntervalMs);
-    this.timer.unref();
+    this.tickTask.start();
   }
 
   onModuleDestroy(): void {
     this.stopped = true;
-    if (this.timer) clearInterval(this.timer);
+    this.tickTask.stop();
   }
 
   async report(): Promise<ResourceReport> {
@@ -565,17 +571,12 @@ export class ResourceManagerService implements OnModuleInit, OnModuleDestroy {
         .where("id", "=", vmId)
         .execute();
       if (current.power_state !== to) {
-        await trx
-          .insertInto("outbox")
-          .values({
-            topic: "vm.power_changed",
-            payload_json: JSON.stringify({ vmId, from: current.power_state, to, trigger }),
-            created_at: now,
-            published_at: null,
-            attempts: 0,
-            last_error: null,
-          })
-          .execute();
+        await this.outbox.append(
+          "vm.power_changed",
+          { vmId, from: current.power_state, to, trigger },
+          now,
+          trx,
+        );
       }
     });
   }

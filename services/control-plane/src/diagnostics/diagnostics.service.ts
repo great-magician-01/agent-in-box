@@ -3,7 +3,7 @@ import { access, readdir, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { Inject, Injectable } from "@nestjs/common";
+import { Inject, Injectable, Optional } from "@nestjs/common";
 import { PROTOCOL_VERSION, type DiagnosticsReport } from "@agent-in-box/protocol";
 import { sql, type Kysely } from "kysely";
 import { KYSELY } from "../persistence/tokens";
@@ -11,8 +11,12 @@ import type { DatabaseSchema } from "../persistence/schema";
 import { DatabaseService } from "../persistence/database.service";
 import { appliedMigrationIds, pendingMigrationIds } from "../persistence/migrations";
 import { listMigrationBackups, readTextTail } from "../persistence/migration-backup";
+import { effectiveRetentionPolicyState } from "../persistence/retention-settings";
+import { databaseSpace, type DatabaseSpace } from "../persistence/space";
+import { DataRetentionService } from "../persistence/services/data-retention.service";
 import { SettingsService } from "../settings/settings.service";
 import { diskSpace } from "../storage/fs-utils";
+import { periodicTaskSnapshots } from "../runtime/periodic-task";
 import { redactText } from "../security/redaction";
 
 const COUNTED_TABLES = [
@@ -23,9 +27,18 @@ const COUNTED_TABLES = [
   "conversations",
   "tasks",
   "task_events",
+  "project_activities",
   "task_artifacts",
   "workers",
   "worker_archives",
+  "worker_resume_contexts",
+  "worker_inputs",
+  "conversation_messages",
+  "router_messages",
+  "router_tool_calls",
+  "model_requests",
+  "processed_events",
+  "idempotency_keys",
   "cua_actions",
   "cua_screenshots",
   "human_verifications",
@@ -33,11 +46,16 @@ const COUNTED_TABLES = [
   "inbox_files",
   "bot_events",
   "bot_outbound",
+  "bot_turns",
   "auth_sessions",
   "outbox",
 ] as const;
 
 const LOW_SPACE_WARNING_BYTES = 2 * 1024 * 1024 * 1024;
+/** A WAL or freelist above this is worth reporting before the next maintenance pass. */
+const LARGE_RECLAIMABLE_BYTES = 64 * 1024 * 1024;
+/** A freelist below this share of the file is normal churn, not growth. */
+const LARGE_RECLAIMABLE_SHARE = 0.25;
 const DEFAULT_LOG_BYTES = 256 * 1024;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 const WARNING =
@@ -71,12 +89,40 @@ async function fileSize(file: string): Promise<number> {
   return info?.size ?? 0;
 }
 
+/**
+ * Space-reclamation warnings for diagnostics. A database without incremental
+ * vacuum cannot reclaim its freelist in the next maintenance pass, so the
+ * "will be reclaimed" hint is only emitted when incremental vacuum is active;
+ * otherwise it would contradict the warning above it.
+ */
+export function databaseSpaceWarnings(
+  space: Pick<DatabaseSpace, "autoVacuum" | "reclaimableBytes">,
+  databaseSize: number,
+  walSize: number,
+): string[] {
+  const reclaimableThreshold = Math.max(
+    LARGE_RECLAIMABLE_BYTES,
+    databaseSize * LARGE_RECLAIMABLE_SHARE,
+  );
+  const warnings: string[] = [];
+  if (space.autoVacuum === "none") {
+    warnings.push("未启用增量 vacuum，删除后的空闲页不会归还操作系统");
+  } else if (space.autoVacuum === "incremental" && space.reclaimableBytes > reclaimableThreshold) {
+    warnings.push("空闲页较多，将在下一轮维护时回收");
+  }
+  if (walSize > LARGE_RECLAIMABLE_BYTES) {
+    warnings.push("WAL 较大，将在下一轮维护时截断");
+  }
+  return warnings;
+}
+
 @Injectable()
 export class DiagnosticsService {
   constructor(
     private readonly database: DatabaseService,
     private readonly settings: SettingsService,
     @Inject(KYSELY) private readonly db: Kysely<DatabaseSchema>,
+    @Optional() private readonly retention?: DataRetentionService,
   ) {}
 
   async report(): Promise<DiagnosticsReport> {
@@ -103,6 +149,15 @@ export class DiagnosticsService {
 
     const quickCheckRows = await sql<{ quick_check: string }>`pragma quick_check`.execute(this.db);
     const quickCheck = quickCheckRows.rows[0]?.quick_check ?? "unknown";
+    const [databaseSize, walSize, shmSize, dbSpace] = await Promise.all([
+      fileSize(this.database.filename),
+      fileSize(`${this.database.filename}-wal`),
+      fileSize(`${this.database.filename}-shm`),
+      databaseSpace(this.db),
+    ]);
+    const retentionState = await effectiveRetentionPolicyState(this.db);
+    const retention = retentionState.policy;
+    const spaceWarnings = databaseSpaceWarnings(dbSpace, databaseSize, walSize);
     const host = process.env.CONTROL_PLANE_HOST?.trim() || "127.0.0.1";
     const loopbackOnly = LOOPBACK_HOSTS.has(host);
 
@@ -133,6 +188,21 @@ export class DiagnosticsService {
         status:
           space.totalBytes === 0 || space.freeBytes >= LOW_SPACE_WARNING_BYTES ? "ok" : "warning",
         detail: `可用 ${space.freeBytes} / 总计 ${space.totalBytes} 字节`,
+      },
+      {
+        name: "数据库空间回收",
+        status: spaceWarnings.length === 0 ? "ok" : "warning",
+        detail: [
+          `auto_vacuum=${dbSpace.autoVacuum}，空闲页 ${dbSpace.freelistCount}（${dbSpace.reclaimableBytes} 字节），WAL ${walSize} 字节`,
+          ...spaceWarnings,
+        ].join("；"),
+      },
+      {
+        name: "数据保留设置",
+        status: retentionState.corrupted ? "warning" : "ok",
+        detail: retentionState.corrupted
+          ? "存储的聊天保留设置已损坏，当前按默认值展示并暂停聊天清理；在设置页重新保存有效值即可修复"
+          : `聊天记录保留 ${retention.conversationDays} 天（0 表示永久保留）`,
       },
       {
         name: "本机回环监听",
@@ -169,9 +239,9 @@ export class DiagnosticsService {
         loopbackOnly,
       },
       database: {
-        sizeBytes: await fileSize(this.database.filename),
-        walBytes: await fileSize(`${this.database.filename}-wal`),
-        shmBytes: await fileSize(`${this.database.filename}-shm`),
+        sizeBytes: databaseSize,
+        walBytes: walSize,
+        shmBytes: shmSize,
         appliedMigrations: applied,
         pendingMigrations: pending,
         quickCheck,
@@ -182,6 +252,19 @@ export class DiagnosticsService {
           sha256: backup.sha256,
           createdAt: backup.createdAt,
         })),
+        space: {
+          pageSize: dbSpace.pageSize,
+          pageCount: dbSpace.pageCount,
+          freelistCount: dbSpace.freelistCount,
+          reclaimableBytes: dbSpace.reclaimableBytes,
+          autoVacuum: dbSpace.autoVacuum,
+        },
+        retention: {
+          ...retention,
+          corrupted: retentionState.corrupted,
+          lastRunAt: this.retention?.lastRunAt ?? null,
+          lastRun: this.retention?.lastResult ?? null,
+        },
       },
       storage: {
         freeBytes: space.freeBytes,
@@ -195,6 +278,7 @@ export class DiagnosticsService {
         pendingOutbox,
         unreadNotifications,
       },
+      scheduler: periodicTaskSnapshots(),
       settings: {
         resourcePolicy: settings.resourcePolicy,
         security: settings.security,

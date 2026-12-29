@@ -1,7 +1,8 @@
 import os from "node:os";
 import path from "node:path";
-import { Injectable } from "@nestjs/common";
+import { Injectable, Optional } from "@nestjs/common";
 import type {
+  DataRetentionSettings,
   OnboardingCompleteResult,
   OnboardingState,
   ResourcePolicy,
@@ -10,6 +11,11 @@ import type {
   WorkerLifecyclePolicy,
 } from "@agent-in-box/protocol";
 import { PersistenceError } from "../persistence/errors";
+import { HostInspectionService } from "../host/host-inspection.service";
+import {
+  normalizeRetentionSettings,
+  type RetentionSettingsState,
+} from "../persistence/retention-settings";
 import { SettingsService } from "../settings/settings.service";
 import {
   normalizeDisplayName,
@@ -38,7 +44,14 @@ export class OnboardingService {
   constructor(
     private readonly settings: SettingsService,
     private readonly storage: StorageService,
+    @Optional() private readonly host?: HostInspectionService,
   ) {}
+
+  /** Settings and data-root choices change host/disk facts cached for the UI. */
+  private invalidateCachedReports(): void {
+    this.storage.invalidateReportCache();
+    this.host?.invalidate();
+  }
 
   async state(): Promise<OnboardingState> {
     const configuration = this.storage.configurationStatus();
@@ -104,6 +117,7 @@ export class OnboardingService {
       throw error;
     }
 
+    this.invalidateCachedReports();
     const configuration = this.storage.configurationStatus();
     const state = await this.settings.onboardingState({
       dataRoot: moving ? targetRoot : currentRoot,
@@ -120,6 +134,14 @@ export class OnboardingService {
     return this.settings.workerLifecyclePolicy();
   }
 
+  retentionSettingsState(): Promise<RetentionSettingsState> {
+    return this.settings.retentionSettingsState();
+  }
+
+  async retentionSettings(): Promise<DataRetentionSettings> {
+    return (await this.retentionSettingsState()).settings;
+  }
+
   async updateSettings(body: unknown): Promise<OnboardingState> {
     const input = asRecord(body);
     const resourcePolicy =
@@ -132,12 +154,16 @@ export class OnboardingService {
       input.workerLifecycle === undefined
         ? undefined
         : normalizeWorkerLifecyclePolicy(input.workerLifecycle);
+    const retention =
+      input.retention === undefined ? undefined : normalizeRetentionSettings(input.retention);
 
     await this.settings.updatePreferences({
       ...(resourcePolicy ? { resourcePolicy } : {}),
       ...(security ? { security } : {}),
       ...(workerLifecycle ? { workerLifecycle } : {}),
+      ...(retention ? { retention } : {}),
     });
+    this.invalidateCachedReports();
 
     return this.state();
   }

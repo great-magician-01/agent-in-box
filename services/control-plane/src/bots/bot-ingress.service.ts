@@ -9,6 +9,7 @@ import {
 import type { Kysely } from "kysely";
 import type { BotPlatform } from "@agent-in-box/protocol";
 import { OutboxRepository } from "../persistence/repositories/outbox-repository";
+import { PeriodicTask } from "../runtime/periodic-task";
 import type { DatabaseSchema } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
 import { KYSELY } from "../persistence/tokens";
@@ -49,7 +50,7 @@ export class BotIngressDispatcherService implements OnModuleInit, OnModuleDestro
   private readonly maxAttempts: number;
   private readonly processingTimeoutMs: number;
   private readonly now: () => Date;
-  private timer: NodeJS.Timeout | null = null;
+  private readonly tickTask: PeriodicTask;
   private ticking = false;
   private stopped = false;
 
@@ -69,17 +70,22 @@ export class BotIngressDispatcherService implements OnModuleInit, OnModuleDestro
     this.maxAttempts = Math.max(1, options.maxAttempts ?? 3);
     this.processingTimeoutMs = Math.max(30_000, options.processingTimeoutMs ?? 5 * 60_000);
     this.now = options.now ?? (() => new Date());
+    this.tickTask = new PeriodicTask({
+      name: "bots.ingress",
+      intervalMs: this.tickIntervalMs,
+      logger: this.logger,
+      task: () => this.tick(),
+    });
   }
 
   onModuleInit(): void {
     if (!this.autoTick) return;
-    this.timer = setInterval(() => void this.tick(), this.tickIntervalMs);
-    this.timer.unref();
+    this.tickTask.start();
   }
 
   onModuleDestroy(): void {
     this.stopped = true;
-    if (this.timer) clearInterval(this.timer);
+    this.tickTask.stop();
   }
 
   async tick(): Promise<void> {

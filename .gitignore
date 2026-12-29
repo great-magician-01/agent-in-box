@@ -34,3 +34,6 @@ downloads/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+
+# Local workspace state
+.zcode/

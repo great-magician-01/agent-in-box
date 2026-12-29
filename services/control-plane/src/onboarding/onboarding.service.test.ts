@@ -7,6 +7,7 @@ import { AppDatabase } from "../persistence/database";
 import type { DatabaseService } from "../persistence/database.service";
 import { SettingsService, normalizeResourcePolicy } from "../settings/settings.service";
 import { StorageService } from "../storage/storage.service";
+import { OnboardingController } from "./onboarding.controller";
 import { OnboardingService } from "./onboarding.service";
 
 const GIB = 1024 * 1024 * 1024;
@@ -181,6 +182,49 @@ describe("onboarding", () => {
       idleSuspendTimeoutMs: 60 * 60_000,
     });
     expect(state.security.requireApprovalForSensitiveActions).toBe(false);
+  });
+
+  it("stores the chat retention window and rejects an invalid one", async () => {
+    const fixture = await createFixture();
+    expect(await fixture.onboarding.retentionSettings()).toEqual({ chatRetentionDays: 365 });
+
+    await fixture.onboarding.updateSettings({ retention: { chatRetentionDays: 30 } });
+    expect(await fixture.onboarding.retentionSettings()).toEqual({ chatRetentionDays: 30 });
+
+    await expect(
+      fixture.onboarding.updateSettings({ retention: { chatRetentionDays: -1 } }),
+    ).rejects.toThrow("保留时长");
+    expect(await fixture.onboarding.retentionSettings()).toEqual({ chatRetentionDays: 30 });
+  });
+
+  it("degrades corrupt retention settings in the settings API and repairs them via PATCH", async () => {
+    const fixture = await createFixture();
+    const controller = new OnboardingController(fixture.onboarding);
+    await fixture.app.db
+      .insertInto("app_settings")
+      .values({
+        key: "retention",
+        value_json: "{not json",
+        updated_at: "2026-12-29T00:00:00.000Z",
+      })
+      .execute();
+
+    const degraded = await controller.settings();
+    expect(degraded.retention).toEqual({ chatRetentionDays: 365 });
+    expect(degraded.retentionCorrupted).toBe(true);
+
+    // An unrelated PATCH must keep working and keep showing the warning.
+    const unrelated = await controller.updateSettings({
+      security: { requireApprovalForSensitiveActions: false },
+    });
+    expect(unrelated.retention).toEqual({ chatRetentionDays: 365 });
+    expect(unrelated.retentionCorrupted).toBe(true);
+
+    // Saving a valid value overwrites the corrupt row and clears the warning.
+    const repaired = await controller.updateSettings({ retention: { chatRetentionDays: 45 } });
+    expect(repaired.retention).toEqual({ chatRetentionDays: 45 });
+    expect(repaired.retentionCorrupted).toBeUndefined();
+    expect((await fixture.onboarding.retentionSettingsState()).corrupted).toBe(false);
   });
 });
 

@@ -30,8 +30,10 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { api, ApiRequestError, subscribeTaskEvents } from "./api";
+import { api, subscribeTaskEvents } from "./api";
+import { apiErrorMessage } from "./errorMessage";
 import { formatDate } from "./format";
+import { usePolling } from "./usePolling";
 import { Select } from "./Select";
 import {
   ConfirmDialog,
@@ -183,7 +185,7 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
       setOverview(await api.bots());
       setLoadError(null);
     } catch (cause) {
-      setLoadError(errorMessage(cause));
+      setLoadError(apiErrorMessage(cause));
     } finally {
       setLoading(false);
     }
@@ -193,12 +195,10 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
     void reload();
   }, [reload]);
 
-  useEffect(() => subscribeTaskEvents(() => void reload(true)), [reload]);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => void reload(true), 5000);
-    return () => window.clearInterval(timer);
-  }, [reload]);
+  // Polling pauses while the tab is hidden, refreshes once on return, and
+  // coalesces event/in-flight triggers through the shared hook.
+  const { refresh } = usePolling(() => reload(true), { intervalMs: 5000 });
+  useEffect(() => subscribeTaskEvents(() => refresh()), [refresh]);
 
   async function run(action: () => Promise<void>, scope: BotErrorScope): Promise<void> {
     setBusy(true);
@@ -209,7 +209,7 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
       // must not erase feedback that belongs to the operation the user ran.
       await reload(true);
     } catch (cause) {
-      setActionError({ scope, message: errorMessage(cause) });
+      setActionError({ scope, message: apiErrorMessage(cause) });
     } finally {
       setBusy(false);
     }
@@ -290,7 +290,7 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
           }
         } catch (cause) {
           toast.error("机器人账号已保存，但连接测试失败", {
-            description: `${errorMessage(cause)}。请检查 Secret 与平台配置后再启用。`,
+            description: `${apiErrorMessage(cause)}。请检查 Secret 与平台配置后再启用。`,
           });
         }
       } else if (bridge) {
@@ -338,7 +338,7 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
         // The account is already gone; surface the leftover secret instead of
         // pretending the credential was removed.
         toast.error("机器人已删除，但安全存储中的凭据没有清理", {
-          description: `${errorMessage(cause)}。请在系统安全存储中手动删除。`,
+          description: `${apiErrorMessage(cause)}。请在系统安全存储中手动删除。`,
         });
       }
     }
@@ -573,7 +573,7 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
       setPending(null);
       await reload(true);
     } catch (cause) {
-      setDialogError(errorMessage(cause));
+      setDialogError(apiErrorMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -1412,10 +1412,4 @@ function stateClass(state: BotRuntimeState): string {
   if (state === "degraded" || state === "connecting") return "warn";
   if (state === "disconnected") return "warn";
   return "";
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof ApiRequestError) return error.message;
-  if (error instanceof Error && /[\u4e00-\u9fff]/.test(error.message)) return error.message;
-  return "操作没有完成，请检查网络连接或控制平面状态后重试";
 }

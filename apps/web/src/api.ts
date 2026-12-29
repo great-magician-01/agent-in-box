@@ -32,6 +32,7 @@ import type {
   OnboardingCompleteResult,
   OnboardingState,
   CreateProjectBackupRequest,
+  DataRetentionSettings,
   DiagnosticsReport,
   CreateVmSnapshotRequest,
   ProjectBackupImpact,
@@ -319,9 +320,13 @@ export const TASK_EVENTS_PATH = "/api/v1/events/ws";
 /**
  * Server invalidations are hints, not exact change records. Listeners may
  * declare the topics they care about; a listener without topics still receives
- * every invalidation (backwards compatible with servers that omit topics).
+ * every untargeted invalidation (backwards compatible with servers that omit
+ * topics). Targeted topics below are only delivered to explicit subscribers.
  */
 export type TaskStreamTopic = string;
+
+/** Topic families pushed only to listeners that explicitly subscribe to them. */
+const TARGETED_TOPIC_ROOTS = new Set(["notification"]);
 
 interface TaskStreamListener {
   onInvalidate: () => void;
@@ -351,12 +356,22 @@ function canonicalTopic(topic: string): string {
   return lower.endsWith("s") ? lower.slice(0, -1) : lower;
 }
 
+function isTargetedTopic(topic: string): boolean {
+  const canonical = canonicalTopic(topic);
+  return TARGETED_TOPIC_ROOTS.has(canonical.split(".")[0] ?? "");
+}
+
 function listenerWantsTopics(
   listener: TaskStreamListener,
   topics: readonly TaskStreamTopic[] | null,
 ): boolean {
-  if (!listener.topics || listener.topics.size === 0 || topics === null || topics.length === 0) {
-    return true;
+  // A null/empty topic list is a full-sync hint (reconnect) or an unlabelled
+  // invalidation; every listener refreshes for it.
+  if (topics === null || topics.length === 0) return true;
+  if (!listener.topics || listener.topics.size === 0) {
+    // Untargeted listeners keep their broad behaviour, but notification pushes
+    // belong only to the notification center and must not reload every page.
+    return !topics.every(isTargetedTopic);
   }
   for (const topic of topics) {
     const canonical = canonicalTopic(topic);
@@ -588,16 +603,21 @@ export const api = {
     resourcePolicy?: ResourcePolicy;
     security?: SecuritySettings;
     workerLifecycle?: { autoArchiveEnabled: boolean; idleTimeoutMs: number };
+    retention?: DataRetentionSettings;
   }) =>
     apiFetch<SettingsView>("/api/v1/settings", {
       method: "PATCH",
       body: JSON.stringify(body),
     }),
-  hostInspection: (dataRoot?: string) =>
-    apiFetch<HostInspectionReport>(
-      `/api/v1/host/inspection${dataRoot ? `?dataRoot=${encodeURIComponent(dataRoot)}` : ""}`,
-    ),
-  storage: () => apiFetch<StorageReport>("/api/v1/storage"),
+  hostInspection: (dataRoot?: string, options: { fresh?: boolean } = {}) => {
+    const query = new URLSearchParams();
+    if (dataRoot) query.set("dataRoot", dataRoot);
+    if (options.fresh) query.set("refresh", "1");
+    const encoded = query.toString();
+    return apiFetch<HostInspectionReport>(`/api/v1/host/inspection${encoded ? `?${encoded}` : ""}`);
+  },
+  storage: (options: { fresh?: boolean } = {}) =>
+    apiFetch<StorageReport>(`/api/v1/storage${options.fresh ? "?refresh=1" : ""}`),
   validateStorage: (path: string) =>
     apiFetch<StorageValidation>("/api/v1/storage/validate", {
       method: "POST",

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { Injectable, type OnModuleDestroy, type OnModuleInit } from "@nestjs/common";
+import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from "@nestjs/common";
 import {
   ensureStorageLayout,
   resolveDataRoot,
@@ -9,6 +9,7 @@ import {
   type StorageLayout,
 } from "@agent-in-box/config";
 import type { Kysely } from "kysely";
+import { PeriodicTask } from "../runtime/periodic-task";
 import { AppDatabase } from "./database";
 import type { DatabaseSchema } from "./schema";
 import {
@@ -19,6 +20,9 @@ import {
 import { appliedMigrationIds, pendingMigrationIds } from "./migrations";
 
 export const DATA_ROOT_MARKER_FILENAME = ".agent-in-box-data-root";
+
+/** PASSIVE checkpoints are cheap when the WAL is empty and keep it bounded. */
+const WAL_CHECKPOINT_INTERVAL_MS = 10 * 60_000;
 
 function readBackupKeep(): number {
   const raw = Number(process.env.AGENT_IN_BOX_MIGRATION_BACKUP_KEEP);
@@ -34,9 +38,11 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
   readonly layout: StorageLayout;
   readonly backupsDirectory: string;
   lastMigrationBackup: MigrationBackupInfo | null = null;
-  private readonly appDatabase: AppDatabase;
+  private readonly logger = new Logger(DatabaseService.name);
+  readonly appDatabase: AppDatabase;
   private readonly databaseExisted: boolean;
   private readonly backupKeep: number;
+  private readonly checkpointTask: PeriodicTask;
 
   constructor() {
     const resolved = resolveDataRoot();
@@ -59,6 +65,13 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     this.databaseExisted = fs.existsSync(this.filename);
     this.backupKeep = readBackupKeep();
     this.appDatabase = AppDatabase.open({ filename: this.filename });
+    // PASSIVE checkpoints are cheap when the WAL is empty and keep it bounded.
+    this.checkpointTask = new PeriodicTask({
+      name: "database.wal-checkpoint",
+      intervalMs: WAL_CHECKPOINT_INTERVAL_MS,
+      logger: this.logger,
+      task: () => this.appDatabase.checkpoint("PASSIVE"),
+    });
   }
 
   get db(): Kysely<DatabaseSchema> {
@@ -99,9 +112,18 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       });
     }
     await this.appDatabase.migrate();
+    // Periodic PASSIVE checkpoints complement SQLite's auto-checkpoint: if a
+    // long read or backup holds a snapshot, the WAL can outgrow the auto
+    // threshold, and this folds committed frames back without blocking writers.
+    this.checkpointTask.start();
+    // Legacy auto_vacuum conversion and retention index creation deliberately
+    // run in DataRetentionService after HTTP listening. Doing a whole-database
+    // VACUUM or building indexes on a large historical table here can exceed
+    // the desktop startup timeout and leave the user in a restart loop.
   }
 
   async onModuleDestroy(): Promise<void> {
+    this.checkpointTask.stop();
     await this.appDatabase.close();
   }
 

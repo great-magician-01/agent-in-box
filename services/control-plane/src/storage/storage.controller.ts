@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Post } from "@nestjs/common";
+import { Body, Controller, Get, HttpCode, HttpStatus, Post, Query } from "@nestjs/common";
 import type {
   StorageCleanupResult,
   StorageMigrationResult,
@@ -20,8 +20,8 @@ export class StorageController {
   constructor(private readonly storage: StorageService) {}
 
   @Get()
-  report(): Promise<StorageReport> {
-    return this.storage.getReport();
+  report(@Query("refresh") refresh?: string): Promise<StorageReport> {
+    return this.storage.getReport({ fresh: refresh === "1" || refresh === "true" });
   }
 
   @Post("validate")

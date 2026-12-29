@@ -1,5 +1,6 @@
 import os from "node:os";
 import path from "node:path";
+import type { HostInspectionReport } from "@agent-in-box/protocol";
 import { describe, expect, it, vi } from "vitest";
 import {
   buildHostInspection,
@@ -154,9 +155,12 @@ describe("host inspection", () => {
   });
 
   it("merges concurrent inspections per data root", async () => {
-    const service = new HostInspectionService({
-      dataRoot: path.join(os.tmpdir(), "aib-host-inspection"),
-    } as never);
+    const service = new HostInspectionService(
+      {
+        dataRoot: path.join(os.tmpdir(), "aib-host-inspection"),
+      } as never,
+      { ttlMs: 0 },
+    );
     const internal = service as unknown as {
       inspectOnce: (root: string) => Promise<unknown>;
     };
@@ -171,5 +175,146 @@ describe("host inspection", () => {
 
     await service.inspect(process.cwd());
     expect(spy).toHaveBeenCalledTimes(3);
+  });
+
+  it("reuses a report for the TTL, isolates data roots, and refreshes on demand", async () => {
+    let now = 1_000_000;
+    const service = new HostInspectionService(
+      {
+        dataRoot: path.join(os.tmpdir(), "aib-host-inspection"),
+      } as never,
+      { ttlMs: 60_000, now: () => now },
+    );
+    const internal = service as unknown as {
+      inspectOnce: (root: string) => Promise<{ root: string }>;
+    };
+    const spy = vi
+      .spyOn(internal, "inspectOnce")
+      .mockImplementation(async (root: string) => ({ root }));
+
+    const first = await service.inspect();
+    expect(await service.inspect()).toBe(first);
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    // A different data root has its own cache entry.
+    const otherRoot = path.resolve(process.cwd());
+    await service.inspect(process.cwd());
+    await service.inspect(process.cwd());
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy).toHaveBeenLastCalledWith(otherRoot);
+
+    // Explicit refresh bypasses and refreshes the cache; the next read reuses it.
+    const refreshed = await service.inspect(undefined, { fresh: true });
+    expect(spy).toHaveBeenCalledTimes(3);
+    expect(await service.inspect()).toBe(refreshed);
+
+    // Invalidation drops the entry for the next read.
+    service.invalidate();
+    await service.inspect();
+    expect(spy).toHaveBeenCalledTimes(4);
+
+    // Expiry after the TTL forces a new probe.
+    now += 60_001;
+    await service.inspect();
+    expect(spy).toHaveBeenCalledTimes(5);
+  });
+
+  it("does not cache a probe invalidated while it was in flight", async () => {
+    const service = new HostInspectionService(
+      { dataRoot: path.join(os.tmpdir(), "aib-host-inspection") } as never,
+      { ttlMs: 60_000 },
+    );
+    const internal = service as unknown as {
+      inspectOnce: (root: string) => Promise<unknown>;
+    };
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const spy = vi.spyOn(internal, "inspectOnce").mockImplementation(async () => {
+      await gate;
+      return {};
+    });
+
+    const inFlight = service.inspect();
+    await Promise.resolve();
+    service.invalidate();
+    release();
+    await inFlight;
+
+    await service.inspect();
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it("starts a fresh probe instead of joining an in-flight one and keeps its report cached", async () => {
+    const service = new HostInspectionService(
+      { dataRoot: path.join(os.tmpdir(), "aib-host-inspection") } as never,
+      { ttlMs: 60_000 },
+    );
+    const internal = service as unknown as {
+      inspectOnce: (root: string) => Promise<HostInspectionReport>;
+    };
+    const staleReport = { inspectedAt: "stale" } as unknown as HostInspectionReport;
+    const freshReport = { inspectedAt: "fresh" } as unknown as HostInspectionReport;
+    let releaseStale!: (report: HostInspectionReport) => void;
+    let releaseFresh!: (report: HostInspectionReport) => void;
+    const staleGate = new Promise<HostInspectionReport>((resolve) => {
+      releaseStale = resolve;
+    });
+    const freshGate = new Promise<HostInspectionReport>((resolve) => {
+      releaseFresh = resolve;
+    });
+    const spy = vi
+      .spyOn(internal, "inspectOnce")
+      .mockReturnValueOnce(staleGate)
+      .mockReturnValueOnce(freshGate);
+
+    const stale = service.inspect();
+    const fresh = service.inspect(undefined, { fresh: true });
+    const sharedFresh = service.inspect(undefined, { fresh: true });
+    expect(spy).toHaveBeenCalledTimes(2);
+
+    releaseFresh(freshReport);
+    expect(await fresh).toBe(freshReport);
+    expect(await sharedFresh).toBe(freshReport);
+    releaseStale(staleReport);
+    expect(await stale).toBe(staleReport);
+    // The older probe must not replace the refreshed cache entry.
+    expect(await service.inspect()).toBe(freshReport);
+  });
+
+  it("starts a new probe after invalidate while the old probe is still in flight", async () => {
+    const service = new HostInspectionService(
+      { dataRoot: path.join(os.tmpdir(), "aib-host-inspection") } as never,
+      { ttlMs: 60_000 },
+    );
+    const internal = service as unknown as {
+      inspectOnce: (root: string) => Promise<HostInspectionReport>;
+    };
+    const beforeReport = { inspectedAt: "before" } as unknown as HostInspectionReport;
+    const afterReport = { inspectedAt: "after" } as unknown as HostInspectionReport;
+    let releaseBefore!: (report: HostInspectionReport) => void;
+    let releaseAfter!: (report: HostInspectionReport) => void;
+    const beforeGate = new Promise<HostInspectionReport>((resolve) => {
+      releaseBefore = resolve;
+    });
+    const afterGate = new Promise<HostInspectionReport>((resolve) => {
+      releaseAfter = resolve;
+    });
+    const spy = vi
+      .spyOn(internal, "inspectOnce")
+      .mockReturnValueOnce(beforeGate)
+      .mockReturnValueOnce(afterGate);
+
+    const before = service.inspect();
+    service.invalidate();
+    const after = service.inspect();
+    expect(spy).toHaveBeenCalledTimes(2);
+
+    releaseAfter(afterReport);
+    expect(await after).toBe(afterReport);
+    releaseBefore(beforeReport);
+    expect(await before).toBe(beforeReport);
+    expect(await service.inspect()).toBe(afterReport);
   });
 });

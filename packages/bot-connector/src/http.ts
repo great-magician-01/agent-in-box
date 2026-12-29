@@ -6,7 +6,7 @@ export interface HttpRequest {
   url: string;
   method: HttpMethod;
   headers?: Readonly<Record<string, string>>;
-  body?: string;
+  body?: string | Uint8Array;
   signal?: AbortSignal;
 }
 
@@ -32,7 +32,13 @@ export const fetchHttpClient: HttpClient = async (request) => {
     init.headers = request.headers;
   }
   if (request.body !== undefined) {
-    init.body = request.body;
+    if (typeof request.body === "string") {
+      init.body = request.body;
+    } else {
+      const copy = new ArrayBuffer(request.body.byteLength);
+      new Uint8Array(copy).set(request.body);
+      init.body = copy;
+    }
   }
   const response = await fetch(request.url, init);
   return { status: response.status, body: await readTextLimited(response, 2 * 1024 * 1024) };

@@ -69,6 +69,7 @@ export interface CreateTaskInput {
   targetWorkerId?: string | null;
   parentTaskId?: string | null;
   dependsOn?: string[];
+  attachmentIds?: string[];
   idempotencyKey: string;
   /**
    * Optional first conversation message. It is written in the same transaction
@@ -77,6 +78,18 @@ export interface CreateTaskInput {
    * id is always the newly created task.
    */
   initialMessage?: AppendConversationMessageInput;
+}
+
+function normalizeAttachmentIds(value: string[] | undefined): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 8) {
+    throw new PersistenceError("validation_failed", "任务最多可附加 8 个投递文件");
+  }
+  const ids = value.map((id) => (typeof id === "string" ? id.trim() : ""));
+  if (ids.some((id) => !id) || new Set(ids).size !== ids.length) {
+    throw new PersistenceError("validation_failed", "任务附件 ID 无效或重复");
+  }
+  return ids;
 }
 
 export interface CreateTaskResult {
@@ -143,6 +156,7 @@ export class TaskService {
       throw new PersistenceError("validation_failed", "幂等键必须为 1～200 个字符");
     }
     const dependsOn = normalizeDependencyIds(input.dependsOn);
+    const attachmentIds = normalizeAttachmentIds(input.attachmentIds);
     const normalized = {
       projectId: input.projectId,
       vmId: input.vmId,
@@ -153,6 +167,7 @@ export class TaskService {
       targetWorkerId: input.targetWorkerId ?? null,
       parentTaskId: input.parentTaskId ?? null,
       dependsOn,
+      attachmentIds,
     };
     const requestHash = createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
     // Idempotency is project-scoped; the model-supplied key must never collide
@@ -194,6 +209,20 @@ export class TaskService {
         .where("id", "=", normalized.vmId)
         .executeTakeFirst();
       if (!vm) throw new NotFoundError(`目标 VM 不存在：${normalized.vmId}`);
+      if (attachmentIds.length > 0) {
+        const files = await trx
+          .selectFrom("inbox_files")
+          .select(["id", "project_id"])
+          .where("id", "in", attachmentIds)
+          .where("deleted_at", "is", null)
+          .execute();
+        if (
+          files.length !== attachmentIds.length ||
+          files.some((file) => file.project_id !== normalized.projectId)
+        ) {
+          throw new PersistenceError("validation_failed", "任务附件必须存在且全部属于同一项目");
+        }
+      }
       if (normalized.targetWorkerId) {
         const target = await trx
           .selectFrom("workers")
@@ -306,6 +335,18 @@ export class TaskService {
       };
 
       await this.tasks.insertTask(task, trx);
+      for (const [position, inboxFileId] of attachmentIds.entries()) {
+        await trx
+          .insertInto("task_attachments")
+          .values({
+            task_id: task.id,
+            inbox_file_id: inboxFileId,
+            position,
+            guest_path: null,
+            created_at: now,
+          })
+          .execute();
+      }
       for (const dependencyTaskId of dependsOn) {
         await trx
           .insertInto("task_dependencies")
@@ -326,11 +367,16 @@ export class TaskService {
       await this.tasks.appendEvent(
         task.id,
         "task.created",
-        { task, dependencyIds: dependsOn },
+        { task, dependencyIds: dependsOn, attachmentIds },
         now,
         trx,
       );
-      await this.outbox.append("task.created", { task, dependencyIds: dependsOn }, now, trx);
+      await this.outbox.append(
+        "task.created",
+        { task, dependencyIds: dependsOn, attachmentIds },
+        now,
+        trx,
+      );
       await this.appendActivity(task.projectId, "task.created", { taskId: task.id }, now, trx);
       return { task, created: true };
     });
@@ -1303,17 +1349,34 @@ export class TaskService {
       .execute(async (trx) => {
         const task = await this.tasks.getTask(taskId, trx);
         if (!task) throw new NotFoundError(`任务不存在：${taskId}`);
-        const [dependencies, dependencyRows, artifacts, eventPage, vm] = await Promise.all([
-          this.tasks.listDependencies(taskId, trx),
-          this.tasks.listDependencyIds([taskId], trx),
-          this.tasks.listArtifacts(taskId, trx),
-          this.tasks.listEventPage(taskId, { limit: eventLimit, offset: eventOffset }, trx),
-          trx
-            .selectFrom("vm_instances")
-            .select(["power_state", "os_family"])
-            .where("id", "=", task.vmId)
-            .executeTakeFirst(),
-        ]);
+        const [dependencies, dependencyRows, attachments, artifacts, eventPage, vm] =
+          await Promise.all([
+            this.tasks.listDependencies(taskId, trx),
+            this.tasks.listDependencyIds([taskId], trx),
+            trx
+              .selectFrom("task_attachments")
+              .innerJoin("inbox_files", "inbox_files.id", "task_attachments.inbox_file_id")
+              .select([
+                "task_attachments.task_id as task_id",
+                "task_attachments.inbox_file_id as inbox_file_id",
+                "task_attachments.guest_path as guest_path",
+                "task_attachments.created_at as attachment_created_at",
+                "inbox_files.original_name as original_name",
+                "inbox_files.content_type as content_type",
+                "inbox_files.size_bytes as size_bytes",
+                "inbox_files.sha256 as sha256",
+              ])
+              .where("task_attachments.task_id", "=", taskId)
+              .orderBy("task_attachments.position", "asc")
+              .execute(),
+            this.tasks.listArtifacts(taskId, trx),
+            this.tasks.listEventPage(taskId, { limit: eventLimit, offset: eventOffset }, trx),
+            trx
+              .selectFrom("vm_instances")
+              .select(["power_state", "os_family"])
+              .where("id", "=", task.vmId)
+              .executeTakeFirst(),
+          ]);
         let queuePosition: number | null = null;
         if (task.status === "queued") {
           const queued = await this.tasks.listQueuedForVms([task.vmId], trx);
@@ -1356,6 +1419,16 @@ export class TaskService {
           task: item,
           dependencies,
           events: eventPage.events,
+          attachments: attachments.map((file) => ({
+            taskId: file.task_id,
+            inboxFileId: file.inbox_file_id,
+            name: file.original_name,
+            mediaType: file.content_type,
+            sizeBytes: file.size_bytes,
+            sha256: file.sha256,
+            guestPath: file.guest_path,
+            createdAt: file.attachment_created_at,
+          })),
           artifacts,
           eventsTruncated: eventPage.hasMore,
           eventsNextOffset: eventPage.hasMore ? eventOffset + eventLimit : null,

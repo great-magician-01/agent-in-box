@@ -33,6 +33,7 @@ import { KYSELY } from "../persistence/tokens";
 import { LeaseRepository } from "../persistence/repositories/lease-repository";
 import { TaskService } from "../persistence/services/task-service";
 import { GuestService } from "../vms/guest.service";
+import { TaskFileService } from "../tasks/task-file.service";
 import { ApprovalService } from "./approval.service";
 import { CuaPolicyService } from "./cua-policy.service";
 import type { CuaTokenContext } from "./cua-token.service";
@@ -146,6 +147,7 @@ export class CuaExecutionService {
     private readonly policies: CuaPolicyService,
     private readonly approvals: ApprovalService,
     @Optional() @Inject(CUA_EXECUTION_OPTIONS) options: CuaExecutionOptions = {},
+    @Optional() private readonly taskFiles?: TaskFileService,
   ) {
     this.now = options.now ?? (() => new Date());
     // Base64 strings live on the heap. Entry count alone allowed 16 maximum-size
@@ -769,11 +771,35 @@ export class CuaExecutionService {
         throw new PersistenceError("validation_failed", "完成证据未全部通过独立校验", { evidence });
       }
 
+      const artifacts = [];
+      for (const artifact of input.artifacts ?? []) {
+        if (
+          !policy.fileExchange.enabled ||
+          !pathAllowed(artifact.path, policy.fileExchange.allowedRoots)
+        ) {
+          throw new PersistenceError(
+            "validation_failed",
+            "产物不在项目允许的 Guest 文件交换目录内",
+          );
+        }
+        if (!this.taskFiles) {
+          throw new PersistenceError("unavailable", "服务端未配置任务产物传输");
+        }
+        artifacts.push(
+          await this.taskFiles.pullArtifact(
+            binding.task.id,
+            artifact,
+            policy.fileExchange.maxBytes,
+          ),
+        );
+      }
+
       const current = await this.requireBinding(token, ["running"]);
       await this.tasks.complete(
         current.task.id,
         {
           summary: input.summary,
+          artifacts,
           result: {
             evidence,
             workerId: current.workerId,

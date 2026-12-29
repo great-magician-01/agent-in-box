@@ -65,6 +65,7 @@ import { CuaTokenService } from "../computer-use/cua-token.service";
 import { LeaseRepository } from "../persistence/repositories/lease-repository";
 import { LeaseService } from "../persistence/services/lease-service";
 import { TaskService, type CreateTaskInput } from "../persistence/services/task-service";
+import { TaskFileService, type StagedTaskAttachments } from "../tasks/task-file.service";
 import { SettingsService } from "../settings/settings.service";
 import { SupervisorClient } from "../vms/supervisor.client";
 import { GuestService } from "../vms/guest.service";
@@ -250,6 +251,7 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     @Optional()
     @Inject(ConversationRepository)
     private readonly conversations?: ConversationRepository,
+    @Optional() private readonly taskFiles?: TaskFileService,
   ) {
     this.tickIntervalMs = Math.max(250, options.tickIntervalMs ?? 750);
     this.heartbeatIntervalMs = Math.max(1000, options.heartbeatIntervalMs ?? 10_000);
@@ -2341,8 +2343,24 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
         turnId,
         executionAttempt,
       });
+      const staged = this.taskFiles ? await this.taskFiles.stageAttachments(claimed.id) : null;
+      if (staged && staged.attachments.length > 0) {
+        await this.tasks.recordWorkerEvent(claimed.id, "task.attachments_staged", {
+          attachments: staged.attachments.map((file) => ({
+            inboxFileId: file.inboxFileId,
+            guestPath: file.guestPath,
+            sha256: file.sha256,
+            sizeBytes: file.sizeBytes,
+          })),
+        });
+      }
+      const imageAttachments = (staged?.attachments ?? [])
+        .filter((file) => /\.(?:png|jpe?g|webp)$/i.test(file.guestPath ?? ""))
+        .map((file) => file.guestPath)
+        .filter((value): value is string => value !== null);
       await active.connection.prompt(active.sessionId, {
-        text: await this.claimPrompt(claimed),
+        text: await this.claimPrompt(claimed, staged),
+        ...(imageAttachments.length > 0 ? { attachments: imageAttachments } : {}),
         turn: { turnId, taskId: claimed.id, executionAttempt },
       });
     } catch (error) {
@@ -2390,7 +2408,10 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
    * A task resumed after human verification starts a fresh Worker turn. Tell
    * the model to observe again instead of replaying pre-verification actions.
    */
-  private async claimPrompt(task: TaskRecord): Promise<string> {
+  private async claimPrompt(
+    task: TaskRecord,
+    staged?: StagedTaskAttachments | null,
+  ): Promise<string> {
     const resolved = await this.db
       .selectFrom("task_events")
       .select("id")
@@ -2399,14 +2420,34 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
       .orderBy("id", "desc")
       .limit(1)
       .executeTakeFirst();
-    if (!resolved) return task.objective;
-    return [
-      "[Host] 人工已完成此前的扫码/验证码处理，任务已恢复。",
-      "请先调用 vm_screenshot 重新观察当前 VM 屏幕，确认人工处理后的状态，再继续原任务。",
-      "不要重放人工处理前的桌面动作。",
+    let prompt = task.objective;
+    if (resolved) {
+      prompt = [
+        "[Host] 人工已完成此前的扫码/验证码处理，任务已恢复。",
+        "请先调用 vm_screenshot 重新观察当前 VM 屏幕，确认人工处理后的状态，再继续原任务。",
+        "不要重放人工处理前的桌面动作。",
+        "",
+        task.objective,
+      ].join("\n");
+    }
+    if (!staged) return prompt;
+    const lines = [
+      prompt,
       "",
-      task.objective,
-    ].join("\n");
+      "[Host] 任务文件已隔离在 Guest 任务目录中。",
+      `产物输出目录：${staged.outputDirectory}`,
+    ];
+    if (staged.attachments.length > 0) {
+      lines.push("输入附件（原始文件名 => Guest 本地路径）：");
+      for (const file of staged.attachments) {
+        lines.push(`- ${file.name} => ${file.guestPath ?? "上传失败"}`);
+      }
+      lines.push("请使用本地文件工具读取这些附件；图片附件同时作为 Worker 图片输入传入。");
+    }
+    lines.push(
+      "需要回传的文件必须通过 vm_task_complete 的 artifacts 声明绝对路径、实际 SHA-256 和大小；不要声称宿主可直接访问 Guest 路径。",
+    );
+    return lines.join("\n");
   }
 
   private async ensureUserMessage(worker: WorkerRecord, taskId: string): Promise<void> {

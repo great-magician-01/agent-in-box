@@ -1614,6 +1614,18 @@ export interface ProjectActivityRecord {
   createdAt: IsoTimestamp;
 }
 
+export interface TaskAttachmentRecord {
+  taskId: Id;
+  inboxFileId: Id;
+  name: string;
+  mediaType: string;
+  sizeBytes: number;
+  sha256: string;
+  /** Absolute task-local input path after the attachment is staged in Guest. */
+  guestPath: string | null;
+  createdAt: IsoTimestamp;
+}
+
 export interface TaskArtifactRecord {
   id: Id;
   projectId: Id;
@@ -1685,6 +1697,8 @@ export interface TaskCreateRequest {
   priority?: number;
   parentTaskId?: Id | null;
   dependsOn?: Id[];
+  /** Up to eight Inbox files from the same project. */
+  attachmentIds?: Id[];
 }
 
 export interface TaskCreateResult {
@@ -1717,6 +1731,7 @@ export interface TaskDetail {
   task: TaskBoardItem;
   dependencies: TaskRecord[];
   events: TaskEventRecord[];
+  attachments: TaskAttachmentRecord[];
   artifacts: TaskArtifactRecord[];
   /** True when older events exist beyond the returned page. */
   eventsTruncated: boolean;
@@ -1937,9 +1952,20 @@ export type CuaCompletionEvidence =
   | { type: "file"; path: string; sha256?: string; sizeBytes?: number }
   | { type: "process"; name: string };
 
+export interface CuaArtifactInput {
+  /** Absolute Guest path inside the project's allowed file-exchange roots. */
+  path: string;
+  sha256: string;
+  sizeBytes: number;
+  name?: string;
+  mediaType?: string;
+}
+
 export interface CuaCompleteRequest {
   summary: string;
   evidence: CuaCompletionEvidence[];
+  /** Files to pull to the host after independent evidence verification. */
+  artifacts?: CuaArtifactInput[];
   requestId?: string;
 }
 

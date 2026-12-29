@@ -72,6 +72,38 @@ export function validateCompletion(input: CuaCompleteRequest, policy: CuaPolicy)
   if (!policy.credentials.allowInGuest && /api[_-]?key|secret|password/i.test(summary)) {
     return "完成摘要不得包含凭据信息";
   }
+  if (
+    input.artifacts !== undefined &&
+    (!Array.isArray(input.artifacts) || input.artifacts.length > 8)
+  ) {
+    return "完成产物必须为最多 8 项的数组";
+  }
+  for (const artifact of input.artifacts ?? []) {
+    if (typeof artifact !== "object" || artifact === null) return "产物项必须是对象";
+    if (!isSafeAbsoluteGuestPath(artifact.path)) return "产物必须使用安全的 Guest 绝对路径";
+    if (typeof artifact.sha256 !== "string" || !/^[a-fA-F0-9]{64}$/.test(artifact.sha256)) {
+      return "产物必须包含有效的 SHA-256";
+    }
+    if (!Number.isSafeInteger(artifact.sizeBytes) || artifact.sizeBytes < 0) {
+      return "产物必须包含有效的实际大小";
+    }
+    if (artifact.sizeBytes > policy.fileExchange.maxBytes) return "产物超过项目策略大小上限";
+    if (
+      artifact.name !== undefined &&
+      (typeof artifact.name !== "string" || artifact.name.length > 180)
+    ) {
+      return "产物名称无效";
+    }
+    if (
+      artifact.mediaType !== undefined &&
+      (typeof artifact.mediaType !== "string" ||
+        !/^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,99}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,99}$/.test(
+          artifact.mediaType,
+        ))
+    ) {
+      return "产物媒体类型无效";
+    }
+  }
   for (const item of input.evidence) {
     if (typeof item !== "object" || item === null) return "证据项必须是对象";
     if (item.type === "screenshot") {

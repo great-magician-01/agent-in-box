@@ -342,6 +342,15 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
    * on its low-frequency timer.
    */
   async remove(id: string): Promise<InboxFileRecord> {
+    const attached = await this.db
+      .selectFrom("task_attachments")
+      .select("task_id")
+      .where("inbox_file_id", "=", id)
+      .limit(1)
+      .executeTakeFirst();
+    if (attached) {
+      throw new PersistenceError("conflict", "文件已附加到任务，保留用于任务重试，不能删除");
+    }
     const row = await this.requireRow(id);
     const deletedAt = nowIso(this.now());
     await this.db

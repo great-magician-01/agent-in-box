@@ -102,6 +102,32 @@ export class GuestService {
     );
   }
 
+  async uploadFile(
+    id: string,
+    input: {
+      sourcePath: string;
+      guestPath: string;
+      sha256: string;
+      sizeBytes: number;
+      maxBytes?: number;
+    },
+  ): Promise<{ path: string; sizeBytes: number; sha256: string }> {
+    return this.guest.uploadFile(await this.target(id), input);
+  }
+
+  async downloadFile(
+    id: string,
+    input: {
+      guestPath: string;
+      destination: string;
+      sha256: string;
+      sizeBytes: number;
+      maxBytes: number;
+    },
+  ): Promise<{ sizeBytes: number; sha256: string }> {
+    return this.guest.downloadFile(await this.target(id), input);
+  }
+
   private async target(id: string): Promise<GuestTarget> {
     const vm = await this.vms.getRecord(id);
     const runtime = await this.supervisor.get(id);

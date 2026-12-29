@@ -1989,6 +1989,43 @@ const migrations: Record<string, MigrationDefinition> = {
       await sql`drop index if exists conversations_project_last_message_idx`.execute(db);
     },
   },
+  "021_task_file_exchange": {
+    async up(db: Kysely<DatabaseSchema>): Promise<void> {
+      await db.schema
+        .createTable("task_attachments")
+        .addColumn("task_id", "text", (column) => column.notNull())
+        .addColumn("inbox_file_id", "text", (column) => column.notNull())
+        .addColumn("position", "integer", (column) => column.notNull())
+        .addColumn("guest_path", "text")
+        .addColumn("created_at", "text", (column) => column.notNull())
+        .addPrimaryKeyConstraint("task_attachments_pk", ["task_id", "inbox_file_id"])
+        .addForeignKeyConstraint("task_attachments_task_fk", ["task_id"], "tasks", ["id"], (c) =>
+          c.onDelete("cascade"),
+        )
+        .addForeignKeyConstraint(
+          "task_attachments_inbox_fk",
+          ["inbox_file_id"],
+          "inbox_files",
+          ["id"],
+          (c) => c.onDelete("restrict"),
+        )
+        .execute();
+      await db.schema
+        .createIndex("task_attachments_inbox_idx")
+        .on("task_attachments")
+        .column("inbox_file_id")
+        .execute();
+      await db.schema
+        .alterTable("bot_outbound")
+        .addColumn("attachments_json", "text", (column) => column.notNull().defaultTo("[]"))
+        .execute();
+    },
+
+    async down(db: Kysely<DatabaseSchema>): Promise<void> {
+      await db.schema.alterTable("bot_outbound").dropColumn("attachments_json").execute();
+      await db.schema.dropTable("task_attachments").execute();
+    },
+  },
 };
 
 /** Migration ids in the order the runner applies them. */

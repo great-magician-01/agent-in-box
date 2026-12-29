@@ -630,6 +630,37 @@ body .tasks-page .task-create-dlg textarea {
   min-height: 96px;
 }
 
+body .tasks-page .task-attachment-options {
+  display: grid;
+  max-height: 180px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+body .tasks-page .task-attachment-options label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  padding: 7px 9px;
+  border-bottom: 1px solid var(--border);
+}
+
+body .tasks-page .task-attachment-options label:last-child {
+  border-bottom: 0;
+}
+
+body .tasks-page .task-attachment-options span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+body .tasks-page .task-attachment-options small {
+  color: var(--muted);
+}
+
 body .tasks-page .field-help {
   margin: 0;
   color: var(--muted);

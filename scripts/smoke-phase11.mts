@@ -121,7 +121,7 @@ async function seedProject(): Promise<void> {
   await database.close();
 }
 
-async function createNotificationTask(): Promise<string> {
+async function createNotificationTask(attachmentId?: string): Promise<string> {
   const dist = (name: string) =>
     pathToFileURL(path.join(repository, "services/control-plane/dist", name)).href;
   const { AppDatabase } = await import(dist("persistence/database.js"));
@@ -162,8 +162,9 @@ async function createNotificationTask(): Promise<string> {
       projectId,
       vmId,
       originConversationId: conversationId,
-      objective: "Phase 11 notification smoke",
-      idempotencyKey: "phase11-notification",
+      objective: attachmentId ? "Phase 11 attachment smoke" : "Phase 11 notification smoke",
+      idempotencyKey: attachmentId ? `phase11-attachment-${attachmentId}` : "phase11-notification",
+      ...(attachmentId ? { attachmentIds: [attachmentId] } : {}),
     });
     return task.id;
   } finally {
@@ -411,6 +412,24 @@ try {
   });
   assert.equal(download.status, 200);
   assert.equal(Buffer.from(await download.arrayBuffer()).toString("utf8"), "hello phase11");
+  const attachmentTaskId = await createNotificationTask(uploaded.id);
+  const attachmentDetail = await request(`/api/v1/tasks/${attachmentTaskId}`, {
+    headers: bearerHeaders(),
+  });
+  assert.equal(attachmentDetail.status, 200, JSON.stringify(attachmentDetail.body));
+  assert.deepEqual(
+    (
+      attachmentDetail.body as {
+        attachments: Array<{ inboxFileId: string; guestPath: string | null }>;
+      }
+    ).attachments.map((file) => ({ inboxFileId: file.inboxFileId, guestPath: file.guestPath })),
+    [{ inboxFileId: uploaded.id, guestPath: null }],
+  );
+  const attachedDelete = await request(`/api/v1/inbox/${uploaded.id}`, {
+    method: "DELETE",
+    headers: bearerHeaders(),
+  });
+  assert.equal(attachedDelete.status, 409);
   const traversal = await request("/api/v1/inbox/upload", {
     method: "POST",
     headers: bearerHeaders({
@@ -419,7 +438,8 @@ try {
     }),
     body: Buffer.from("safe"),
   });
-  assert.equal((traversal.body as { originalName: string }).originalName, "passwd");
+  const traversalFile = traversal.body as { id: string; originalName: string };
+  assert.equal(traversalFile.originalName, "passwd");
   const oversized = await request("/api/v1/inbox/upload", {
     method: "POST",
     headers: bearerHeaders({
@@ -430,12 +450,12 @@ try {
     body: Buffer.alloc(2048, 1),
   });
   assert.equal(oversized.status, 400);
-  const deleted = await request(`/api/v1/inbox/${uploaded.id}`, {
+  const deleted = await request(`/api/v1/inbox/${traversalFile.id}`, {
     method: "DELETE",
     headers: bearerHeaders(),
   });
   assert.equal(deleted.status, 200);
-  passed("文件拖放上传经过命名清洗、大小限制、SHA-256 记录、下载和删除");
+  passed("文件上传可附加任务并保留重试；命名校验、下载和未附加文件删除正常");
 
   await stopChild(controlPlane);
   await startControlPlane();

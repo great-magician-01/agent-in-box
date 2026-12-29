@@ -13,6 +13,9 @@
  * Docs: https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/event-subscription-guide/long-connection-mode
  */
 
+import { randomUUID } from "node:crypto";
+import { readFile, stat } from "node:fs/promises";
+import path from "node:path";
 import * as Lark from "@larksuiteoapi/node-sdk";
 import type {
   BotConnectionState,
@@ -38,6 +41,7 @@ import {
 } from "./logger";
 import {
   asNumber,
+  asRecord,
   asString,
   fetchHttpClient,
   parseJsonObject,
@@ -366,9 +370,6 @@ export class OfficialFeishuConnector implements BotConnector {
         `message platform ${message.platform} does not match connector platform ${this.platform}`,
       );
     }
-    if (message.attachments && message.attachments.length > 0) {
-      throw new Error("feishu attachments are not supported by the phase 0.5 adapter skeleton");
-    }
     const body = JSON.stringify({
       receive_id: message.conversationId,
       msg_type: "text",
@@ -394,6 +395,70 @@ export class OfficialFeishuConnector implements BotConnector {
     const code = asNumber(parsed?.code) ?? -1;
     if (code !== 0) {
       throw new Error(`feishu message send failed (code ${code})`);
+    }
+    for (const attachment of message.attachments ?? []) {
+      await this.sendFile(message.conversationId, attachment);
+    }
+  }
+
+  private async sendFile(conversationId: string, filePath: string): Promise<void> {
+    const info = await stat(filePath);
+    if (!info.isFile() || info.size <= 0 || info.size > 30 * 1024 * 1024) {
+      throw new Error("feishu attachment must be a non-empty regular file of at most 30 MiB");
+    }
+    const data = await readFile(filePath);
+    if (data.byteLength !== info.size) throw new Error("feishu attachment changed while reading");
+    const fileName = path.basename(filePath).replace(/["\r\n]/g, "_");
+    const boundary = `----agent-in-box-${randomUUID()}`;
+    const prefix = Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="file_type"\r\n\r\nstream\r\n` +
+        `--${boundary}\r\nContent-Disposition: form-data; name="file_name"\r\n\r\n${fileName}\r\n` +
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${fileName}"\r\n` +
+        `Content-Type: application/octet-stream\r\n\r\n`,
+      "utf8",
+    );
+    const suffix = Buffer.from(`\r\n--${boundary}--\r\n`, "utf8");
+    let token = await this.tokenProvider.getToken();
+    const upload = (value: string): Promise<HttpResponse> =>
+      this.httpClient({
+        url: joinUrl(this.domain, "/open-apis/im/v1/files"),
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${value}`,
+          "Content-Type": `multipart/form-data; boundary=${boundary}`,
+        },
+        body: new Uint8Array(Buffer.concat([prefix, data, suffix])),
+      });
+    let response = await upload(token);
+    let parsed = parseJsonObject(response.body);
+    if (response.status === 401 || (asNumber(parsed?.code) ?? -1) === 99991663) {
+      this.tokenProvider.invalidate?.();
+      token = await this.tokenProvider.getToken();
+      response = await upload(token);
+      parsed = parseJsonObject(response.body);
+    }
+    const fileKey = asString(asRecord(parsed?.data)?.file_key);
+    if (
+      response.status < 200 ||
+      response.status >= 300 ||
+      (asNumber(parsed?.code) ?? -1) !== 0 ||
+      !fileKey
+    ) {
+      throw new Error(
+        `feishu file upload failed (HTTP ${response.status}, code ${asNumber(parsed?.code) ?? -1})`,
+      );
+    }
+    const body = JSON.stringify({
+      receive_id: conversationId,
+      msg_type: "file",
+      content: JSON.stringify({ file_key: fileKey }),
+    });
+    const sent = await this.postMessage(token, body);
+    const sentBody = parseJsonObject(sent.body);
+    if (sent.status < 200 || sent.status >= 300 || (asNumber(sentBody?.code) ?? -1) !== 0) {
+      throw new Error(
+        `feishu file message send failed (HTTP ${sent.status}, code ${asNumber(sentBody?.code) ?? -1})`,
+      );
     }
   }
 

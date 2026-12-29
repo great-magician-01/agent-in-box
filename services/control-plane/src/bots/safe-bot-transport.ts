@@ -37,7 +37,15 @@ export const safeBotHttpClient: HttpClient = async (request) => {
       : AbortSignal.timeout(20_000),
   };
   if (request.headers) init.headers = request.headers;
-  if (request.body !== undefined) init.body = request.body;
+  if (request.body !== undefined) {
+    if (typeof request.body === "string") {
+      init.body = request.body;
+    } else {
+      const copy = new ArrayBuffer(request.body.byteLength);
+      new Uint8Array(copy).set(request.body);
+      init.body = copy;
+    }
+  }
   const response = await fetchSafeOutbound(request.url, init, { allowLoopback: true });
   const result: HttpResponse = { status: response.status, body: await readBounded(response) };
   return result;

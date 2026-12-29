@@ -26,6 +26,7 @@ import {
   type CuaApprovalRecord,
   type HumanVerificationRecord,
   type HumanVerificationStatus,
+  type InboxFileRecord,
   type ProjectDetail,
   type ResourcePressure,
   type TaskBoardItem,
@@ -231,6 +232,8 @@ export function TaskBoard({
   const [conversationId, setConversationId] = useState("");
   const [priority, setPriority] = useState(0);
   const [dependencyId, setDependencyId] = useState("");
+  const [inboxFiles, setInboxFiles] = useState<InboxFileRecord[]>([]);
+  const [attachmentIds, setAttachmentIds] = useState<string[]>([]);
   const [projectFilter, setProjectFilter] = useState("");
   const [vmFilter, setVmFilter] = useState("");
   const [workerFilter, setWorkerFilter] = useState("");
@@ -308,6 +311,23 @@ export function TaskBoard({
   useEffect(() => {
     setDetailTab("overview");
   }, [selectedTaskId]);
+
+  useEffect(() => {
+    const projectId = selectedProject?.project.id;
+    if (!createOpen || !projectId) return;
+    let active = true;
+    void api
+      .inbox(projectId)
+      .then((result) => {
+        if (active) setInboxFiles(result.items);
+      })
+      .catch((cause: unknown) => {
+        if (active) setError(errorMessage(cause, "加载可附加文件失败"));
+      });
+    return () => {
+      active = false;
+    };
+  }, [createOpen, selectedProject?.project.id]);
 
   const primaryBinding =
     selectedProject?.bindings.find((item) => item.binding.isPrimary) ??
@@ -388,6 +408,27 @@ export function TaskBoard({
     }
   }
 
+  async function uploadTaskAttachments(event: React.ChangeEvent<HTMLInputElement>): Promise<void> {
+    const files = [...(event.target.files ?? [])];
+    event.target.value = "";
+    if (!selectedProject || files.length === 0) return;
+    if (files.length + attachmentIds.length > 8) {
+      setError("每个任务最多附加 8 个文件");
+      return;
+    }
+    const uploaded = await run(async () => {
+      const result: InboxFileRecord[] = [];
+      for (const file of files) {
+        result.push(await api.uploadInboxFile(file, selectedProject.project.id));
+      }
+      return result;
+    }, "文件已上传并附加到任务");
+    if (uploaded) {
+      setInboxFiles((current) => [...uploaded, ...current]);
+      setAttachmentIds((current) => [...current, ...uploaded.map((file) => file.id)]);
+    }
+  }
+
   async function createTask(event: React.FormEvent): Promise<void> {
     event.preventDefault();
     if (!selectedProject || !selectedVmId || !objective.trim()) return;
@@ -400,6 +441,7 @@ export function TaskBoard({
           objective,
           priority,
           ...(dependencyId ? { dependsOn: [dependencyId] } : {}),
+          ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
         },
         crypto.randomUUID(),
       ),
@@ -407,6 +449,7 @@ export function TaskBoard({
     if (result) {
       setObjective("");
       setDependencyId("");
+      setAttachmentIds([]);
       setCreateOpen(false);
       toast.success("任务已创建并入队");
       onSelectTask(result.task.id);
@@ -555,6 +598,7 @@ export function TaskBoard({
 
   function closeCreate(): void {
     setCreateOpen(false);
+    setAttachmentIds([]);
     setError(null);
   }
 
@@ -569,6 +613,7 @@ export function TaskBoard({
     setVmId("");
     setConversationId("");
     setDependencyId("");
+    setAttachmentIds([]);
     onSelectProject(projectId);
   }
 
@@ -1167,6 +1212,46 @@ export function TaskBoard({
                   onChange={(event) => setObjective(event.target.value)}
                 />
               </label>
+              <div className="field">
+                <span>任务附件（最多 8 个）</span>
+                <input
+                  type="file"
+                  multiple
+                  disabled={busy || attachmentIds.length >= 8}
+                  onChange={(event) => void uploadTaskAttachments(event)}
+                />
+                {inboxFiles.length > 0 ? (
+                  <div className="task-attachment-options">
+                    {inboxFiles.map((file) => {
+                      const checked = attachmentIds.includes(file.id);
+                      return (
+                        <label key={file.id}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={busy || (!checked && attachmentIds.length >= 8)}
+                            onChange={() =>
+                              setAttachmentIds((current) =>
+                                checked
+                                  ? current.filter((id) => id !== file.id)
+                                  : [...current, file.id],
+                              )
+                            }
+                          />
+                          <span>{file.originalName}</span>
+                          <small>{formatBytes(file.sizeBytes)}</small>
+                        </label>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="field-help">可从项目文件投递区上传，或在这里直接选择本地文件。</p>
+                )}
+                <p className="field-help">
+                  已选择 {attachmentIds.length} 个；文件只会在任务认领后传入该任务的 Guest
+                  输入目录。
+                </p>
+              </div>
               <div className="cols-2">
                 <label className="field">
                   <span>优先级（-100～100）</span>
@@ -1791,48 +1876,80 @@ function ArtifactsTab({
   busy: boolean;
   onAction: RunAction;
 }): React.JSX.Element {
-  if (detail.artifacts.length === 0) {
-    return (
-      <EmptyState
-        title="还没有产物"
-        description="任务完成并通过证据校验后，产物会出现在这里。"
-        icon={<FileText aria-hidden="true" />}
-      />
-    );
-  }
-
+  const attachments = detail.attachments ?? [];
   return (
-    <ul className="tasks-files">
-      {detail.artifacts.map((artifact) => (
-        <li key={artifact.id}>
-          <div className="f-main">
-            <strong>{artifact.name}</strong>
-            <code className="inline">{artifact.relativePath}</code>
-            <span className="xs muted">
-              {formatBytes(artifact.sizeBytes)} · SHA-256 {artifact.sha256.slice(0, 12)}…
-            </span>
-          </div>
-          <div className="f-ctl">
-            <span className={artifact.verifiedAt ? "pill ok" : "pill"}>
-              {artifact.verifiedAt ? "已校验" : "待校验"}
-            </span>
-            <button
-              type="button"
-              className="secondary sm"
-              disabled={busy}
-              onClick={() =>
-                void onAction(
-                  () => api.verifyTaskArtifact(detail.task.id, artifact.id),
-                  "产物校验完成",
-                )
-              }
-            >
-              {artifact.verifiedAt ? "重新校验" : "校验产物"}
-            </button>
-          </div>
-        </li>
-      ))}
-    </ul>
+    <>
+      {attachments.length > 0 ? (
+        <section aria-labelledby="task-attachments-title">
+          <h3 id="task-attachments-title">输入附件</h3>
+          <ul className="tasks-files">
+            {attachments.map((file) => (
+              <li key={file.inboxFileId}>
+                <div className="f-main">
+                  <strong>{file.name}</strong>
+                  <code className="inline">{file.guestPath ?? "等待任务认领后传入 Guest"}</code>
+                  <span className="xs muted">
+                    {formatBytes(file.sizeBytes)} · SHA-256 {file.sha256.slice(0, 12)}…
+                  </span>
+                </div>
+                <span className={file.guestPath ? "pill ok" : "pill"}>
+                  {file.guestPath ? "已传入 Guest" : "待传输"}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+      <section aria-labelledby="task-artifacts-title">
+        <h3 id="task-artifacts-title">回传产物</h3>
+        {detail.artifacts.length === 0 ? (
+          <EmptyState
+            title="还没有产物"
+            description="Worker 声明产物并通过 Guest 与宿主双重校验后，可在这里下载。"
+            icon={<FileText aria-hidden="true" />}
+          />
+        ) : (
+          <ul className="tasks-files">
+            {detail.artifacts.map((artifact) => (
+              <li key={artifact.id}>
+                <div className="f-main">
+                  <strong>{artifact.name}</strong>
+                  <code className="inline">{artifact.relativePath}</code>
+                  <span className="xs muted">
+                    {formatBytes(artifact.sizeBytes)} · SHA-256 {artifact.sha256.slice(0, 12)}…
+                  </span>
+                </div>
+                <div className="f-ctl">
+                  <span className={artifact.verifiedAt ? "pill ok" : "pill"}>
+                    {artifact.verifiedAt ? "已校验" : "待校验"}
+                  </span>
+                  <a
+                    className="secondary sm"
+                    href={`/api/v1/tasks/${encodeURIComponent(detail.task.id)}/artifacts/${encodeURIComponent(artifact.id)}/content`}
+                    download={artifact.name}
+                  >
+                    下载
+                  </a>
+                  <button
+                    type="button"
+                    className="secondary sm"
+                    disabled={busy}
+                    onClick={() =>
+                      void onAction(
+                        () => api.verifyTaskArtifact(detail.task.id, artifact.id),
+                        "产物校验完成",
+                      )
+                    }
+                  >
+                    {artifact.verifiedAt ? "重新校验" : "校验产物"}
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </>
   );
 }
 

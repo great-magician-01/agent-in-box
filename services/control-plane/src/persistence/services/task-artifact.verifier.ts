@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { open, realpath } from "node:fs/promises";
+import { open, realpath, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import type { TaskArtifactInput } from "@agent-in-box/protocol";
 import { PersistenceError } from "../errors";
@@ -17,6 +17,19 @@ export async function verifyTaskArtifactFile(
   input: TaskArtifactInput,
   artifactRoot?: string,
 ): Promise<VerifiedArtifact> {
+  const { artifact, handle } = await openVerifiedTaskArtifactFile(input, artifactRoot);
+  try {
+    return artifact;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/** Keeps the verified descriptor open so a downloader cannot race a second pathname open. */
+export async function openVerifiedTaskArtifactFile(
+  input: TaskArtifactInput,
+  artifactRoot?: string,
+): Promise<{ artifact: VerifiedArtifact; handle: FileHandle }> {
   if (!artifactRoot) {
     throw new PersistenceError("unavailable", "服务端未配置产物存储目录");
   }
@@ -77,7 +90,7 @@ export async function verifyTaskArtifactFile(
     const hash = createHash("sha256");
     let sizeBytes = 0;
     // Hash the verified descriptor, not a second pathname open.
-    for await (const chunk of handle.createReadStream()) {
+    for await (const chunk of handle.createReadStream({ autoClose: false, start: 0 })) {
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       hash.update(buffer);
       sizeBytes += buffer.byteLength;
@@ -89,19 +102,21 @@ export async function verifyTaskArtifactFile(
       throw new PersistenceError("validation_failed", `产物大小不匹配：${relativePath}`);
     }
     return {
-      relativePath,
-      sha256,
-      sizeBytes,
-      name: input.name?.trim() || path.posix.basename(relativePath),
-      mediaType: input.mediaType?.trim() || "application/octet-stream",
+      artifact: {
+        relativePath,
+        sha256,
+        sizeBytes,
+        name: input.name?.trim() || path.posix.basename(relativePath),
+        mediaType: input.mediaType?.trim() || "application/octet-stream",
+      },
+      handle,
     };
   } catch (error) {
+    await handle.close().catch(() => undefined);
     if (error instanceof PersistenceError) throw error;
     throw new PersistenceError(
       "validation_failed",
       `产物不存在、不是普通文件或无法读取：${relativePath}`,
     );
-  } finally {
-    await handle.close().catch(() => undefined);
   }
 }

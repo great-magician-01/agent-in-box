@@ -137,6 +137,14 @@ export interface TaskDependenciesTable {
   created_at: string;
 }
 
+export interface TaskAttachmentsTable {
+  task_id: string;
+  inbox_file_id: string;
+  position: number;
+  guest_path: string | null;
+  created_at: string;
+}
+
 export interface TaskArtifactsTable {
   id: string;
   project_id: string;
@@ -598,6 +606,7 @@ export interface BotOutboundTable {
   ref_id: string | null;
   dedupe_key: string;
   reply_to_message_id: string | null;
+  attachments_json: string;
   identity_id: string | null;
   chat_id: string | null;
   authorization_mode: string;
@@ -785,6 +794,7 @@ export interface DatabaseSchema {
   tasks: TasksTable;
   task_events: TaskEventsTable;
   task_dependencies: TaskDependenciesTable;
+  task_attachments: TaskAttachmentsTable;
   task_artifacts: TaskArtifactsTable;
   project_activities: ProjectActivitiesTable;
   outbox: OutboxTable;

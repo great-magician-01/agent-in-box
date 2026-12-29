@@ -297,6 +297,10 @@ Migration `004_phase5_projects_tasks` 增加 `task_dependencies`、`task_artifac
 
 任务完成不经过通用状态 HTTP 接口。浏览器只能创建、取消、重试和调整未开始任务优先级；`POST /complete`、通用状态 PATCH 均不存在。服务端 Worker 调用 `TaskService.complete()`，要求非空结果摘要，产物必须位于 Storage Manager 的 `artifacts/` 内，使用相对 POSIX 路径，拒绝路径穿越和符号链接。文件只打开一次，使用 `O_NOFOLLOW`（支持的宿主）、描述符和真实路径检查后，从同一描述符核对实际大小与 SHA-256。状态、产物引用、TaskEvent 和 Outbox 在同一事务提交。重新校验先检查任务/产物归属，失败也会事务化写入失败事件。
 
+Migration `021_task_file_exchange` 增加 `task_attachments` 和机器人出站附件元数据。任务创建最多关联 8 个同项目、未删除的 Inbox 文件，关联和幂等请求哈希在同一事务内提交。Worker 认领后，控制平面通过认证 Guest Agent 的 `POST /v1/files/upload` 将原始字节写入任务专属 `inputs/`，Guest 对工作区白名单、父目录符号链接、大小和 SHA-256 校验后原子落盘；Worker Prompt 同时获得本地路径，图片路径复用现有图片附件输入。
+
+`vm_task_complete` 可额外声明最多 8 个产物（绝对 Guest 路径、实际大小和 SHA-256）。独立完成证据通过后，控制平面经 `GET /v1/files/download` 拉回文件，写入 `artifacts/tasks/<task-id>/` 并再次调用既有 `TaskService.complete()` 宿主校验；只有校验成功才提交任务、产物、事件和 Outbox。`GET /api/v1/tasks/:id/artifacts/:artifactId/content` 在下载前重新校验。机器人出站队列持久保存已校验宿主路径，平台适配器执行实际文件上传；飞书限制 30 MiB，QQ 当前采用 5 MiB 二进制直传，超限文件保留 Web 下载。
+
 项目接口支持 CRUD、归档/恢复、工作区配置、多 VM 绑定、主 VM 切换、项目会话和活动。已有任务历史的项目只能归档；有未结束任务时不能归档或解绑对应 VM。删除项目只级联项目自有元数据，不删除 VM 行或虚拟磁盘。
 
 主要路由：

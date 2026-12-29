@@ -59,7 +59,7 @@
 | 📦 **虚拟机**       | Ubuntu 24.04 一键创建、Windows Golden Image、QEMU / WHPX 生命周期、快照、项目目录备份、共享 VM 影响确认、资源预算与空闲休眠                                            |
 | 🤖 **Agent**        | 宿主 Router + Guest Worker、Pi 运行时、原生 / 摘要恢复、自动归档、Active Roster、可搜索 Archive Registry、按项目开启 MCP / 默认 Subagent                               |
 | 🖱️ **Computer Use** | 截图、点击 / 双击、移动、输入、按键、滚动、拖拽、等待、完成；每一步动作与前后截图入库，受步数 / 时长 / 无进展保护；遇到扫码 / CAPTCHA / 手机验证码会暂停并通知人工处理 |
-| 🔐 **安全**         | 只监听回环、本机访问密钥、HttpOnly 会话、CSRF / Origin 校验、Per-VM Lease、人工审批、Guest 证据校验、受保护的管理停止、日志与诊断脱敏                                 |
+| 🔐 **安全**         | 只监听回环、本机访问密钥、HttpOnly 会话、CSRF / Origin 校验、Per-VM Lease、人工审批、Guest 证据校验、受保护的管理停止、日志与诊断脱敏                                  |
 | 🧠 **模型**         | 多 Provider 配置、Worker 默认模型与 Router 模型、OpenAI-compatible / Anthropic Messages 流式转发、用量记录、短期令牌                                                   |
 | 💬 **机器人**       | 飞书官方 SDK 长连接、QQ Bot API v2、身份 / 群白名单、绑定码、任务 / 审批通知、敏感操作二次确认                                                                         |
 | 🚀 **运维**         | 首次启动向导、自定义数据根、存储迁移与备份、诊断报告、托盘 / 开机启动、更新检查 / 校验 / 回滚、Windows NSIS 与 Linux AppImage 打包                                     |
@@ -368,7 +368,6 @@ agent-in-box/
 - 远程 Relay / 远程 Web / 设备授权 / 端到端加密未实现；只支持本机回环，非回环监听会拒绝启动。
 - 真实浏览器与打包 Electron 的人工可访问性 / 响应式验收；前端未做路由级代码分割。
 - 存储迁移不重写 qcow2 backing file 路径；迁移进度不流式；下载文件锁只覆盖单控制平面进程。
-- 文件投递只落在宿主 `inbox/`，不自动进 Guest，也不直接附加到 Worker 任务。
 - 共享 VM 不是强安全隔离；同一 VM 上多个项目共享桌面 / 软件 / 系统状态。
 - Wayland、长时 soak、真实 Guest 网络边界和跨多控制平面进程的下载协调未验证。
 

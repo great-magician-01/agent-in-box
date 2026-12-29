@@ -12,6 +12,8 @@ import type { DatabaseSchema } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
 import { KYSELY } from "../persistence/tokens";
 import { SettingsService } from "../settings/settings.service";
+import { DatabaseService } from "../persistence/database.service";
+import { artifactPath } from "../tasks/task-file.service";
 import { BotOutboundService } from "./bot-outbound.service";
 import { BOT_NOTIFICATION_CURSOR_KEY, taskStatusLabel } from "./bot-support";
 
@@ -89,6 +91,7 @@ export class BotNotificationService implements OnModuleInit, OnModuleDestroy {
     private readonly settings: SettingsService,
     private readonly outbound: BotOutboundService,
     @Optional() @Inject(BOT_NOTIFICATION_OPTIONS) options: BotNotificationOptions = {},
+    @Optional() private readonly database?: DatabaseService,
   ) {
     const envTick = Number(process.env.AGENT_IN_BOX_BOT_NOTIFICATION_TICK_MS);
     this.tickIntervalMs = Math.max(
@@ -271,13 +274,29 @@ export class BotNotificationService implements OnModuleInit, OnModuleDestroy {
     if (to === "completed") {
       const artifacts = await this.db
         .selectFrom("task_artifacts")
-        .select((builder) => builder.fn.countAll<number>().as("count"))
+        .selectAll()
         .where("task_id", "=", taskId)
-        .executeTakeFirst();
+        .where("verified_at", "is not", null)
+        .orderBy("created_at", "asc")
+        .execute();
+      const sendable = this.database
+        ? artifacts.filter((artifact) => botCanSendFile(link.platform, artifact.size_bytes))
+        : [];
       lines.push(
         `摘要：${truncate(task?.latestSummary ?? "—", 500)}`,
-        `产物：${Number(artifacts?.count ?? 0)} 个（可在 Web 任务详情中查看和校验）`,
+        `产物：${artifacts.length} 个；机器人发送 ${sendable.length} 个，其余可在 Web 任务详情下载。`,
       );
+      if (this.database) {
+        for (const artifact of sendable) {
+          await this.sendToLink(link, {
+            text: `任务产物：${artifact.name}\n大小：${artifact.size_bytes} 字节\nSHA-256：${artifact.sha256}`,
+            kind: "task-artifact",
+            refId: artifact.id,
+            dedupeKey: `task-artifact:${artifact.id}`,
+            attachments: [artifactPath(this.database.layout.artifacts, artifact.relative_path)],
+          });
+        }
+      }
     } else if (to === "failed" || to === "blocked") {
       lines.push(`原因：${truncate(task?.errorMessage ?? task?.latestSummary ?? "—", 500)}`);
     } else if (to === "waiting_approval") {
@@ -512,6 +531,7 @@ export class BotNotificationService implements OnModuleInit, OnModuleDestroy {
       kind: string;
       refId: string | null;
       dedupeKey: string;
+      attachments?: readonly string[];
     },
   ): Promise<void> {
     const account = await this.account(turn.account_id);
@@ -530,6 +550,7 @@ export class BotNotificationService implements OnModuleInit, OnModuleDestroy {
       kind: message.kind,
       refId: message.refId,
       dedupeKey: message.dedupeKey,
+      ...(message.attachments ? { attachments: message.attachments } : {}),
       replyToMessageId: chat?.last_message_id ?? null,
       identityId: turn.identity_id,
       chatId: turn.chat_id,
@@ -544,6 +565,7 @@ export class BotNotificationService implements OnModuleInit, OnModuleDestroy {
       kind: string;
       refId: string | null;
       dedupeKey: string;
+      attachments?: readonly string[];
     },
   ): Promise<void> {
     const turn = await this.db
@@ -567,8 +589,18 @@ export class BotNotificationService implements OnModuleInit, OnModuleDestroy {
       kind: message.kind,
       refId: message.refId,
       dedupeKey: message.dedupeKey,
+      ...(message.attachments ? { attachments: message.attachments } : {}),
     });
   }
+}
+
+function botCanSendFile(platform: string, sizeBytes: number): boolean {
+  if (sizeBytes <= 0) return false;
+  if (platform === "feishu") return sizeBytes <= 30 * 1024 * 1024;
+  // QQ's direct base64 upload endpoint accepts at most 5 MiB. Larger files
+  // remain downloadable from the task instead of requiring a public CDN.
+  if (platform === "qq") return sizeBytes <= 5 * 1024 * 1024;
+  return false;
 }
 
 function parseJson(raw: string): Record<string, unknown> {

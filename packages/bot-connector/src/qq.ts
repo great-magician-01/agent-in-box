@@ -24,6 +24,8 @@
  * - https://github.com/satorijs/satori/tree/master/packages/adapter-qq
  */
 
+import { readFile, stat } from "node:fs/promises";
+import path from "node:path";
 import {
   ManagedBotConnection,
   TerminalBotError,
@@ -346,9 +348,6 @@ export class QqProtocol implements BotProtocol {
   }
 
   async sendMessage(message: OutboundBotMessage): Promise<void> {
-    if (message.attachments && message.attachments.length > 0) {
-      throw new Error("qq attachments are not supported by the phase 0.5 adapter skeleton");
-    }
     const typed = message as QqOutboundBotMessage;
     const { scene, openId } = parseQqConversationId(message.conversationId);
     if (scene !== "group" && scene !== "c2c") {
@@ -387,6 +386,76 @@ export class QqProtocol implements BotProtocol {
     ) {
       throw new Error(
         `qq message send failed (HTTP ${response.status}, err_code ${errCode ?? -1})`,
+      );
+    }
+    // The text message consumed the caller's sequence. QQ rejects repeated
+    // msg_id + msg_seq pairs, so each attachment uses the next sequence.
+    for (const [index, attachment] of (message.attachments ?? []).entries()) {
+      await this.sendFile(message, attachment, index + 1);
+    }
+  }
+
+  private async sendFile(
+    message: OutboundBotMessage,
+    filePath: string,
+    replySequenceOffset: number,
+  ): Promise<void> {
+    const info = await stat(filePath);
+    if (!info.isFile() || info.size <= 0 || info.size > 5 * 1024 * 1024) {
+      throw new Error("qq attachment must be a non-empty regular file of at most 5 MiB");
+    }
+    const data = await readFile(filePath);
+    if (data.byteLength !== info.size) throw new Error("qq attachment changed while reading");
+    const { scene, openId } = parseQqConversationId(message.conversationId);
+    if (scene !== "group" && scene !== "c2c") {
+      throw new Error(`unsupported qq conversation scene: ${String(scene)}`);
+    }
+    const token = await this.options.tokenProvider.getToken();
+    const base =
+      scene === "group"
+        ? `/v2/groups/${encodeURIComponent(openId)}`
+        : `/v2/users/${encodeURIComponent(openId)}`;
+    const headers = {
+      Authorization: `QQBot ${token}`,
+      "Content-Type": "application/json; charset=utf-8",
+    };
+    const uploaded = await this.options.httpClient({
+      url: joinApiUrl(this.options.apiBase, `${base}/files`),
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        file_type: 4,
+        file_name: path.basename(filePath),
+        file_data: data.toString("base64"),
+        srv_send_msg: false,
+      }),
+    });
+    const uploadBody = parseJsonObject(uploaded.body);
+    const fileInfo = asString(uploadBody?.file_info);
+    const uploadErrorCode = asNumber(uploadBody?.code) ?? asNumber(uploadBody?.err_code) ?? -1;
+    if (uploaded.status < 200 || uploaded.status >= 300 || !fileInfo) {
+      throw new Error(`qq file upload failed (HTTP ${uploaded.status}, code ${uploadErrorCode})`);
+    }
+    const body: Record<string, unknown> = {
+      msg_type: 7,
+      media: { file_info: fileInfo },
+    };
+    const typed = message as QqOutboundBotMessage;
+    if (typed.replyToMessageId) {
+      body.msg_id = typed.replyToMessageId;
+      body.msg_seq = (typed.msgSeq ?? 1) + replySequenceOffset;
+    }
+    const sent = await this.options.httpClient({
+      url: joinApiUrl(this.options.apiBase, `${base}/messages`),
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+    });
+    const sentBody = parseJsonObject(sent.body);
+    const errCode = asNumber(sentBody?.err_code);
+    if (sent.status < 200 || sent.status >= 300 || (errCode !== undefined && errCode !== 0)) {
+      throw new Error(
+        `qq file message send failed (HTTP ${sent.status}, err_code ${errCode ?? -1})`,
       );
     }
   }

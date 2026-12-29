@@ -227,6 +227,9 @@ function completionInput(body: Record<string, unknown>): CuaCompleteRequest {
   return {
     summary: typeof body.summary === "string" ? body.summary : "",
     evidence: Array.isArray(body.evidence) ? (body.evidence as CuaCompleteRequest["evidence"]) : [],
+    ...(Array.isArray(body.artifacts)
+      ? { artifacts: body.artifacts as NonNullable<CuaCompleteRequest["artifacts"]> }
+      : {}),
   };
 }
 

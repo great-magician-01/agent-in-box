@@ -14,9 +14,9 @@
   downloads/       镜像/更新下载缓存，可清理
   vms/<vm-id>/     每台 VM 的覆盖盘、令牌和运行记录
   snapshots/<vm-id>/  整机快照元数据/数据
-  artifacts/       任务产物（服务端校验 SHA-256）
+  artifacts/       任务产物；闭环回传文件位于 tasks/<task-id>/（服务端校验 SHA-256）
   archives/        Worker 归档引用（JSONL 等）
-  inbox/           文件投递上传内容
+  inbox/           文件投递上传内容；已附加任务的文件保留用于重试
   backups/         数据库迁移前备份（pre-migration-*.sqlite）
   tools/qemu/      应用托管的 QEMU 工具链（按版本目录）
   agent-in-box.sqlite

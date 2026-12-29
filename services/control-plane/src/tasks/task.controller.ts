@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Headers, Param, Patch, Post, Query } from "@nestjs/common";
+import { Body, Controller, Get, Headers, Param, Patch, Post, Query, Res } from "@nestjs/common";
+import type { Response } from "express";
 import {
   IDEMPOTENCY_KEY_HEADER,
   isTaskStatus,
@@ -15,12 +16,14 @@ import {
 import { PersistenceError } from "../persistence/errors";
 import { TaskService } from "../persistence/services/task-service";
 import { ResourceManagerService } from "../resources/resource-manager.service";
+import { TaskFileService } from "./task-file.service";
 
 @Controller("/api/v1/tasks")
 export class TaskController {
   constructor(
     private readonly tasks: TaskService,
     private readonly resources: ResourceManagerService,
+    private readonly files: TaskFileService,
   ) {}
 
   @Get("board")
@@ -95,6 +98,25 @@ export class TaskController {
   @Post(":id/requeue")
   requeue(@Param("id") id: string): Promise<TaskRecord> {
     return this.tasks.requeue(id);
+  }
+
+  @Get(":id/artifacts/:artifactId/content")
+  async downloadArtifact(
+    @Param("id") id: string,
+    @Param("artifactId") artifactId: string,
+    @Res() response: Response,
+  ): Promise<void> {
+    const { record, stream } = await this.files.streamArtifact(id, artifactId);
+    response.setHeader("Content-Type", record.mediaType);
+    response.setHeader("Content-Length", String(record.sizeBytes));
+    response.setHeader("X-Agent-In-Box-Sha256", record.sha256);
+    response.setHeader(
+      "Content-Disposition",
+      `attachment; filename*=UTF-8''${encodeURIComponent(record.name)}`,
+    );
+    response.setHeader("Cache-Control", "no-store");
+    stream.on("error", () => response.destroy());
+    stream.pipe(response);
   }
 
   @Post(":id/artifacts/:artifactId/verify")

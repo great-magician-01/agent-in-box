@@ -13,6 +13,7 @@ import { appliedMigrationIds, pendingMigrationIds } from "../persistence/migrati
 import { listMigrationBackups, readTextTail } from "../persistence/migration-backup";
 import { SettingsService } from "../settings/settings.service";
 import { diskSpace } from "../storage/fs-utils";
+import { periodicTaskSnapshots } from "../runtime/periodic-task";
 import { redactText } from "../security/redaction";
 
 const COUNTED_TABLES = [
@@ -195,6 +196,7 @@ export class DiagnosticsService {
         pendingOutbox,
         unreadNotifications,
       },
+      scheduler: periodicTaskSnapshots(),
       settings: {
         resourcePolicy: settings.resourcePolicy,
         security: settings.security,

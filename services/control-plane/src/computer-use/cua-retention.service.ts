@@ -17,6 +17,7 @@ import {
   TERMINAL_TASK_STATUSES,
   retentionCutoff,
 } from "../persistence/retention";
+import { PeriodicTask } from "../runtime/periodic-task";
 
 export const CUA_RETENTION_OPTIONS = Symbol("AGENT_IN_BOX_CUA_RETENTION_OPTIONS");
 
@@ -48,8 +49,7 @@ export class CuaRetentionService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(CuaRetentionService.name);
   private readonly now: () => Date;
   private readonly taskBatchSize: number;
-  private intervalTimer: NodeJS.Timeout | null = null;
-  private startTimer: NodeJS.Timeout | null = null;
+  private readonly retentionTask: PeriodicTask;
   private running = false;
 
   constructor(
@@ -58,29 +58,21 @@ export class CuaRetentionService implements OnModuleInit, OnModuleDestroy {
   ) {
     this.now = options.now ?? (() => new Date());
     this.taskBatchSize = Math.max(1, Math.min(500, options.taskBatchSize ?? 50));
+    this.retentionTask = new PeriodicTask({
+      name: "cua.retention",
+      intervalMs: RETENTION_INTERVAL_MS,
+      startDelayMs: RETENTION_START_DELAY_MS,
+      logger: this.logger,
+      task: () => this.runOnce(),
+    });
   }
 
   onModuleInit(): void {
-    this.startTimer = setTimeout(() => {
-      this.startTimer = null;
-      void this.runOnce().catch((error: unknown) => {
-        this.logger.warn(`CUA retention pass failed: ${String(error)}`);
-      });
-    }, RETENTION_START_DELAY_MS);
-    this.startTimer.unref();
-    this.intervalTimer = setInterval(() => {
-      void this.runOnce().catch((error: unknown) => {
-        this.logger.warn(`CUA retention pass failed: ${String(error)}`);
-      });
-    }, RETENTION_INTERVAL_MS);
-    this.intervalTimer.unref();
+    this.retentionTask.start();
   }
 
   onModuleDestroy(): void {
-    if (this.startTimer) clearTimeout(this.startTimer);
-    if (this.intervalTimer) clearInterval(this.intervalTimer);
-    this.startTimer = null;
-    this.intervalTimer = null;
+    this.retentionTask.stop();
   }
 
   async runOnce(now: Date = this.now()): Promise<CuaRetentionResult> {

@@ -7,6 +7,7 @@ import { LeaseConflictError, NotFoundError, PersistenceError } from "../errors";
 import { KYSELY } from "../tokens";
 import type { DatabaseSchema } from "../schema";
 import { LeaseRepository } from "../repositories/lease-repository";
+import { notifyOutboxAppended } from "../repositories/outbox-repository";
 
 const DEFAULT_LEASE_TTL_MS = 30_000;
 const MIN_LEASE_TTL_MS = 1_000;
@@ -198,6 +199,7 @@ export class LeaseService {
         last_error: null,
       })
       .execute();
+    notifyOutboxAppended();
   }
 
   private async withVmLock<T>(vmId: string, operation: () => Promise<T>): Promise<T> {

@@ -20,6 +20,7 @@ import {
 import type { ModelCredentialProvider } from "../models/credential-provider";
 import { PersistenceError } from "../persistence/errors";
 import { OutboxRepository } from "../persistence/repositories/outbox-repository";
+import { PeriodicTask } from "../runtime/periodic-task";
 import type { DatabaseSchema } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
 import { KYSELY } from "../persistence/tokens";
@@ -71,7 +72,7 @@ export class BotConnectorService implements OnModuleInit, OnModuleDestroy {
   private readonly connectorFactory: BotConnectorFactory;
   private readonly running = new Map<string, RunningConnector>();
   private readonly retryAfter = new Map<string, { at: number; count: number }>();
-  private timer: NodeJS.Timeout | null = null;
+  private readonly tickTask: PeriodicTask;
   private ticking = false;
   private stopped = false;
 
@@ -92,18 +93,23 @@ export class BotConnectorService implements OnModuleInit, OnModuleDestroy {
     this.retryBaseMs = Math.max(1000, options.retryBaseMs ?? 5000);
     this.now = options.now ?? (() => new Date());
     this.connectorFactory = options.connectorFactory ?? defaultConnectorFactory;
+    this.tickTask = new PeriodicTask({
+      name: "bots.connector",
+      intervalMs: this.tickIntervalMs,
+      runImmediately: true,
+      logger: this.logger,
+      task: () => this.tick(),
+    });
   }
 
   onModuleInit(): void {
     if (!this.autoTick) return;
-    setTimeout(() => void this.tick(), 0).unref();
-    this.timer = setInterval(() => void this.tick(), this.tickIntervalMs);
-    this.timer.unref();
+    this.tickTask.start();
   }
 
   async onModuleDestroy(): Promise<void> {
     this.stopped = true;
-    if (this.timer) clearInterval(this.timer);
+    this.tickTask.stop();
     const entries = [...this.running.values()];
     this.running.clear();
     await Promise.all(entries.map((item) => item.connector.disconnect().catch(() => undefined)));

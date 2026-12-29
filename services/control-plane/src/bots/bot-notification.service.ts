@@ -13,6 +13,7 @@ import { nowIso } from "../persistence/time";
 import { KYSELY } from "../persistence/tokens";
 import { SettingsService } from "../settings/settings.service";
 import { DatabaseService } from "../persistence/database.service";
+import { PeriodicTask } from "../runtime/periodic-task";
 import { artifactPath } from "../tasks/task-file.service";
 import { BotOutboundService } from "./bot-outbound.service";
 import { BOT_NOTIFICATION_CURSOR_KEY, taskStatusLabel } from "./bot-support";
@@ -81,7 +82,7 @@ export class BotNotificationService implements OnModuleInit, OnModuleDestroy {
   private readonly tickIntervalMs: number;
   private readonly autoTick: boolean;
   private readonly now: () => Date;
-  private timer: NodeJS.Timeout | null = null;
+  private readonly tickTask: PeriodicTask;
   private ticking = false;
   private stopped = false;
   private cursor: number | null = null;
@@ -100,17 +101,22 @@ export class BotNotificationService implements OnModuleInit, OnModuleDestroy {
     );
     this.autoTick = options.autoTick ?? true;
     this.now = options.now ?? (() => new Date());
+    this.tickTask = new PeriodicTask({
+      name: "bots.notification",
+      intervalMs: this.tickIntervalMs,
+      logger: this.logger,
+      task: () => this.tick(),
+    });
   }
 
   onModuleInit(): void {
     if (!this.autoTick) return;
-    this.timer = setInterval(() => void this.tick(), this.tickIntervalMs);
-    this.timer.unref();
+    this.tickTask.start();
   }
 
   onModuleDestroy(): void {
     this.stopped = true;
-    if (this.timer) clearInterval(this.timer);
+    this.tickTask.stop();
   }
 
   async tick(): Promise<void> {

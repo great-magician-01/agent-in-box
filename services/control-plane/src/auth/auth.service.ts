@@ -8,6 +8,7 @@ import { KYSELY } from "../persistence/tokens";
 import { PersistenceError } from "../persistence/errors";
 import type { DatabaseSchema } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
+import { PeriodicTask } from "../runtime/periodic-task";
 
 export const AUTH_OPTIONS = Symbol("AUTH_OPTIONS");
 
@@ -119,7 +120,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
   /** In-memory last_seen_at write times keyed by session id. */
   private readonly lastSeenWrites = new Map<string, number>();
   private cachedUser: { user: LocalAuthUser; expiresAt: number } | null = null;
-  private purgeTimer: NodeJS.Timeout | null = null;
+  private readonly purgeTask: PeriodicTask;
   private readonly sessionRevokers = new Set<(sessionId: string) => void>();
 
   constructor(
@@ -129,20 +130,21 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     this.sessionTtlMs = options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
     this.now = options.now ?? (() => new Date());
     this.randomBytes = options.randomBytes ?? randomBytes;
+    this.purgeTask = new PeriodicTask({
+      name: "auth.session-purge",
+      intervalMs: SESSION_PURGE_INTERVAL_MS,
+      task: () => this.purgeExpiredSessions(),
+    });
   }
 
   async onModuleInit(): Promise<void> {
     this.ensureAccessKey();
     await this.purgeExpiredSessions();
-    this.purgeTimer = setInterval(() => {
-      void this.purgeExpiredSessions().catch(() => 0);
-    }, SESSION_PURGE_INTERVAL_MS);
-    this.purgeTimer.unref();
+    this.purgeTask.start();
   }
 
   onModuleDestroy(): void {
-    if (this.purgeTimer) clearInterval(this.purgeTimer);
-    this.purgeTimer = null;
+    this.purgeTask.stop();
   }
 
   /**

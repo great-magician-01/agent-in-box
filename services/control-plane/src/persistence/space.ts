@@ -1,4 +1,7 @@
+import { statSync } from "node:fs";
+import path from "node:path";
 import { sql, type Kysely } from "kysely";
+import { diskSpace, type DiskSpace } from "../storage/fs-utils";
 import type { AppDatabase } from "./database";
 import type { DatabaseSchema } from "./schema";
 
@@ -8,6 +11,52 @@ import type { DatabaseSchema } from "./schema";
  */
 
 export type AutoVacuumMode = "none" | "full" | "incremental";
+
+/** Upper bound, in MiB, for the background legacy auto_vacuum conversion (0 disables it). */
+export const AUTO_VACUUM_MAX_CONVERSION_ENV = "AGENT_IN_BOX_AUTO_VACUUM_MAX_MB";
+export const DEFAULT_AUTO_VACUUM_MAX_CONVERSION_BYTES = 256 * 1024 * 1024;
+const MAX_AUTO_VACUUM_CONVERSION_MB = 65_536;
+const AUTO_VACUUM_FREE_SPACE_FACTOR = 1.2;
+const AUTO_VACUUM_FREE_SPACE_FLOOR_BYTES = 128 * 1024 * 1024;
+
+/**
+ * Maximum size of a legacy database that background maintenance may rewrite
+ * once to enable incremental vacuum. Kept well below the old 2 GiB limit so
+ * the synchronous VACUUM cannot stall the control plane for long on a slow
+ * disk; 0 disables the conversion, and an invalid value falls back to default.
+ */
+export function autoVacuumConversionMaxBytes(): number {
+  const raw = process.env[AUTO_VACUUM_MAX_CONVERSION_ENV]?.trim();
+  if (!raw) return DEFAULT_AUTO_VACUUM_MAX_CONVERSION_BYTES;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0 || value > MAX_AUTO_VACUUM_CONVERSION_MB) {
+    return DEFAULT_AUTO_VACUUM_MAX_CONVERSION_BYTES;
+  }
+  return value * 1024 * 1024;
+}
+
+function fileSizeOrZero(file: string): number {
+  try {
+    return statSync(file).size;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Bytes a legacy conversion must rewrite. The WAL is part of the database
+ * state that VACUUM folds in, so ignoring it underestimates both the size cap
+ * and the free space the rewrite needs.
+ */
+export function databaseFileBytes(filename: string): {
+  totalBytes: number;
+  mainBytes: number;
+  walBytes: number;
+} {
+  const mainBytes = fileSizeOrZero(filename);
+  const walBytes = fileSizeOrZero(`${filename}-wal`);
+  return { totalBytes: mainBytes + walBytes, mainBytes, walBytes };
+}
 
 export interface DatabaseSpace {
   pageSize: number;
@@ -99,7 +148,7 @@ export function incrementalVacuum(app: AppDatabase, pages: number): void {
  * Switches a database created without auto-vacuum to INCREMENTAL, which is
  * the only mode where freed pages can be returned without rewriting the file
  * again. The switch itself needs one VACUUM, so it is refused above
- * `maxBytes` instead of stalling startup on a large database.
+ * `maxBytes` instead of stalling the control plane on a large database.
  */
 export async function enableIncrementalAutoVacuum(
   db: Kysely<DatabaseSchema>,
@@ -116,4 +165,100 @@ export async function enableIncrementalAutoVacuum(
   await sql`vacuum`.execute(db);
   const after = (await databaseSpace(db)).autoVacuum;
   return { before, after, converted: after === "incremental" };
+}
+
+export type AutoVacuumPreparation =
+  | { status: "not-needed"; autoVacuum: AutoVacuumMode }
+  | { status: "converted"; autoVacuum: AutoVacuumMode; totalBytes: number; walBytes: number }
+  | {
+      status: "skipped";
+      reason: "disabled" | "size-limit" | "transaction" | "unknown-space" | "low-space";
+      totalBytes: number;
+      walBytes: number;
+      freeBytes?: number;
+      requiredBytes?: number;
+    }
+  | { status: "failed"; error: string; totalBytes: number; walBytes: number };
+
+export interface PrepareIncrementalAutoVacuumOptions {
+  app: AppDatabase;
+  dataRoot?: string;
+  maxBytes?: number;
+  measureDiskSpace?: (target: string) => Promise<DiskSpace>;
+}
+
+/**
+ * Background counterpart of the old startup conversion. It runs from the
+ * retention pass after HTTP listening, never from DatabaseService startup, so
+ * a huge or slow legacy database cannot trigger the desktop startup timeout.
+ */
+export async function prepareIncrementalAutoVacuum(
+  options: PrepareIncrementalAutoVacuumOptions,
+): Promise<AutoVacuumPreparation> {
+  const { app } = options;
+  const { totalBytes, walBytes } = databaseFileBytes(app.filename);
+  try {
+    const before = await databaseSpace(app.db);
+    if (before.autoVacuum !== "none") {
+      return { status: "not-needed", autoVacuum: before.autoVacuum };
+    }
+    const maxBytes = options.maxBytes ?? autoVacuumConversionMaxBytes();
+    if (maxBytes <= 0) {
+      return { status: "skipped", reason: "disabled", totalBytes, walBytes };
+    }
+    if (totalBytes > maxBytes) {
+      return { status: "skipped", reason: "size-limit", totalBytes, walBytes };
+    }
+    if (app.sqlite.inTransaction) {
+      return { status: "skipped", reason: "transaction", totalBytes, walBytes };
+    }
+    const requiredBytes =
+      Math.ceil(totalBytes * AUTO_VACUUM_FREE_SPACE_FACTOR) + AUTO_VACUUM_FREE_SPACE_FLOOR_BYTES;
+    const measure = options.measureDiskSpace ?? diskSpace;
+    const disk = await measure(options.dataRoot ?? path.dirname(app.filename));
+    // diskSpace returns 0/0 when statfs fails. Treat an unknown capacity or a
+    // zero free value as unsafe instead of letting the check pass by accident.
+    if (disk.totalBytes <= 0 || disk.freeBytes <= 0) {
+      return {
+        status: "skipped",
+        reason: "unknown-space",
+        totalBytes,
+        walBytes,
+        freeBytes: disk.freeBytes,
+        requiredBytes,
+      };
+    }
+    if (disk.freeBytes < requiredBytes) {
+      return {
+        status: "skipped",
+        reason: "low-space",
+        totalBytes,
+        walBytes,
+        freeBytes: disk.freeBytes,
+        requiredBytes,
+      };
+    }
+    // A transaction may have started while statfs was awaited.
+    if (app.sqlite.inTransaction) {
+      return { status: "skipped", reason: "transaction", totalBytes, walBytes };
+    }
+    const setup = await enableIncrementalAutoVacuum(app.db, totalBytes, maxBytes);
+    if (!setup.converted) {
+      return {
+        status: "failed",
+        error: `转换后 auto_vacuum=${setup.after}`,
+        totalBytes,
+        walBytes,
+      };
+    }
+    await truncateWal(app.db);
+    return { status: "converted", autoVacuum: setup.after, totalBytes, walBytes };
+  } catch (error) {
+    return {
+      status: "failed",
+      error: error instanceof Error ? error.message : String(error),
+      totalBytes,
+      walBytes,
+    };
+  }
 }

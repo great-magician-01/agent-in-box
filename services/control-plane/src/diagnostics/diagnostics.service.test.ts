@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AppDatabase } from "../persistence/database";
 import { DatabaseService } from "../persistence/database.service";
 import { SettingsService } from "../settings/settings.service";
-import { DiagnosticsService } from "./diagnostics.service";
+import { DiagnosticsService, databaseSpaceWarnings } from "./diagnostics.service";
 
 let directory: string;
 let app: AppDatabase;
@@ -75,12 +75,14 @@ describe("DiagnosticsService", () => {
       dedupDays: 7,
       idempotencyDays: 30,
       botDays: 7,
+      corrupted: false,
       lastRunAt: null,
       lastRun: null,
     });
     expect(report.checks.find((check) => check.name === "数据库空间回收")?.status).toBe("ok");
     expect(report.state.tasksByStatus).toEqual({});
     expect(report.checks.find((check) => check.name === "SQLite 完整性")?.status).toBe("ok");
+    expect(report.checks.find((check) => check.name === "数据保留设置")?.status).toBe("ok");
     expect(report.settings.security.requireApprovalForSensitiveActions).toBe(true);
     const serialized = JSON.stringify(report);
     expect(serialized).not.toContain("aib_test_access_key_1234567890");
@@ -131,5 +133,50 @@ describe("DiagnosticsService", () => {
     const report = await service.report();
     expect(report.database.migrationBackups).toHaveLength(1);
     expect(report.database.migrationBackups[0]?.sha256).toBe("a".repeat(64));
+  });
+
+  it("degrades corrupt retention settings instead of failing the report", async () => {
+    await app.db
+      .insertInto("app_settings")
+      .values({
+        key: "retention",
+        value_json: "{not json",
+        updated_at: "2026-12-29T00:00:00.000Z",
+      })
+      .execute();
+
+    const report = await service.report();
+    expect(report.database.retention).toMatchObject({
+      conversationDays: 365,
+      corrupted: true,
+    });
+    expect(report.checks.find((check) => check.name === "数据保留设置")).toMatchObject({
+      status: "warning",
+    });
+  });
+
+  it("does not claim a no-auto-vacuum database will reclaim its freelist next pass", () => {
+    const largeFreelist = 200 * 1024 * 1024;
+    expect(
+      databaseSpaceWarnings(
+        { autoVacuum: "none", reclaimableBytes: largeFreelist },
+        100 * 1024 * 1024,
+        0,
+      ),
+    ).toEqual(["未启用增量 vacuum，删除后的空闲页不会归还操作系统"]);
+    expect(
+      databaseSpaceWarnings(
+        { autoVacuum: "incremental", reclaimableBytes: largeFreelist },
+        100 * 1024 * 1024,
+        0,
+      ),
+    ).toEqual(["空闲页较多，将在下一轮维护时回收"]);
+    expect(
+      databaseSpaceWarnings(
+        { autoVacuum: "incremental", reclaimableBytes: 0 },
+        100 * 1024 * 1024,
+        100 * 1024 * 1024,
+      ),
+    ).toEqual(["WAL 较大，将在下一轮维护时截断"]);
   });
 });

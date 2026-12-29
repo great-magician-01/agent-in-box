@@ -61,6 +61,8 @@ export interface DiagnosticsRetention {
   dedupDays: number;
   idempotencyDays: number;
   botDays: number;
+  /** True when stored retention settings are corrupt; pruning skips chat. */
+  corrupted: boolean;
   lastRunAt: IsoTimestamp | null;
   lastRun: DiagnosticsRetentionRun | null;
 }

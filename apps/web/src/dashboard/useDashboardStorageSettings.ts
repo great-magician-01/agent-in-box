@@ -15,6 +15,20 @@ import type { RestartRequest } from "./types";
 
 type SettingsSyncFn = (settings: SettingsView) => void;
 
+export const MAX_CHAT_RETENTION_DAYS = 3650;
+
+/**
+ * Parses the retention-days input. An empty input must be rejected: Number("")
+ * is 0, which would silently mean "keep forever" and widen retention.
+ */
+export function parseChatRetentionDaysInput(value: string): number | null {
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const days = Number(trimmed);
+  if (!Number.isInteger(days) || days < 0 || days > MAX_CHAT_RETENTION_DAYS) return null;
+  return days;
+}
+
 export interface UseDashboardStorageSettingsInput {
   runtime: RuntimeInfo;
   bridge: DesktopBridge | null;
@@ -38,6 +52,7 @@ export function useDashboardStorageSettings({
 }: UseDashboardStorageSettingsInput) {
   const [chatRetentionDays, setChatRetentionDays] = useState("365");
   const [retentionMessage, setRetentionMessage] = useState<string | null>(null);
+  const [retentionCorrupted, setRetentionCorrupted] = useState(false);
   const [cleanupMessage, setCleanupMessage] = useState<string | null>(null);
   const [showMigration, setShowMigration] = useState(false);
   const [targetRoot, setTargetRoot] = useState("");
@@ -50,6 +65,7 @@ export function useDashboardStorageSettings({
 
   const applyLoadedSettings = useCallback((nextSettings: SettingsView): void => {
     setChatRetentionDays(String(nextSettings.retention.chatRetentionDays));
+    setRetentionCorrupted(nextSettings.retentionCorrupted === true);
   }, []);
 
   useEffect(
@@ -58,8 +74,8 @@ export function useDashboardStorageSettings({
   );
 
   async function saveRetention(): Promise<void> {
-    const days = Number(chatRetentionDays);
-    if (!Number.isInteger(days) || days < 0 || days > 3650) {
+    const days = parseChatRetentionDaysInput(chatRetentionDays);
+    if (days === null) {
       setRetentionMessage("聊天记录保留时长必须是 0～3650 天的整数（0 表示永久保留）");
       return;
     }
@@ -68,6 +84,7 @@ export function useDashboardStorageSettings({
     try {
       const next = await api.updateSettings({ retention: { chatRetentionDays: days } });
       setSettings(next);
+      setRetentionCorrupted(next.retentionCorrupted === true);
       setChatRetentionDays(String(next.retention.chatRetentionDays));
       setRetentionMessage("数据保留设置已保存");
       await onChanged();
@@ -171,6 +188,7 @@ export function useDashboardStorageSettings({
     chatRetentionDays,
     setChatRetentionDays,
     retentionMessage,
+    retentionCorrupted,
     saveRetention,
     cleanupMessage,
     cleanupDownloads,

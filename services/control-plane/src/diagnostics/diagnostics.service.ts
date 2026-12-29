@@ -11,8 +11,8 @@ import type { DatabaseSchema } from "../persistence/schema";
 import { DatabaseService } from "../persistence/database.service";
 import { appliedMigrationIds, pendingMigrationIds } from "../persistence/migrations";
 import { listMigrationBackups, readTextTail } from "../persistence/migration-backup";
-import { effectiveRetentionPolicy } from "../persistence/retention-settings";
-import { databaseSpace } from "../persistence/space";
+import { effectiveRetentionPolicyState } from "../persistence/retention-settings";
+import { databaseSpace, type DatabaseSpace } from "../persistence/space";
 import { DataRetentionService } from "../persistence/services/data-retention.service";
 import { SettingsService } from "../settings/settings.service";
 import { diskSpace } from "../storage/fs-utils";
@@ -88,6 +88,33 @@ async function fileSize(file: string): Promise<number> {
   return info?.size ?? 0;
 }
 
+/**
+ * Space-reclamation warnings for diagnostics. A database without incremental
+ * vacuum cannot reclaim its freelist in the next maintenance pass, so the
+ * "will be reclaimed" hint is only emitted when incremental vacuum is active;
+ * otherwise it would contradict the warning above it.
+ */
+export function databaseSpaceWarnings(
+  space: Pick<DatabaseSpace, "autoVacuum" | "reclaimableBytes">,
+  databaseSize: number,
+  walSize: number,
+): string[] {
+  const reclaimableThreshold = Math.max(
+    LARGE_RECLAIMABLE_BYTES,
+    databaseSize * LARGE_RECLAIMABLE_SHARE,
+  );
+  const warnings: string[] = [];
+  if (space.autoVacuum === "none") {
+    warnings.push("未启用增量 vacuum，删除后的空闲页不会归还操作系统");
+  } else if (space.autoVacuum === "incremental" && space.reclaimableBytes > reclaimableThreshold) {
+    warnings.push("空闲页较多，将在下一轮维护时回收");
+  }
+  if (walSize > LARGE_RECLAIMABLE_BYTES) {
+    warnings.push("WAL 较大，将在下一轮维护时截断");
+  }
+  return warnings;
+}
+
 @Injectable()
 export class DiagnosticsService {
   constructor(
@@ -127,13 +154,9 @@ export class DiagnosticsService {
       fileSize(`${this.database.filename}-shm`),
       databaseSpace(this.db),
     ]);
-    const retention = await effectiveRetentionPolicy(this.db);
-    const reclaimable = Math.max(LARGE_RECLAIMABLE_BYTES, databaseSize * LARGE_RECLAIMABLE_SHARE);
-    const spaceWarnings = [
-      dbSpace.autoVacuum === "none" ? "未启用增量 vacuum，删除后的空闲页不会归还操作系统" : null,
-      dbSpace.reclaimableBytes > reclaimable ? "空闲页较多，将在下一轮维护时回收" : null,
-      walSize > LARGE_RECLAIMABLE_BYTES ? "WAL 较大，将在下一轮维护时截断" : null,
-    ].filter((entry): entry is string => entry !== null);
+    const retentionState = await effectiveRetentionPolicyState(this.db);
+    const retention = retentionState.policy;
+    const spaceWarnings = databaseSpaceWarnings(dbSpace, databaseSize, walSize);
     const host = process.env.CONTROL_PLANE_HOST?.trim() || "127.0.0.1";
     const loopbackOnly = LOOPBACK_HOSTS.has(host);
 
@@ -172,6 +195,13 @@ export class DiagnosticsService {
           `auto_vacuum=${dbSpace.autoVacuum}，空闲页 ${dbSpace.freelistCount}（${dbSpace.reclaimableBytes} 字节），WAL ${walSize} 字节`,
           ...spaceWarnings,
         ].join("；"),
+      },
+      {
+        name: "数据保留设置",
+        status: retentionState.corrupted ? "warning" : "ok",
+        detail: retentionState.corrupted
+          ? "存储的聊天保留设置已损坏，当前按默认值展示并暂停聊天清理；在设置页重新保存有效值即可修复"
+          : `聊天记录保留 ${retention.conversationDays} 天（0 表示永久保留）`,
       },
       {
         name: "本机回环监听",
@@ -230,6 +260,7 @@ export class DiagnosticsService {
         },
         retention: {
           ...retention,
+          corrupted: retentionState.corrupted,
           lastRunAt: this.retention?.lastRunAt ?? null,
           lastRun: this.retention?.lastResult ?? null,
         },

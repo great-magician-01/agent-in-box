@@ -462,7 +462,7 @@ Worker 默认每 750 ms 调度一次，每轮最多读取 500 个 Worker。对�
 
 ### 11.2 保留策略
 
-所有窗口集中在 `services/control-plane/src/persistence/retention.ts`，每个窗口可用环境变量配置；非法值回退到默认值，不会因为写错而放宽删除。
+所有窗口集中在 `services/control-plane/src/persistence/retention.ts`，每个窗口可用环境变量配置；非法的值会被忽略（等同于未设置）：非聊天窗口回退到默认值，聊天窗口回退到应用内设置值（没有保存过设置时为默认 365 天），写错环境变量不会覆盖已保存的聊天设置。
 
 | 类别 | 表 | 默认 | 环境变量 |
 | --- | --- | --- | --- |
@@ -477,25 +477,25 @@ Worker 默认每 750 ms 调度一次，每轮最多读取 500 个 Worker。对�
 - 去重窗口过期后，同一事件再次到达会被重新处理。
 - 幂等窗口过期后，同一请求重试会新建任务。现有调用方的键都按单次请求生成（随机 UUID、工具调用 ID），不存在 30 天后的重试。
 - 聊天窗口只按 `created_at` 判断，不区分会话是否活跃。
-- 聊天保留时长是应用内设置，存放在 `app_settings` 的 `retention` 键，取值为 0～3650 的整数天数；设置接口 `GET`/`PATCH /api/v1/settings` 的 `retention.chatRetentionDays` 读写它。存储内容损坏时本轮跳过聊天清理，不会用默认值去猜。
+- 聊天保留时长是应用内设置，存放在 `app_settings` 的 `retention` 键，取值为 0～3650 的整数天数；设置接口 `GET`/`PATCH /api/v1/settings` 的 `retention.chatRetentionDays` 读写它。存储内容损坏时本轮跳过聊天清理，不会用默认值去猜；设置接口与诊断读取会降级为默认值并分别返回 `retentionCorrupted: true` / `corrupted: true` 警告，保存一次有效的 `PATCH /api/v1/settings` 即可覆盖修复。
 
-永不清理的内容：活跃任务的历史、待审批或待人工验证的证据、`pending` 的 `worker_inputs`、`pending`/`sending` 的 `bot_outbound`、`running` 的 `bot_turns`、关联到未结束任务或仍待审批任务的 `bot_turns`（删除回合会级联删除 `bot_task_links`）、未投递的 outbox、未读通知。
+永不清理的内容：活跃任务的历史、待审批或待人工验证的证据、`pending` 的 `worker_inputs`、`pending`/`sending` 的 `bot_outbound`、`running` 的 `bot_turns`、关联到未结束任务、失败（`/retry` 仍可重试）或仍待审批任务的 `bot_turns`（删除回合会级联删除 `bot_task_links`，失败任务的链接保留到任务完成或取消后再按窗口清理）、未投递的 outbox、未读通知。
 
-`DataRetentionService` 启动 60 秒后首次运行，之后每 6 小时一轮。每张表按 500 行一批删除，单表预算 2 秒，预算用完则留给下一轮；`worker_resume_contexts` 先删截图文件再删记录，文件删除失败时保留记录下次重试。聊天三张表在迁移 `021_retention_indexes` 中各加了一个 `created_at` 索引，清理按索引取最旧的一批，不再全表扫描。
+`DataRetentionService` 在控制平面开始监听后由启动入口调用 `startBackground()`，60 秒后首次运行，之后每 6 小时一轮。每张表按 500 行一批删除，单表预算 2 秒，预算用完则留给下一轮；`worker_resume_contexts` 先删截图文件再删记录，文件删除失败时保留记录下次重试。聊天三张表及保留清理用到的索引由后台维护 `ensureRetentionIndexes` 幂等创建（不再作为启动迁移 021 同步创建），清理按索引取最旧的一批，不再全表扫描；其中 `bot_task_links(turn_id, task_id)` 让 `pruneBotTurns` 的每个 `NOT EXISTS` 走覆盖索引查找，`bot_turns((coalesce(completed_at, updated_at)))`、`bot_outbound(state, created_at)`、`worker_inputs(created_at)` 等索引匹配各表清理谓词与排序列，`retention-indexes.test.ts` 用 `EXPLAIN QUERY PLAN` 固定这些执行计划。
 
 ### 11.3 空间回收
 
 - 新建数据库在创建任何表之前设置 `auto_vacuum = INCREMENTAL`。必须在切换 WAL 之前设置，否则文件已算“存在”，需要 `VACUUM` 才能生效。
-- 旧数据库在启动迁移完成后一次性转换：`pragma auto_vacuum = INCREMENTAL`、`VACUUM`、`wal_checkpoint(TRUNCATE)`。数据库超过 2 GiB 或可用空间不足（文件大小的 1.2 倍加 128 MiB）时跳过并记录警告，不阻塞启动；转换失败同样只记录警告。
+- 旧数据库的转换移到控制平面监听后的后台维护（`main.ts` 在 `listen` 成功后调用 `DataRetentionService.startBackground()`，首次运行在监听后 60 秒）：确认 `auto_vacuum=none` 后执行 `pragma auto_vacuum = INCREMENTAL`、`VACUUM`、`wal_checkpoint(TRUNCATE)`，不再占用启动健康检查窗口。旧库大小按主文件加 `-wal` 合计；超过默认 256 MiB（`AGENT_IN_BOX_AUTO_VACUUM_MAX_MB` 可配置，0 表示禁用）或可用空间不足（总大小的 1.2 倍加 128 MiB）时跳过并记录警告；`statfs` 失败或拿不到正数可用空间时同样跳过，不会绕过检查；转换失败只记录警告。
 - 每轮保留清理之后先做增量 vacuum，再截断 WAL。增量 vacuum 每块 1024 页、预算 1 秒、单轮上限 262144 页，块之间让出事件循环；`wal_checkpoint(TRUNCATE)` 返回 busy 时只记录警告，下一轮重试。
 - 增量 vacuum 必须通过原生连接 `exec` 执行：预编译语句单步只回收 1 页。它也不能在事务内执行，有打开的事务时本轮跳过。
 
 ### 11.4 诊断
 
-`DiagnosticsReport.database` 新增 `space`（页大小、页数、空闲页、可回收字节、`auto_vacuum` 模式）和 `retention`（当前各窗口天数、上一轮运行时间与删除行数），`tableCounts` 覆盖全部增长表，并新增检查项“数据库空间回收”：未启用增量 vacuum、空闲页超过 64 MiB 且占文件 25% 以上、或 WAL 超过 64 MiB 时为 warning。
+`DiagnosticsReport.database` 新增 `space`（页大小、页数、空闲页、可回收字节、`auto_vacuum` 模式）和 `retention`（当前各窗口天数、`corrupted` 标记、上一轮运行时间与删除行数），`tableCounts` 覆盖全部增长表，并新增检查项“数据库空间回收”：未启用增量 vacuum、空闲页超过 64 MiB 且占文件 25% 以上（仅 `incremental` 模式提示“下一轮维护时回收”，`none` 模式不再自相矛盾）、或 WAL 超过 64 MiB 时为 warning；另新增“数据保留设置”检查，存储损坏时为 warning。
 
 ### 11.5 验证状态
 
-- 已通过：`data-retention.service.test.ts`（各窗口、保留条件、聊天窗口为 0 时不清理、删除后文件缩小且 WAL 截断）、`space.test.ts`（新库模式、旧库转换与数据完整性、体积上限、事务内拒绝）、`diagnostics.service.test.ts`。
+- 已通过：`data-retention.service.test.ts`（各窗口、保留条件、聊天窗口为 0 时不清理、失败可重试任务保留机器人链接、删除后文件缩小且 WAL 截断）、`space.test.ts`（新库模式、旧库后台转换与数据完整性、含 WAL 的体积估算、大小上限与配置、空间未知/不足跳过、事务内拒绝）、`retention-indexes.test.ts`（后台索引幂等创建与清理执行计划）、`retention-settings.test.ts` / `onboarding.service.test.ts` / `diagnostics.service.test.ts`（损坏设置降级、PATCH 修复与诊断警告）、`useDashboardStorageSettings.test.ts`（保留天数空输入被拒绝）。
 - 未验证：真实大库上的启动转换耗时与磁盘峰值、长时间运行后的数据库/WAL 大小曲线、用户可见聊天按时间清理后的界面表现。
 

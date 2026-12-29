@@ -209,6 +209,15 @@ describe("DataRetentionService", () => {
     const pendingTask = (await tasks.create(input("pending", "bot-pending"))).task;
     await tasks.cancel(pendingTask.id, "cancelled while a verification is pending");
     await ageTask(pendingTask.id);
+    // A failed task can still be retried with /retry, so its bot link must not
+    // be cascaded away just because the 7-day bot window elapsed.
+    const failedTask = (await tasks.create(input("failed retry", "bot-failed"))).task;
+    await ctx.app.db
+      .updateTable("tasks")
+      .set({ status: "failed", error_code: "test_failure", error_message: "failed" })
+      .where("id", "=", failedTask.id)
+      .execute();
+    await ageTask(failedTask.id);
     await ctx.app.db
       .insertInto("human_verifications")
       .values({
@@ -250,6 +259,7 @@ describe("DataRetentionService", () => {
         turn("turn-active-task", "completed"),
         turn("turn-pending-task", "completed"),
         turn("turn-terminal-task", "completed"),
+        turn("turn-failed-task", "completed"),
       ])
       .execute();
     const link = (taskId: string, turnId: string) => ({
@@ -266,6 +276,7 @@ describe("DataRetentionService", () => {
         link(activeTask.id, "turn-active-task"),
         link(pendingTask.id, "turn-pending-task"),
         link(terminalTask.id, "turn-terminal-task"),
+        link(failedTask.id, "turn-failed-task"),
       ])
       .execute();
     const outbound = (id: string, state: string, createdAt: string) => ({
@@ -305,6 +316,7 @@ describe("DataRetentionService", () => {
     const turns = await ctx.app.db.selectFrom("bot_turns").select("id").execute();
     expect(turns.map((row) => row.id).sort()).toEqual([
       "turn-active-task",
+      "turn-failed-task",
       "turn-pending-task",
       "turn-running",
     ]);
@@ -318,6 +330,7 @@ describe("DataRetentionService", () => {
     const links = await ctx.app.db.selectFrom("bot_task_links").select("turn_id").execute();
     expect(links.map((row) => row.turn_id).sort()).toEqual([
       "turn-active-task",
+      "turn-failed-task",
       "turn-pending-task",
     ]);
   });

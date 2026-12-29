@@ -174,6 +174,11 @@ export interface SettingsView {
   security: SecuritySettings;
   workerLifecycle: WorkerLifecyclePolicy;
   retention: DataRetentionSettings;
+  /**
+   * True when the stored retention settings were unreadable and `retention`
+   * falls back to defaults. Saving a valid value through PATCH repairs it.
+   */
+  retentionCorrupted?: boolean;
   dataRoot: string;
   dataRootSource: DataRootSource;
   onboarding: OnboardingState;

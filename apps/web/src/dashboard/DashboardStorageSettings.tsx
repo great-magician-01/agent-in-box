@@ -25,6 +25,7 @@ interface DashboardStorageSettingsProps {
   chatRetentionDays: string;
   setChatRetentionDays(value: string): void;
   retentionMessage: string | null;
+  retentionCorrupted: boolean;
   saveRetention(): Promise<void>;
   cleanupMessage: string | null;
   showMigration: boolean;
@@ -51,6 +52,7 @@ export function DashboardStorageSettings({
   chatRetentionDays,
   setChatRetentionDays,
   retentionMessage,
+  retentionCorrupted,
   saveRetention,
   cleanupMessage,
   showMigration,
@@ -233,6 +235,11 @@ export function DashboardStorageSettings({
               </button>
             </div>
           </div>
+          {retentionCorrupted && (
+            <p className="muted small" role="alert">
+              已保存的保留设置已损坏，当前按默认值展示且暂停聊天清理；请重新填写并保存以修复。
+            </p>
+          )}
           {retentionMessage && (
             <p className="muted small" role="status">
               {retentionMessage}

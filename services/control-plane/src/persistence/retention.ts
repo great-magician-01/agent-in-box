@@ -6,7 +6,9 @@
  * completion evidence and rollback backups are never pruned.
  *
  * Every window is configurable through an environment variable. An invalid
- * value is ignored, so a typo can never widen deletion.
+ * value is treated as unset: non-chat windows fall back to their defaults,
+ * while the chat window falls back to the stored setting (or the default when
+ * no valid setting has been saved yet).
  */
 
 const DAY_MS = 24 * 60 * 60 * 1000;

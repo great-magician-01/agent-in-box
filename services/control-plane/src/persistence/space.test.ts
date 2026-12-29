@@ -1,12 +1,17 @@
-import { statSync } from "node:fs";
+import { statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import BetterSqlite3 from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AppDatabase } from "./database";
 import {
+  AUTO_VACUUM_MAX_CONVERSION_ENV,
+  DEFAULT_AUTO_VACUUM_MAX_CONVERSION_BYTES,
+  autoVacuumConversionMaxBytes,
+  databaseFileBytes,
   databaseSpace,
   enableIncrementalAutoVacuum,
   incrementalVacuum,
+  prepareIncrementalAutoVacuum,
   truncateWal,
 } from "./space";
 import { createTestContext, type TestContext } from "./testing/fixtures";
@@ -20,6 +25,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  delete process.env[AUTO_VACUUM_MAX_CONVERSION_ENV];
   await ctx.close();
 });
 
@@ -103,5 +109,117 @@ describe("database space reclamation", () => {
     const checkpoint = await truncateWal(ctx.app.db);
     expect(checkpoint.busy).toBe(false);
     expect(statSync(`${ctx.app.filename}-wal`).size).toBeLessThan(64 * 1024);
+  });
+});
+
+describe("legacy auto_vacuum background preparation", () => {
+  it("bounds and configures the conversion size through the environment", () => {
+    expect(autoVacuumConversionMaxBytes()).toBe(DEFAULT_AUTO_VACUUM_MAX_CONVERSION_BYTES);
+    expect(DEFAULT_AUTO_VACUUM_MAX_CONVERSION_BYTES).toBeLessThan(512 * 1024 * 1024);
+
+    process.env[AUTO_VACUUM_MAX_CONVERSION_ENV] = "64";
+    expect(autoVacuumConversionMaxBytes()).toBe(64 * 1024 * 1024);
+    process.env[AUTO_VACUUM_MAX_CONVERSION_ENV] = "0";
+    expect(autoVacuumConversionMaxBytes()).toBe(0);
+    for (const invalid of ["-1", "1.5", "not-a-number", "65537"]) {
+      process.env[AUTO_VACUUM_MAX_CONVERSION_ENV] = invalid;
+      expect(autoVacuumConversionMaxBytes()).toBe(DEFAULT_AUTO_VACUUM_MAX_CONVERSION_BYTES);
+    }
+  });
+
+  it("counts both the main file and its WAL in the conversion estimate", () => {
+    const file = path.join(ctx.dir, "estimate.sqlite");
+    writeFileSync(file, "12345");
+    writeFileSync(`${file}-wal`, "1234567");
+    expect(databaseFileBytes(file)).toEqual({ totalBytes: 12, mainBytes: 5, walBytes: 7 });
+  });
+
+  it("skips conversion when the size limit, transaction or free space is unsafe", async () => {
+    const file = path.join(ctx.dir, "legacy-unsafe.sqlite");
+    createLegacyDatabase(file);
+    const app = await reopen(file);
+    const measure =
+      (freeBytes: number, totalBytes = 1024 ** 4) =>
+      async () => ({
+        freeBytes,
+        totalBytes,
+      });
+
+    const overLimit = await prepareIncrementalAutoVacuum({
+      app,
+      dataRoot: ctx.dir,
+      maxBytes: 1,
+      measureDiskSpace: measure(1024 ** 4),
+    });
+    expect(overLimit.status).toBe("skipped");
+    if (overLimit.status === "skipped") expect(overLimit.reason).toBe("size-limit");
+
+    const disabled = await prepareIncrementalAutoVacuum({
+      app,
+      dataRoot: ctx.dir,
+      maxBytes: 0,
+      measureDiskSpace: measure(1024 ** 4),
+    });
+    expect(disabled.status).toBe("skipped");
+    if (disabled.status === "skipped") expect(disabled.reason).toBe("disabled");
+
+    // statfs failure / unknown capacity must not bypass the skip protection.
+    const unknown = await prepareIncrementalAutoVacuum({
+      app,
+      dataRoot: ctx.dir,
+      maxBytes: NO_LIMIT,
+      measureDiskSpace: measure(0, 0),
+    });
+    expect(unknown.status).toBe("skipped");
+    if (unknown.status === "skipped") expect(unknown.reason).toBe("unknown-space");
+    expect((await databaseSpace(app.db)).autoVacuum).toBe("none");
+
+    const lowSpace = await prepareIncrementalAutoVacuum({
+      app,
+      dataRoot: ctx.dir,
+      maxBytes: NO_LIMIT,
+      measureDiskSpace: measure(1024),
+    });
+    expect(lowSpace.status).toBe("skipped");
+    if (lowSpace.status === "skipped") {
+      expect(lowSpace.reason).toBe("low-space");
+      expect(lowSpace.requiredBytes).toBeGreaterThan(128 * 1024 * 1024);
+    }
+
+    app.sqlite.exec("begin immediate");
+    try {
+      const inTransaction = await prepareIncrementalAutoVacuum({
+        app,
+        dataRoot: ctx.dir,
+        maxBytes: NO_LIMIT,
+        measureDiskSpace: measure(1024 ** 4),
+      });
+      expect(inTransaction.status).toBe("skipped");
+      if (inTransaction.status === "skipped") expect(inTransaction.reason).toBe("transaction");
+    } finally {
+      app.sqlite.exec("rollback");
+    }
+    expect((await databaseSpace(app.db)).autoVacuum).toBe("none");
+  });
+
+  it("converts a legacy database in background preparation and truncates the WAL", async () => {
+    const file = path.join(ctx.dir, "legacy-background.sqlite");
+    createLegacyDatabase(file);
+    const app = await reopen(file);
+    expect((await databaseSpace(app.db)).autoVacuum).toBe("none");
+
+    const result = await prepareIncrementalAutoVacuum({
+      app,
+      dataRoot: ctx.dir,
+      maxBytes: NO_LIMIT,
+      measureDiskSpace: async () => ({ freeBytes: 1024 ** 4, totalBytes: 1024 ** 5 }),
+    });
+    expect(result.status).toBe("converted");
+    expect((await databaseSpace(app.db)).autoVacuum).toBe("incremental");
+    const row = app.sqlite.prepare("select count(*) as count from legacy").get() as {
+      count: number;
+    };
+    expect(row.count).toBe(200);
+    expect(statSync(`${file}-wal`).size).toBeLessThan(64 * 1024);
   });
 });

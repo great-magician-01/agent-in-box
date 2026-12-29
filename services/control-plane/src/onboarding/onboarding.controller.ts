@@ -23,26 +23,22 @@ export class OnboardingController {
 
   @Get("settings")
   async settings(): Promise<SettingsView> {
-    const onboarding = await this.onboarding.state();
-    return {
-      resourcePolicy: onboarding.resourcePolicy,
-      security: onboarding.security,
-      workerLifecycle: await this.onboarding.workerLifecyclePolicy(),
-      retention: await this.onboarding.retentionSettings(),
-      dataRoot: onboarding.dataRoot,
-      dataRootSource: onboarding.dataRootSource,
-      onboarding,
-    };
+    return this.view(await this.onboarding.state());
   }
 
   @Patch("settings")
   async updateSettings(@Body() body: unknown): Promise<SettingsView> {
-    const onboarding = await this.onboarding.updateSettings(body);
+    return this.view(await this.onboarding.updateSettings(body));
+  }
+
+  private async view(onboarding: OnboardingState): Promise<SettingsView> {
+    const retention = await this.onboarding.retentionSettingsState();
     return {
       resourcePolicy: onboarding.resourcePolicy,
       security: onboarding.security,
       workerLifecycle: await this.onboarding.workerLifecyclePolicy(),
-      retention: await this.onboarding.retentionSettings(),
+      retention: retention.settings,
+      ...(retention.corrupted ? { retentionCorrupted: true } : {}),
       dataRoot: onboarding.dataRoot,
       dataRootSource: onboarding.dataRootSource,
       onboarding,

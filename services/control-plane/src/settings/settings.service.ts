@@ -13,7 +13,10 @@ import type {
 } from "@agent-in-box/protocol";
 import { nowIso } from "../persistence/time";
 import { PersistenceError } from "../persistence/errors";
-import { readRetentionSettings } from "../persistence/retention-settings";
+import {
+  readRetentionSettingsState,
+  type RetentionSettingsState,
+} from "../persistence/retention-settings";
 import { KYSELY } from "../persistence/tokens";
 import type { DatabaseExecutor } from "../persistence/executor";
 import type { DatabaseSchema } from "../persistence/schema";
@@ -315,8 +318,12 @@ export class SettingsService {
     );
   }
 
+  async retentionSettingsState(): Promise<RetentionSettingsState> {
+    return readRetentionSettingsState(this.db);
+  }
+
   async retentionSettings(): Promise<DataRetentionSettings> {
-    return readRetentionSettings(this.db);
+    return (await this.retentionSettingsState()).settings;
   }
 
   async modelSelection(): Promise<ModelSelectionConfig> {

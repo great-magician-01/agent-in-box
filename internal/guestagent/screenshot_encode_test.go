@@ -53,6 +53,9 @@ func BenchmarkScreenshotEncode(b *testing.B) {
 }
 
 func TestScreenshotEncoderLevel(t *testing.T) {
+	// isolate the default assertion from an operator or CI environment that
+	// happens to set the screenshot PNG level variable.
+	t.Setenv("AGENT_IN_BOX_SCREENSHOT_PNG_LEVEL", "")
 	if got := screenshotEncoder().CompressionLevel; got != png.BestSpeed {
 		t.Fatalf("default level = %v, want BestSpeed", got)
 	}

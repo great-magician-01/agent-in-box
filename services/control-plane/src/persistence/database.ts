@@ -95,8 +95,8 @@ export class AppDatabase {
       // switching to WAL first would already write page 1 and make the file
       // count as existing. A brand-new file therefore gets INCREMENTAL before
       // WAL, so freed pages can be returned to the operating system; a
-      // database created before this was added is converted once by
-      // DatabaseService after migrations.
+      // database created before this was added is converted in the background
+      // by DataRetentionService after the control plane is listening.
       if (isEmptyDatabase(sqlite)) {
         sqlite.pragma("auto_vacuum = INCREMENTAL");
       }

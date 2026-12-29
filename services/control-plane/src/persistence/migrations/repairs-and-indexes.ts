@@ -1,11 +1,11 @@
-// Migrations 017-021: filename collation repair, bot authorization, idempotency, query and retention indexes.
+// Migrations 017-020: filename collation repair, bot authorization, idempotency and query indexes.
 
 import { sql, type Kysely } from "kysely";
 import type { DatabaseSchema } from "../schema";
 import { createImageFileNameUniqueIndex } from "./shared";
 import type { MigrationDefinition } from "./shared";
 
-export const migrations017to021: Record<string, MigrationDefinition> = {
+export const migrations017to020: Record<string, MigrationDefinition> = {
   "017_image_filename_collation_repair": {
     async up(db: Kysely<DatabaseSchema>): Promise<void> {
       // Databases that already applied the original 016 need its unconditional,
@@ -97,32 +97,6 @@ export const migrations017to021: Record<string, MigrationDefinition> = {
       await sql`drop index if exists cua_approvals_task_status_idx`.execute(db);
       await sql`drop index if exists conversation_messages_task_role_idx`.execute(db);
       await sql`drop index if exists conversations_project_last_message_idx`.execute(db);
-    },
-  },
-
-  "021_retention_indexes": {
-    async up(db: Kysely<DatabaseSchema>): Promise<void> {
-      // Retention prunes user-visible chat by created_at. Without a leading
-      // created_at index every pass scans the whole table, including the
-      // message bodies it never reads.
-      await sql`
-        create index if not exists conversation_messages_created_idx
-        on conversation_messages(created_at)
-      `.execute(db);
-      await sql`
-        create index if not exists router_messages_created_idx
-        on router_messages(created_at)
-      `.execute(db);
-      await sql`
-        create index if not exists router_tool_calls_created_idx
-        on router_tool_calls(created_at)
-      `.execute(db);
-    },
-
-    async down(db: Kysely<DatabaseSchema>): Promise<void> {
-      await sql`drop index if exists router_tool_calls_created_idx`.execute(db);
-      await sql`drop index if exists router_messages_created_idx`.execute(db);
-      await sql`drop index if exists conversation_messages_created_idx`.execute(db);
     },
   },
 };

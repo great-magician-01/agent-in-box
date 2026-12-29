@@ -368,6 +368,7 @@ export function Dashboard({
                   chatRetentionDays={storageSettings.chatRetentionDays}
                   setChatRetentionDays={storageSettings.setChatRetentionDays}
                   retentionMessage={storageSettings.retentionMessage}
+                  retentionCorrupted={storageSettings.retentionCorrupted}
                   saveRetention={storageSettings.saveRetention}
                   cleanupMessage={storageSettings.cleanupMessage}
                   showMigration={storageSettings.showMigration}

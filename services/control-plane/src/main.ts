@@ -10,6 +10,7 @@ import { ConsoleService } from "./vms/console.service";
 import { EventsService } from "./events/events.service";
 import { attachUpgradeFallback } from "./http/upgrade-fallback";
 import { ShutdownController } from "./shutdown.controller";
+import { DataRetentionService } from "./persistence/services/data-retention.service";
 
 const ALLOWED_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
@@ -88,6 +89,10 @@ async function bootstrap(): Promise<void> {
   app.enableShutdownHooks();
 
   await app.listen(config.port, config.host);
+  // Start retention and heavy database maintenance only after the socket is
+  // listening, so legacy VACUUM or historical index creation can never delay
+  // the health check the desktop shell waits for during startup.
+  app.get(DataRetentionService).startBackground();
   // Authenticated stop for the desktop shell. The callback is installed after
   // listen() so a shutdown request can never race server creation.
   app.get(ShutdownController).onShutdown(() => {

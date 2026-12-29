@@ -4,8 +4,10 @@ import {
   RETENTION_SETTINGS_KEY,
   effectiveConversationRetentionDays,
   effectiveRetentionPolicy,
+  effectiveRetentionPolicyState,
   normalizeRetentionSettings,
   readRetentionSettings,
+  readRetentionSettingsState,
 } from "./retention-settings";
 import { createTestContext, type TestContext } from "./testing/fixtures";
 
@@ -66,5 +68,39 @@ describe("retention settings", () => {
 
     await expect(readRetentionSettings(ctx.app.db)).rejects.toThrow("已损坏");
     await expect(effectiveConversationRetentionDays(ctx.app.db)).rejects.toThrow("已损坏");
+  });
+
+  it("degrades corrupt settings on display paths and reports the corruption", async () => {
+    await store("{not json");
+
+    expect(await readRetentionSettingsState(ctx.app.db)).toEqual({
+      settings: DEFAULT_RETENTION_SETTINGS,
+      corrupted: true,
+    });
+    expect(await effectiveRetentionPolicyState(ctx.app.db)).toMatchObject({
+      policy: { conversationDays: 365 },
+      corrupted: true,
+    });
+    // Diagnostics uses the tolerant policy and must not throw.
+    expect((await effectiveRetentionPolicy(ctx.app.db)).conversationDays).toBe(365);
+
+    // Valid JSON with an invalid shape is also corruption.
+    await ctx.app.db
+      .updateTable("app_settings")
+      .set({ value_json: JSON.stringify({ chatRetentionDays: -1 }) })
+      .where("key", "=", RETENTION_SETTINGS_KEY)
+      .execute();
+    expect(await readRetentionSettingsState(ctx.app.db)).toEqual({
+      settings: DEFAULT_RETENTION_SETTINGS,
+      corrupted: true,
+    });
+
+    // The environment override still controls pruning, while the stored row
+    // stays flagged as corrupt so the UI can offer to repair it.
+    process.env.AGENT_IN_BOX_CONVERSATION_RETENTION_DAYS = "0";
+    expect(await effectiveRetentionPolicyState(ctx.app.db)).toMatchObject({
+      policy: { conversationDays: 0 },
+      corrupted: true,
+    });
   });
 });

@@ -1,17 +1,11 @@
 import { rm } from "node:fs/promises";
-import {
-  Inject,
-  Injectable,
-  Logger,
-  type OnModuleDestroy,
-  type OnModuleInit,
-} from "@nestjs/common";
+import path from "node:path";
+import { Inject, Injectable, Logger, type OnModuleDestroy } from "@nestjs/common";
 import { sql, type Kysely } from "kysely";
 import {
   RETENTION_BATCH_SIZE,
   RETENTION_INTERVAL_MS,
   RETENTION_START_DELAY_MS,
-  TERMINAL_TASK_STATUSES,
   botRetentionDays,
   dedupRetentionDays,
   historyRetentionDays,
@@ -19,9 +13,15 @@ import {
   retentionCutoffFor,
 } from "../retention";
 import { effectiveConversationRetentionDays } from "../retention-settings";
+import { ensureRetentionIndexes } from "../retention-indexes";
 import type { DatabaseSchema } from "../schema";
 import type { AppDatabase } from "../database";
-import { databaseSpace, incrementalVacuum, truncateWal } from "../space";
+import {
+  databaseSpace,
+  incrementalVacuum,
+  prepareIncrementalAutoVacuum,
+  truncateWal,
+} from "../space";
 import { APP_DATABASE, KYSELY } from "../tokens";
 
 /**
@@ -43,6 +43,11 @@ const VACUUM_MAX_PAGES = 262_144;
 const TERMINAL_INPUT_STATUSES = ["delivered", "cancelled"] as const;
 const TERMINAL_OUTBOUND_STATES = ["sent", "failed"] as const;
 const TERMINAL_TURN_STATUSES = ["completed", "failed"] as const;
+/**
+ * A failed task can still be retried with /retry, so its bot link must stay.
+ * Only completed or cancelled tasks can never notify that chat again.
+ */
+const BOT_LINK_SAFE_TASK_STATUSES = ["completed", "cancelled"] as const;
 
 export interface DataRetentionResult {
   processedEvents: number;
@@ -82,14 +87,17 @@ function emptyResult(): DataRetentionResult {
  * Every table has its own window from the shared retention policy. Rows that
  * still carry work or a decision the user has not made yet are never touched:
  * pending Worker inputs, queued bot messages, running bot turns and turns
- * linked to a task that is not finished or still waits for an approval.
+ * linked to a task that is not finished, can still be retried after failure,
+ * or still waits for an approval.
  */
 @Injectable()
-export class DataRetentionService implements OnModuleInit, OnModuleDestroy {
+export class DataRetentionService implements OnModuleDestroy {
   private readonly logger = new Logger(DataRetentionService.name);
   private timer: NodeJS.Timeout | null = null;
   private stopped = false;
   private running = false;
+  /** Whether the one-time legacy auto_vacuum conversion has been settled. */
+  private autoVacuumConversionSettled = false;
   /** Real-clock time of the last completed pass, for diagnostics. */
   lastRunAt: string | null = null;
   lastResult: DataRetentionResult | null = null;
@@ -99,7 +107,13 @@ export class DataRetentionService implements OnModuleInit, OnModuleDestroy {
     @Inject(APP_DATABASE) private readonly app: AppDatabase,
   ) {}
 
-  onModuleInit(): void {
+  /**
+   * Called by the bootstrap after HTTP listening succeeds. The first pass is
+   * delayed so desktop health checks complete before any heavy maintenance
+   * (retention index creation or a legacy auto_vacuum VACUUM) starts.
+   */
+  startBackground(): void {
+    if (this.stopped || this.timer) return;
     this.schedule(RETENTION_START_DELAY_MS);
   }
 
@@ -135,6 +149,9 @@ export class DataRetentionService implements OnModuleInit, OnModuleDestroy {
     if (this.running) return result;
     this.running = true;
     try {
+      // startBackground() is called after HTTP listening and delays this pass
+      // by 60s, so heavy maintenance never holds up desktop health checks.
+      await this.prepareBackgroundMaintenance();
       const historyCutoff = retentionCutoffFor(historyRetentionDays(), now);
       const botCutoff = retentionCutoffFor(botRetentionDays(), now);
       // 0 days keeps user-visible chat forever. A corrupt stored setting must
@@ -180,6 +197,65 @@ export class DataRetentionService implements OnModuleInit, OnModuleDestroy {
       return result;
     } finally {
       this.running = false;
+    }
+  }
+
+  /**
+   * One-time background maintenance that must not run before the control plane
+   * is listening: creating retention indexes on historical tables and
+   * converting a legacy auto_vacuum=none database with a full VACUUM. Both are
+   * idempotent/bounded by the conversion size limit, and failures never stop
+   * retention itself.
+   */
+  private async prepareBackgroundMaintenance(): Promise<void> {
+    try {
+      await ensureRetentionIndexes(this.db);
+    } catch (error) {
+      this.logger.warn(
+        `创建保留索引失败，本轮清理可能较慢：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (this.autoVacuumConversionSettled) return;
+    const result = await prepareIncrementalAutoVacuum({
+      app: this.app,
+      dataRoot: path.dirname(this.app.filename),
+    });
+    switch (result.status) {
+      case "not-needed":
+      case "converted":
+        if (result.status === "converted") {
+          this.logger.log(
+            `后台维护已启用增量 vacuum（数据库 ${result.totalBytes} 字节，含 WAL ${result.walBytes} 字节）`,
+          );
+        }
+        this.autoVacuumConversionSettled = true;
+        return;
+      case "failed":
+        this.logger.warn(`启用增量 vacuum 失败，保留原有空间回收方式：${result.error}`);
+        this.autoVacuumConversionSettled = true;
+        return;
+      case "skipped":
+        if (result.reason === "size-limit") {
+          this.logger.warn(
+            `数据库 ${result.totalBytes} 字节（含 WAL ${result.walBytes} 字节），超过后台增量 vacuum 转换上限，保留原有空间回收方式`,
+          );
+          this.autoVacuumConversionSettled = true;
+          return;
+        }
+        if (result.reason === "disabled") {
+          this.logger.log("已通过环境变量禁用旧数据库增量 vacuum 转换");
+          this.autoVacuumConversionSettled = true;
+          return;
+        }
+        if (result.reason === "low-space") {
+          this.logger.warn(
+            `可用空间 ${result.freeBytes ?? 0} 字节不足以安全转换增量 vacuum（需要 ${result.requiredBytes ?? 0} 字节），下一轮维护重试`,
+          );
+        } else if (result.reason === "unknown-space") {
+          this.logger.warn("无法确认可用空间，跳过本轮的增量 vacuum 转换");
+        }
+        // transaction / low-space / unknown-space may clear up: retry next pass.
+        return;
     }
   }
 
@@ -296,22 +372,36 @@ export class DataRetentionService implements OnModuleInit, OnModuleDestroy {
     return deleted;
   }
 
+  /**
+   * Each terminal state is selected through its own branch of
+   * bot_outbound_retention_idx(state, created_at): a single IN query lets
+   * SQLite pick the old state index and sort every historical row instead.
+   */
   private async pruneBotOutbound(cutoff: string): Promise<number> {
-    const rows = await this.db
-      .selectFrom("bot_outbound")
-      .select("id")
-      .where("state", "in", [...TERMINAL_OUTBOUND_STATES])
-      .where("created_at", "<", cutoff)
-      .orderBy("created_at", "asc")
-      .limit(RETENTION_BATCH_SIZE)
-      .execute();
-    if (rows.length === 0) return 0;
+    const branches = TERMINAL_OUTBOUND_STATES.map(
+      (state) => sql`
+        select * from (
+          select id, created_at
+          from bot_outbound
+          where state = ${state} and created_at < ${cutoff}
+          order by created_at asc
+          limit ${RETENTION_BATCH_SIZE}
+        )
+      `,
+    );
+    const rows = await sql<{ id: string }>`
+      select id
+      from (${sql.join(branches, sql` union all `)})
+      order by created_at asc
+      limit ${RETENTION_BATCH_SIZE}
+    `.execute(this.db);
+    if (rows.rows.length === 0) return 0;
     const result = await this.db
       .deleteFrom("bot_outbound")
       .where(
         "id",
         "in",
-        rows.map((row) => row.id),
+        rows.rows.map((row) => row.id),
       )
       .executeTakeFirst();
     return Number(result.numDeletedRows ?? 0);
@@ -320,7 +410,15 @@ export class DataRetentionService implements OnModuleInit, OnModuleDestroy {
   /**
    * Terminal bot turns only, and never a turn whose task link still matters:
    * deleting a turn cascades to bot_task_links, which is how task notices and
-   * approval prompts reach the chat.
+   * approval prompts reach the chat. Failed tasks are retryable, so their link
+   * is kept even though the turn itself is terminal.
+   *
+   * The query matches the background retention indexes:
+   * bot_turns_retention_idx covers the range and order of
+   * coalesce(completed_at, updated_at), bot_task_links_turn_idx turns each
+   * NOT EXISTS guard into a covering index lookup instead of a full
+   * bot_task_links scan, and the approval/verification indexes cover the two
+   * pending checks.
    */
   private async pruneBotTurns(cutoff: string): Promise<number> {
     const rows = await sql<{ id: string }>`
@@ -334,7 +432,7 @@ export class DataRetentionService implements OnModuleInit, OnModuleDestroy {
           join tasks k on k.id = l.task_id
           where l.turn_id = t.id
             and (
-              k.status not in (${sql.join(TERMINAL_TASK_STATUSES.map((status) => sql`${status}`))})
+              k.status not in (${sql.join(BOT_LINK_SAFE_TASK_STATUSES.map((status) => sql`${status}`))})
               or exists (
                 select 1 from cua_approvals a where a.task_id = k.id and a.status = 'pending'
               )
@@ -343,7 +441,7 @@ export class DataRetentionService implements OnModuleInit, OnModuleDestroy {
               )
             )
         )
-      order by t.created_at asc
+      order by coalesce(t.completed_at, t.updated_at) asc
       limit ${RETENTION_BATCH_SIZE}
     `.execute(this.db);
     if (rows.rows.length === 0) return 0;

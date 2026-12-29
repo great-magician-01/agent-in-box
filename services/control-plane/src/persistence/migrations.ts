@@ -6,7 +6,7 @@ import { migrations006to007 } from "./migrations/computer-use-router";
 import { migrations008to009 } from "./migrations/resources-bots";
 import { migrations010to013 } from "./migrations/web-desktop";
 import { migrations014to016 } from "./migrations/hardening";
-import { migrations017to021 } from "./migrations/repairs-and-indexes";
+import { migrations017to020 } from "./migrations/repairs-and-indexes";
 import type { MigrationDefinition } from "./migrations/shared";
 
 export type { MigrationDefinition } from "./migrations/shared";
@@ -18,7 +18,7 @@ const migrations: Record<string, MigrationDefinition> = {
   ...migrations008to009,
   ...migrations010to013,
   ...migrations014to016,
-  ...migrations017to021,
+  ...migrations017to020,
 };
 
 /** Migration ids in the order the runner applies them. */

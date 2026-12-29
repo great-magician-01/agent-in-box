@@ -11,7 +11,10 @@ import type {
   WorkerLifecyclePolicy,
 } from "@agent-in-box/protocol";
 import { PersistenceError } from "../persistence/errors";
-import { normalizeRetentionSettings } from "../persistence/retention-settings";
+import {
+  normalizeRetentionSettings,
+  type RetentionSettingsState,
+} from "../persistence/retention-settings";
 import { SettingsService } from "../settings/settings.service";
 import {
   normalizeDisplayName,
@@ -122,8 +125,12 @@ export class OnboardingService {
     return this.settings.workerLifecyclePolicy();
   }
 
-  retentionSettings(): Promise<DataRetentionSettings> {
-    return this.settings.retentionSettings();
+  retentionSettingsState(): Promise<RetentionSettingsState> {
+    return this.settings.retentionSettingsState();
+  }
+
+  async retentionSettings(): Promise<DataRetentionSettings> {
+    return (await this.retentionSettingsState()).settings;
   }
 
   async updateSettings(body: unknown): Promise<OnboardingState> {

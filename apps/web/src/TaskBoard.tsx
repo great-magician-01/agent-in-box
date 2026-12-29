@@ -37,6 +37,7 @@ import {
 } from "@agent-in-box/protocol";
 import { api } from "./api";
 import { formatBytes, formatDate, TASK_STATUS_LABELS, VM_POWER_STATE_LABELS } from "./format";
+import { TaskReplay } from "./TaskReplay";
 import { Select } from "./Select";
 import {
   ConfirmDialog,
@@ -78,6 +79,7 @@ type TaskScope = "all" | "active" | "approval" | "queued" | "done" | "failed";
 const DETAIL_TABS = [
   { id: "overview", label: "概览" },
   { id: "trace", label: "轨迹" },
+  { id: "replay", label: "回放" },
   { id: "shots", label: "截图" },
   { id: "artifacts", label: "产物" },
   { id: "events", label: "事件" },
@@ -1036,6 +1038,17 @@ export function TaskBoard({
                     loadingOlder={traceLoadingOlder}
                     onLoadOlder={() => void loadOlderTrace()}
                   />
+                </ScrollArea>
+              ) : null}
+
+              {detailTab === "replay" ? (
+                <ScrollArea
+                  className="detail-body"
+                  role="tabpanel"
+                  aria-labelledby={tabsId + "-tab-replay"}
+                  tabIndex={0}
+                >
+                  <TaskReplay key={detail.task.id} taskId={detail.task.id} />
                 </ScrollArea>
               ) : null}
 

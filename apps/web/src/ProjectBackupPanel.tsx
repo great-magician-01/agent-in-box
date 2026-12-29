@@ -7,6 +7,7 @@ import type {
 } from "@agent-in-box/protocol";
 import { AlertTriangle, Database, RotateCcw, ShieldCheck, Trash2 } from "lucide-react";
 import { api } from "./api";
+import { errorMessage } from "./errorMessage";
 import { formatBytes, formatDate } from "./format";
 import { ConfirmDialog, EmptyState, ErrorState, LoadingState, MoreMenu, useToast } from "./ui";
 
@@ -381,7 +382,3 @@ const BACKUP_STATUS_LABELS: Record<ProjectBackupRecord["status"], string> = {
   restoring: "恢复中",
   restored: "已恢复",
 };
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}

@@ -11,6 +11,7 @@ import type {
   RuntimeInfo,
 } from "@agent-in-box/protocol";
 import { api, setCsrfToken, UNAUTHORIZED_EVENT } from "./api";
+import { errorMessage } from "./errorMessage";
 import type { RestartRequest } from "./Dashboard";
 import { useDesktop } from "./desktop";
 import { CONTROL_PLANE_STATE_LABELS } from "./format";
@@ -105,7 +106,7 @@ export function App(): React.JSX.Element {
             ? { state: "checking" }
             : {
                 state: "unreachable",
-                message: error instanceof Error ? error.message : String(error),
+                message: errorMessage(error),
               },
         );
       }
@@ -889,8 +890,4 @@ function AuthenticatedApp({
       )}
     </div>
   );
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

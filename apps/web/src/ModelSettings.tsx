@@ -11,7 +11,8 @@ import type {
   WorkerModelApi,
 } from "@agent-in-box/protocol";
 import { Cpu, Eye, EyeOff, KeyRound, Pencil, Plus, Sparkles, Trash2, X } from "lucide-react";
-import { api, ApiRequestError } from "./api";
+import { api } from "./api";
+import { apiErrorMessage } from "./errorMessage";
 import { credentialStatus } from "./desktop";
 import { formatDate } from "./format";
 import { Select } from "./Select";
@@ -128,7 +129,7 @@ export function ModelSettings({
       );
       setLoadError(null);
     } catch (cause) {
-      setLoadError(errorMessage(cause));
+      setLoadError(apiErrorMessage(cause));
     } finally {
       setLoading(false);
     }
@@ -222,7 +223,7 @@ export function ModelSettings({
       await load();
       onChanged?.();
     } catch (cause) {
-      setProviderError(errorMessage(cause));
+      setProviderError(apiErrorMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -266,7 +267,7 @@ export function ModelSettings({
       }
       toast.success(`已保存 ${providerId} 的长期密钥到系统安全存储`);
     } catch (cause) {
-      const message = errorMessage(cause);
+      const message = apiErrorMessage(cause);
       if (inDialog) setConfirmError(message);
       else setCredentialError(message);
     } finally {
@@ -311,7 +312,7 @@ export function ModelSettings({
       setCredentialToRemove(null);
       toast.success(`已删除 ${providerId} 的长期密钥`);
     } catch (cause) {
-      setConfirmError(errorMessage(cause));
+      setConfirmError(apiErrorMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -357,7 +358,7 @@ export function ModelSettings({
       );
       onChanged?.();
     } catch (cause) {
-      setSelectionError(errorMessage(cause));
+      setSelectionError(apiErrorMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -389,7 +390,7 @@ export function ModelSettings({
         });
       }
     } catch (cause) {
-      setSelectionError(errorMessage(cause));
+      setSelectionError(apiErrorMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -1011,10 +1012,4 @@ function fallbackSelection(providers: ModelProviderView[]): ModelSelection | nul
   const provider = providers.find((candidate) => candidate.enabled);
   const model = provider?.models[0];
   return provider && model ? { providerId: provider.id, model: model.id } : null;
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof ApiRequestError) return error.message;
-  if (error instanceof Error && /[\u4e00-\u9fff]/.test(error.message)) return error.message;
-  return "操作没有完成，请检查网络连接或控制平面状态后重试";
 }

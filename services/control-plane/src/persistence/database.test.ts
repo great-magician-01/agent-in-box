@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import { AppDatabase } from "./database";
 import { OutboxRepository } from "./repositories/outbox-repository";
@@ -39,6 +40,54 @@ describe("database operations", () => {
     expect(task?.objective).toBe("Backup test task");
     expect(await backup.migrate()).toEqual([]);
     await backup.close();
+  });
+
+  it("exposes the WAL synchronous mode and truncates the WAL on checkpoint", async () => {
+    const filename = path.join(ctx.dir, "wal-test.sqlite");
+    const app = AppDatabase.open({ filename });
+    try {
+      await app.migrate();
+      expect(app.sqlite.pragma("journal_mode", { simple: true })).toBe("wal");
+      expect(app.sqlite.pragma("synchronous", { simple: true })).toBe(1);
+      await app.db
+        .insertInto("app_settings")
+        .values({
+          key: "checkpoint-test",
+          value_json: "1",
+          updated_at: "2026-12-29T00:00:00.000Z",
+        })
+        .execute();
+      const wal = `${filename}-wal`;
+      expect((await stat(wal)).size).toBeGreaterThan(0);
+
+      const passive = await app.checkpoint("PASSIVE");
+      expect(passive?.busy).toBe(0);
+      expect(passive?.log).toBeGreaterThan(0);
+      expect(passive?.checkpointed).toBe(passive?.log);
+
+      // Add another frame, then TRUNCATE: the WAL file itself must become 0 bytes.
+      await app.db
+        .insertInto("app_settings")
+        .values({
+          key: "checkpoint-test-2",
+          value_json: "2",
+          updated_at: "2026-12-29T00:00:00.000Z",
+        })
+        .execute();
+      const truncated = await app.checkpoint("TRUNCATE");
+      expect(truncated?.busy).toBe(0);
+      expect((await stat(wal)).size).toBe(0);
+    } finally {
+      await app.close();
+    }
+
+    // FULL stays available for callers that need every commit fsynced.
+    const full = AppDatabase.open({ filename, synchronous: "FULL" });
+    try {
+      expect(full.sqlite.pragma("synchronous", { simple: true })).toBe(2);
+    } finally {
+      await full.close();
+    }
   });
 
   it("does not allow invalid foreign keys", async () => {

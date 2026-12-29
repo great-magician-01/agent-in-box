@@ -70,6 +70,7 @@ import { SupervisorClient } from "../vms/supervisor.client";
 import { GuestService } from "../vms/guest.service";
 import { PluginService } from "../plugins/plugin.service";
 import { PluginDevelopmentService } from "../plugins/plugin-development.service";
+import { PeriodicTask } from "../runtime/periodic-task";
 import { WorkerRegistryService } from "./worker-registry.service";
 import { captureWorkerResumeScreenshot } from "./worker-resume-screenshot";
 import {
@@ -215,7 +216,7 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
   private readonly lifecyclePolicyOverride?: WorkerLifecyclePolicy;
   private readonly idleCheckIntervalMs: number;
   private readonly resumeContextRoot: string;
-  private timer: NodeJS.Timeout | null = null;
+  private readonly tickTask: PeriodicTask;
   private ticking = false;
   private stopped = false;
   private lastIdleCheckAt = 0;
@@ -275,17 +276,25 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
             `${target.storageRoot}/worker-rpc.token`,
         });
     }
+    this.tickTask = new PeriodicTask({
+      name: "workers.reconcile",
+      intervalMs: this.tickIntervalMs,
+      logger: this.logger,
+      task: () => this.tick(),
+    });
   }
 
   async onModuleInit(): Promise<void> {
     await this.reconcileRestart();
-    this.timer = setInterval(() => void this.tick(), this.tickIntervalMs);
-    this.timer.unref();
+    // reconcileRestart() leaves no attached sessions, so the timer starts
+    // lazily when the first Worker attaches; an empty active set has nothing
+    // for a tick to service.
+    this.ensureTimer();
   }
 
   onModuleDestroy(): void {
     this.stopped = true;
-    if (this.timer) clearInterval(this.timer);
+    this.tickTask.stop();
     for (const worker of this.active.values()) worker.unsubscribe();
     this.active.clear();
     // Do not kill Guest Pi processes on control-plane exit. The next start
@@ -665,6 +674,7 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     if (this.active.get(workerId) === active) {
       this.active.delete(workerId);
       this.lastTouchAt.delete(workerId);
+      this.stopTimerIfIdle();
     }
     let updated: WorkerRecord | undefined;
     try {
@@ -1080,6 +1090,7 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     if (!active) return;
     active.unsubscribe();
     this.active.delete(workerId);
+    this.stopTimerIfIdle();
   }
 
   async messages(workerId: string, limit = 100): Promise<ConversationMessageRecord[]> {
@@ -1610,6 +1621,18 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
       );
     });
     this.active.set(workerId, active);
+    this.ensureTimer();
+  }
+
+  /** Starts the reconcile task only while at least one Worker is attached. */
+  private ensureTimer(): void {
+    if (this.stopped || this.active.size === 0) return;
+    this.tickTask.start();
+  }
+
+  /** Stops periodic DB work once the last attached Worker is gone. */
+  private stopTimerIfIdle(): void {
+    if (this.active.size === 0) this.tickTask.stop();
   }
 
   private async handleEvent(
@@ -1911,7 +1934,10 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     const taskId = active.taskId;
     const executionAttempt = active.executionAttempt;
     active.unsubscribe();
-    if (this.active.get(workerId) === active) this.active.delete(workerId);
+    if (this.active.get(workerId) === active) {
+      this.active.delete(workerId);
+      this.stopTimerIfIdle();
+    }
     await this.bestEffort("close failed Worker session", () =>
       active.connection.close(active.sessionId),
     );
@@ -2030,12 +2056,14 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
   }
 
   private scheduleTick(): void {
-    if (this.stopped) return;
+    if (this.stopped || this.active.size === 0) return;
     setTimeout(() => void this.tick(), 0).unref();
   }
 
   private async tick(): Promise<void> {
-    if (this.ticking || this.stopped) return;
+    // Without an attached session reconcile/claim/auto-archive are all no-ops;
+    // skip the listForTick() query entirely (also covers direct tick() calls).
+    if (this.ticking || this.stopped || this.active.size === 0) return;
     this.ticking = true;
     try {
       const workers = await this.workers.listForTick(500);

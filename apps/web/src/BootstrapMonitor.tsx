@@ -96,7 +96,7 @@ export function BootstrapMonitor({
     if (state?.requiredAction !== "enable_virtualization") return;
     let active = true;
     void api
-      .hostInspection()
+      .hostInspection(undefined, { fresh: true })
       .then((report) => {
         if (active) setHost(report);
       })

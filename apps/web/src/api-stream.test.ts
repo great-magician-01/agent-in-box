@@ -61,14 +61,14 @@ describe("task event stream", () => {
     unsubscribeVm();
   });
 
-  it("notifies listeners without topic filters for every invalidation", () => {
+  it("notifies listeners without topic filters for every untargeted invalidation", () => {
     const onAny = vi.fn();
     const unsubscribe = subscribeTaskEvents(onAny);
     const socket = latestSocket();
     socket.onopen?.();
     onAny.mockClear();
 
-    socket.emit({ type: "invalidate", topic: "notifications" });
+    socket.emit({ type: "invalidate", topic: "workers" });
     vi.advanceTimersByTime(TASK_STREAM_DEBOUNCE_MS);
     expect(onAny).toHaveBeenCalledTimes(1);
 
@@ -76,7 +76,39 @@ describe("task event stream", () => {
     vi.advanceTimersByTime(TASK_STREAM_DEBOUNCE_MS);
     expect(onAny).toHaveBeenCalledTimes(2);
 
+    // Targeted notification pushes must not reload pages that did not ask for them.
+    socket.emit({ type: "invalidate", topic: "notification.created" });
+    vi.advanceTimersByTime(TASK_STREAM_DEBOUNCE_MS);
+    expect(onAny).toHaveBeenCalledTimes(2);
+
     unsubscribe();
+  });
+
+  it("delivers notification topics only to explicit subscribers", () => {
+    const onAny = vi.fn();
+    const onNotifications = vi.fn();
+    const unsubscribeAny = subscribeTaskEvents(onAny);
+    const unsubscribeNotifications = subscribeTaskEvents(onNotifications, undefined, {
+      topics: ["notification"],
+    });
+    const socket = latestSocket();
+    socket.onopen?.();
+    onAny.mockClear();
+    onNotifications.mockClear();
+
+    socket.emit({ type: "invalidate", topic: "notification.created" });
+    vi.advanceTimersByTime(TASK_STREAM_DEBOUNCE_MS);
+    expect(onNotifications).toHaveBeenCalledTimes(1);
+    expect(onAny).not.toHaveBeenCalled();
+
+    // Unrelated topics stay off the notification listener.
+    onNotifications.mockClear();
+    socket.emit({ type: "invalidate", topic: "task.status_changed" });
+    vi.advanceTimersByTime(TASK_STREAM_DEBOUNCE_MS);
+    expect(onNotifications).not.toHaveBeenCalled();
+
+    unsubscribeAny();
+    unsubscribeNotifications();
   });
 
   it("matches topic families and ignores unrelated topics", () => {
@@ -122,6 +154,24 @@ describe("paged detail requests", () => {
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
       "/api/v1/tasks/task%201?eventLimit=200&eventOffset=50",
     );
+  });
+
+  it("adds refresh=1 only when host or storage reports request fresh data", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      void input;
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await api.hostInspection("/data root");
+    await api.hostInspection("/data root", { fresh: true });
+    await api.storage();
+    await api.storage({ fresh: true });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/v1/host/inspection?dataRoot=%2Fdata+root",
+      "/api/v1/host/inspection?dataRoot=%2Fdata+root&refresh=1",
+      "/api/v1/storage",
+      "/api/v1/storage?refresh=1",
+    ]);
   });
 
   it("passes the caller's AbortSignal to inbox uploads", async () => {

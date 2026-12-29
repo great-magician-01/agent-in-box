@@ -9,6 +9,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { subscribeTaskEvents } from "./api";
 
 const openVmConsole = vi.fn();
 const releaseVmLease = vi.fn(async (vmId: string, leaseId: string) => {
@@ -210,6 +211,9 @@ describe("notification refresh", () => {
     const { useNotificationCenter } = await import("./NotificationCenter");
     const { result } = renderHook(() => useNotificationCenter(null, () => undefined));
     await waitFor(() => expect(notifications).toHaveBeenCalledTimes(1));
+    expect(subscribeTaskEvents).toHaveBeenCalledWith(expect.any(Function), undefined, {
+      topics: ["notification"],
+    });
     await act(async () => {
       void result.current.reload();
     });

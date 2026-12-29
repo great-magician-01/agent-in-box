@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { Injectable } from "@nestjs/common";
+import { Inject, Injectable, Optional } from "@nestjs/common";
 import type { HostInspectionReport } from "@agent-in-box/protocol";
 import { DatabaseService } from "../persistence/database.service";
 import { diskSpace, readTextIfExists } from "../storage/fs-utils";
@@ -160,23 +160,72 @@ export async function probeWindowsVirtualization(
   };
 }
 
+export const HOST_INSPECTION_OPTIONS = Symbol("AGENT_IN_BOX_HOST_INSPECTION_OPTIONS");
+
+const DEFAULT_HOST_INSPECTION_TTL_MS = 5 * 60_000;
+
+export interface HostInspectionOptions {
+  ttlMs?: number;
+  now?: () => number;
+}
+
 @Injectable()
 export class HostInspectionService {
   private readonly inspectInFlight = new Map<string, Promise<HostInspectionReport>>();
+  /** Host probes spawn PowerShell/systeminfo processes, so results are reused briefly. */
+  private readonly cache = new Map<string, { report: HostInspectionReport; expiresAt: number }>();
+  private readonly ttlMs: number;
+  private readonly now: () => number;
+  private generation = 0;
 
-  constructor(private readonly database: DatabaseService) {}
+  constructor(
+    private readonly database: DatabaseService,
+    @Optional() @Inject(HOST_INSPECTION_OPTIONS) options: HostInspectionOptions = {},
+  ) {
+    this.ttlMs = Math.max(0, options.ttlMs ?? DEFAULT_HOST_INSPECTION_TTL_MS);
+    this.now = options.now ?? (() => Date.now());
+  }
 
-  async inspect(dataRoot?: string): Promise<HostInspectionReport> {
+  /**
+   * Returns the cached report for a data root until its TTL expires. Explicit
+   * user refreshes pass `fresh`; settings and storage changes call invalidate().
+   */
+  async inspect(
+    dataRoot?: string,
+    options: { fresh?: boolean } = {},
+  ): Promise<HostInspectionReport> {
     const resolvedDataRoot = path.resolve(dataRoot?.trim() || this.database.dataRoot);
+    if (!options.fresh) {
+      const cached = this.cache.get(resolvedDataRoot);
+      if (cached) {
+        if (cached.expiresAt > this.now()) return cached.report;
+        this.cache.delete(resolvedDataRoot);
+      }
+    }
     const existing = this.inspectInFlight.get(resolvedDataRoot);
     if (existing) return existing;
-    const promise = this.inspectOnce(resolvedDataRoot).finally(() => {
-      if (this.inspectInFlight.get(resolvedDataRoot) === promise) {
-        this.inspectInFlight.delete(resolvedDataRoot);
-      }
-    });
+    const generation = this.generation;
+    const promise = this.inspectOnce(resolvedDataRoot)
+      .then((report) => {
+        // An invalidate() while the probe was running must not repopulate stale data.
+        if (generation === this.generation && this.ttlMs > 0) {
+          this.cache.set(resolvedDataRoot, { report, expiresAt: this.now() + this.ttlMs });
+        }
+        return report;
+      })
+      .finally(() => {
+        if (this.inspectInFlight.get(resolvedDataRoot) === promise) {
+          this.inspectInFlight.delete(resolvedDataRoot);
+        }
+      });
     this.inspectInFlight.set(resolvedDataRoot, promise);
     return promise;
+  }
+
+  /** Drops cached host reports after settings or storage changes. */
+  invalidate(): void {
+    this.generation += 1;
+    this.cache.clear();
   }
 
   private async inspectOnce(resolvedDataRoot: string): Promise<HostInspectionReport> {

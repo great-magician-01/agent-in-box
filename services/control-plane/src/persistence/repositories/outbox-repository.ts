@@ -15,6 +15,32 @@ export interface OutboxMessage {
   parseError: string | null;
 }
 
+const outboxAppendListeners = new Set<() => void>();
+
+/**
+ * Signals that an Outbox row was inserted in this process. The insert may still
+ * be inside a transaction, so listeners must only defer work until after the
+ * commit instead of reading the row synchronously. A failing listener must
+ * never fail the write path.
+ */
+export function notifyOutboxAppended(): void {
+  for (const listener of outboxAppendListeners) {
+    try {
+      listener();
+    } catch {
+      // Wake-up hooks are best-effort; the fallback poll still covers the row.
+    }
+  }
+}
+
+/** Subscribes to in-process Outbox inserts and returns an unsubscribe hook. */
+export function onOutboxAppended(listener: () => void): () => void {
+  outboxAppendListeners.add(listener);
+  return () => {
+    outboxAppendListeners.delete(listener);
+  };
+}
+
 export class OutboxRepository {
   constructor(@Inject(KYSELY) private readonly db: Kysely<DatabaseSchema>) {}
 
@@ -36,6 +62,7 @@ export class OutboxRepository {
       })
       .executeTakeFirst();
 
+    notifyOutboxAppended();
     return Number(result.insertId ?? 0);
   }
 

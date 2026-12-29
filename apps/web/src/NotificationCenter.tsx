@@ -113,12 +113,12 @@ export function useNotificationCenter(
     }
   }, [bridge]);
 
-  useEffect(() => subscribeTaskEvents(() => void reload()), [reload]);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => void reload(), 15_000);
-    return () => window.clearInterval(timer);
-  }, [reload]);
+  // Notification topics are pushed only to this subscription; other pages keep
+  // using their own topic filters and reconnect full-sync keeps this fresh.
+  useEffect(
+    () => subscribeTaskEvents(() => void reload(), undefined, { topics: ["notification"] }),
+    [reload],
+  );
 
   useEffect(() => {
     if (!bridge) return;

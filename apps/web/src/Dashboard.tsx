@@ -265,6 +265,7 @@ export function Dashboard({
 
   const reloadInFlight = useRef(false);
   const queuedReloadScope = useRef<"none" | "aggregate" | "full">("none");
+  const queuedReloadFresh = useRef(false);
   const mountedRef = useRef(true);
   const viewRef = useRef(view);
 
@@ -280,13 +281,13 @@ export function Dashboard({
   }, [view]);
 
   const performReload = useCallback(
-    async (scope: "aggregate" | "full") => {
+    async (scope: "aggregate" | "full", fresh = false) => {
       setLoadError(null);
       try {
         if (scope === "full") {
           const [nextHost, nextStorage, nextSettings] = await Promise.all([
-            api.hostInspection(runtime.dataRoot),
-            api.storage(),
+            api.hostInspection(runtime.dataRoot, { fresh }),
+            api.storage({ fresh }),
             api.settings(),
           ]);
           if (!mountedRef.current) return;
@@ -321,18 +322,22 @@ export function Dashboard({
   );
 
   const runReload = useCallback(
-    async (scope: "aggregate" | "full"): Promise<void> => {
+    async (scope: "aggregate" | "full", fresh = false): Promise<void> => {
       if (reloadInFlight.current) {
         if (queuedReloadScope.current !== "full") queuedReloadScope.current = scope;
+        if (fresh) queuedReloadFresh.current = true;
         return;
       }
       reloadInFlight.current = true;
       try {
         let next: "none" | "aggregate" | "full" = scope;
+        let nextFresh = fresh;
         while (next !== "none" && mountedRef.current) {
           queuedReloadScope.current = "none";
-          await performReload(next);
+          queuedReloadFresh.current = false;
+          await performReload(next, nextFresh);
           next = queuedReloadScope.current;
+          nextFresh = queuedReloadFresh.current;
         }
       } finally {
         reloadInFlight.current = false;
@@ -341,7 +346,9 @@ export function Dashboard({
     [performReload],
   );
 
-  const reload = useCallback(() => runReload("full"), [runReload]);
+  // Event invalidations reuse the TTL-cached host/storage reports; an explicit
+  // user refresh passes fresh=true to bypass the cache.
+  const reload = useCallback((fresh = false) => runReload("full", fresh), [runReload]);
 
   useEffect(() => {
     void reload();
@@ -485,7 +492,7 @@ export function Dashboard({
       setCleanupMessage(
         `已清理 ${result.filesDeleted} 个缓存文件，释放 ${formatBytes(result.bytesFreed)}。虚拟机、镜像和项目数据未受影响。`,
       );
-      setStorage(await api.storage());
+      setStorage(await api.storage({ fresh: true }));
     } catch (error) {
       setCleanupMessage(errorMessage(error));
     } finally {
@@ -1390,7 +1397,7 @@ export function Dashboard({
                                 type="button"
                                 className="secondary sm"
                                 disabled={busy}
-                                onClick={() => void reload()}
+                                onClick={() => void reload(true)}
                               >
                                 重新检查
                               </button>

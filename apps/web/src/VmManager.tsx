@@ -53,6 +53,7 @@ import {
 import { ImageCatalog as ImageCatalogPanel } from "./ImageCatalog";
 import { SnapshotRestoreDialog } from "./SnapshotRestoreDialog";
 import { VmCreateForm } from "./VmCreateForm";
+import { usePolling } from "./usePolling";
 import { useVmCreateForm } from "./useVmCreateForm";
 import {
   SNAPSHOT_STATUS_LABELS,
@@ -352,12 +353,15 @@ export function VmManager({
     [],
   );
 
+  const snapshotsVisible = detailTab === "snapshots" && selectedVmId !== "";
   useEffect(() => {
-    if (detailTab !== "snapshots" || selectedVmId === "") return;
+    if (!snapshotsVisible) return;
     void loadSnapshots(selectedVmId);
-    const timer = window.setInterval(() => void loadSnapshots(selectedVmId, true, false), 10_000);
-    return () => window.clearInterval(timer);
-  }, [detailTab, selectedVmId, loadSnapshots]);
+  }, [snapshotsVisible, selectedVmId, loadSnapshots]);
+  usePolling(() => loadSnapshots(selectedVmId, true, false), {
+    intervalMs: 10_000,
+    enabled: snapshotsVisible,
+  });
 
   useEffect(() => {
     const unsubscribe = subscribeImageEvents((event) => {
@@ -462,24 +466,9 @@ export function VmManager({
   const downloadRequestActive = Object.keys(downloadBusy).length > 0;
   const autoRefresh = activeDownloads || activeVm || downloadRequestActive;
 
-  useEffect(() => {
-    if (!autoRefresh) {
-      return;
-    }
-    const timer = window.setInterval(() => {
-      // A hidden tab keeps no useful polling; refresh once when it returns.
-      if (!document.hidden) void load(true);
-    }, 2000);
-    return () => window.clearInterval(timer);
-  }, [autoRefresh, load]);
-
-  useEffect(() => {
-    function onVisibility(): void {
-      if (!document.hidden) void load(true);
-    }
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => document.removeEventListener("visibilitychange", onVisibility);
-  }, [load]);
+  // Poll only while a VM or download is active; the shared hook pauses while
+  // hidden, refreshes once on return, and merges overlapping triggers.
+  usePolling(() => load(true), { intervalMs: 2000, enabled: autoRefresh });
 
   async function refreshAll(): Promise<void> {
     if (refreshing) {

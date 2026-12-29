@@ -4,6 +4,7 @@ import {
   Kysely,
   SqliteDialect,
   SqliteDriver,
+  sql,
   type DatabaseConnection,
   type SqliteDialectConfig,
   type TransactionSettings,
@@ -13,9 +14,32 @@ import path from "node:path";
 import { migrateToLatest } from "./migrations";
 import type { DatabaseSchema } from "./schema";
 
+export type SqliteSynchronousMode = "FULL" | "NORMAL";
+
 export interface OpenDatabaseOptions {
   filename: string;
+  /**
+   * WAL synchronous mode. FULL fsyncs every commit; NORMAL skips the per-commit
+   * fsync, which stays crash-safe for the process but can lose the last
+   * transactions on an OS crash or power loss.
+   */
+  synchronous?: SqliteSynchronousMode;
 }
+
+export type WalCheckpointMode = "PASSIVE" | "FULL" | "RESTART" | "TRUNCATE";
+
+export interface WalCheckpointResult {
+  /** Non-zero when a reader prevented the checkpoint from finishing. */
+  busy: number;
+  /** WAL frames in the log. */
+  log: number;
+  /** WAL frames written back into the database file. */
+  checkpointed: number;
+}
+
+const DEFAULT_SYNCHRONOUS: SqliteSynchronousMode = "NORMAL";
+/** Matches SQLite's default auto-checkpoint threshold (~4 MiB at 4 KiB pages). */
+const WAL_AUTOCHECKPOINT_PAGES = 1000;
 
 // SQLite starts transactions as deferred by default. In WAL mode a deferred
 // transaction that reads before it writes can fail with SQLITE_BUSY_SNAPSHOT
@@ -85,6 +109,11 @@ export class AppDatabase {
     sqlite.pragma("busy_timeout = 5000");
     if (!isMemory) {
       sqlite.pragma("journal_mode = WAL");
+      // WAL + NORMAL is the desktop default: WAL stays consistent across process
+      // crashes and skips one fsync per commit; pass FULL when every commit must
+      // survive an OS crash or power loss too.
+      sqlite.pragma(`synchronous = ${options.synchronous ?? DEFAULT_SYNCHRONOUS}`);
+      sqlite.pragma(`wal_autocheckpoint = ${WAL_AUTOCHECKPOINT_PAGES}`);
     }
 
     const db = new Kysely<DatabaseSchema>({
@@ -103,7 +132,29 @@ export class AppDatabase {
     await this.sqlite.backup(destination);
   }
 
+  /**
+   * Runs `PRAGMA wal_checkpoint` through Kysely so it serializes with open
+   * transactions on the shared connection. PASSIVE is used by the periodic
+   * maintenance timer; TRUNCATE runs on a clean close.
+   */
+  async checkpoint(mode: WalCheckpointMode = "PASSIVE"): Promise<WalCheckpointResult | null> {
+    if (this.filename === ":memory:") return null;
+    const result = await sql<{ busy: number; log: number; checkpointed: number }>`
+      PRAGMA wal_checkpoint(${sql.lit(mode)})
+    `.execute(this.db);
+    const row = result.rows[0];
+    if (!row) return null;
+    return {
+      busy: Number(row.busy),
+      log: Number(row.log),
+      checkpointed: Number(row.checkpointed),
+    };
+  }
+
   async close(): Promise<void> {
+    // Fold the WAL back into the main database and leave an empty WAL behind so
+    // a clean shutdown does not carry a large -wal file into the next start.
+    await this.checkpoint("TRUNCATE").catch(() => null);
     await this.db.destroy();
     if (this.sqlite.open) {
       this.sqlite.close();

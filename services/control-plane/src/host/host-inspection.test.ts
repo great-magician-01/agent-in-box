@@ -154,9 +154,12 @@ describe("host inspection", () => {
   });
 
   it("merges concurrent inspections per data root", async () => {
-    const service = new HostInspectionService({
-      dataRoot: path.join(os.tmpdir(), "aib-host-inspection"),
-    } as never);
+    const service = new HostInspectionService(
+      {
+        dataRoot: path.join(os.tmpdir(), "aib-host-inspection"),
+      } as never,
+      { ttlMs: 0 },
+    );
     const internal = service as unknown as {
       inspectOnce: (root: string) => Promise<unknown>;
     };
@@ -171,5 +174,74 @@ describe("host inspection", () => {
 
     await service.inspect(process.cwd());
     expect(spy).toHaveBeenCalledTimes(3);
+  });
+
+  it("reuses a report for the TTL, isolates data roots, and refreshes on demand", async () => {
+    let now = 1_000_000;
+    const service = new HostInspectionService(
+      {
+        dataRoot: path.join(os.tmpdir(), "aib-host-inspection"),
+      } as never,
+      { ttlMs: 60_000, now: () => now },
+    );
+    const internal = service as unknown as {
+      inspectOnce: (root: string) => Promise<{ root: string }>;
+    };
+    const spy = vi
+      .spyOn(internal, "inspectOnce")
+      .mockImplementation(async (root: string) => ({ root }));
+
+    const first = await service.inspect();
+    expect(await service.inspect()).toBe(first);
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    // A different data root has its own cache entry.
+    const otherRoot = path.resolve(process.cwd());
+    await service.inspect(process.cwd());
+    await service.inspect(process.cwd());
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy).toHaveBeenLastCalledWith(otherRoot);
+
+    // Explicit refresh bypasses and refreshes the cache; the next read reuses it.
+    const refreshed = await service.inspect(undefined, { fresh: true });
+    expect(spy).toHaveBeenCalledTimes(3);
+    expect(await service.inspect()).toBe(refreshed);
+
+    // Invalidation drops the entry for the next read.
+    service.invalidate();
+    await service.inspect();
+    expect(spy).toHaveBeenCalledTimes(4);
+
+    // Expiry after the TTL forces a new probe.
+    now += 60_001;
+    await service.inspect();
+    expect(spy).toHaveBeenCalledTimes(5);
+  });
+
+  it("does not cache a probe invalidated while it was in flight", async () => {
+    const service = new HostInspectionService(
+      { dataRoot: path.join(os.tmpdir(), "aib-host-inspection") } as never,
+      { ttlMs: 60_000 },
+    );
+    const internal = service as unknown as {
+      inspectOnce: (root: string) => Promise<unknown>;
+    };
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const spy = vi.spyOn(internal, "inspectOnce").mockImplementation(async () => {
+      await gate;
+      return {};
+    });
+
+    const inFlight = service.inspect();
+    await Promise.resolve();
+    service.invalidate();
+    release();
+    await inFlight;
+
+    await service.inspect();
+    expect(spy).toHaveBeenCalledTimes(2);
   });
 });

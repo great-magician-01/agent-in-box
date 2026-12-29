@@ -819,6 +819,21 @@ export interface DiagnosticsMigrationBackup {
   createdAt: IsoTimestamp;
 }
 
+/** Runtime health of one periodic background task. */
+export interface DiagnosticsScheduledTask {
+  name: string;
+  intervalMs: number;
+  active: boolean;
+  runs: number;
+  failures: number;
+  skipped: number;
+  lastStartedAt: IsoTimestamp | null;
+  lastFinishedAt: IsoTimestamp | null;
+  lastDurationMs: number | null;
+  maxDurationMs: number | null;
+  lastError: string | null;
+}
+
 export interface DiagnosticsReport {
   generatedAt: IsoTimestamp;
   warning: string;
@@ -863,6 +878,7 @@ export interface DiagnosticsReport {
     pendingOutbox: number;
     unreadNotifications: number;
   };
+  scheduler: DiagnosticsScheduledTask[];
   settings: {
     resourcePolicy: ResourcePolicy;
     security: SecuritySettings;

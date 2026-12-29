@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readAppConfig, storageLayout, writeAppConfig } from "@agent-in-box/config";
+import type { StorageReport } from "@agent-in-box/protocol";
 import { AppDatabase } from "../persistence/database";
 import { CatalogRepository } from "../persistence/repositories/catalog-repository";
 import type { DatabaseService } from "../persistence/database.service";
@@ -374,7 +375,7 @@ describe("storage migration", () => {
 
 describe("storage report and cleanup", () => {
   it("shares one directory scan between concurrent reports", async () => {
-    const fixture = await createFixture();
+    const fixture = await createFixture({ reportTtlMs: 0 });
     const internal = fixture.service as unknown as {
       buildReport: (root: string, layout: unknown) => Promise<unknown>;
     };
@@ -388,6 +389,41 @@ describe("storage report and cleanup", () => {
 
     await fixture.service.getReport();
     expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it("reuses the report for the TTL, refreshes on demand and invalidates on changes", async () => {
+    let nowMs = Date.parse("2026-11-10T00:00:00.000Z");
+    const fixture = await createFixture({
+      reportTtlMs: 60_000,
+      now: () => new Date(nowMs),
+    });
+    const internal = fixture.service as unknown as {
+      buildReport: (root: string, layout: unknown) => Promise<StorageReport>;
+    };
+    const spy = vi.spyOn(internal, "buildReport");
+
+    const first = await fixture.service.getReport();
+    expect(await fixture.service.getReport()).toBe(first);
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    const refreshed = await fixture.service.getReport({ fresh: true });
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(await fixture.service.getReport()).toBe(refreshed);
+
+    fixture.service.invalidateReportCache();
+    await fixture.service.getReport();
+    expect(spy).toHaveBeenCalledTimes(3);
+
+    nowMs += 60_001;
+    await fixture.service.getReport();
+    expect(spy).toHaveBeenCalledTimes(4);
+
+    // Cleanup changes disk usage, so the next report must not come from cache.
+    const beforeCleanup = await fixture.service.getReport();
+    expect(beforeCleanup.categories.find((item) => item.category === "downloads")?.files).toBe(1);
+    await fixture.service.cleanupDownloads();
+    const afterCleanup = await fixture.service.getReport();
+    expect(afterCleanup.categories.find((item) => item.category === "downloads")?.files).toBe(0);
   });
 
   it("reports category usage and only deletes the download cache", async () => {

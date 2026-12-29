@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { Injectable, type OnModuleDestroy, type OnModuleInit } from "@nestjs/common";
+import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from "@nestjs/common";
 import {
   ensureStorageLayout,
   resolveDataRoot,
@@ -17,8 +17,20 @@ import {
   type MigrationBackupInfo,
 } from "./migration-backup";
 import { appliedMigrationIds, pendingMigrationIds } from "./migrations";
+import { databaseSpace, enableIncrementalAutoVacuum, truncateWal } from "./space";
+import { diskSpace } from "../storage/fs-utils";
 
 export const DATA_ROOT_MARKER_FILENAME = ".agent-in-box-data-root";
+
+/**
+ * Converting a database that predates incremental vacuum needs one VACUUM,
+ * which rewrites the whole file and, in WAL mode, needs about the same amount
+ * of free space again for the write-ahead log. Above this size the conversion
+ * is skipped instead of stalling startup on a large database.
+ */
+const MAX_AUTO_VACUUM_CONVERSION_BYTES = 2 * 1024 * 1024 * 1024;
+const AUTO_VACUUM_FREE_SPACE_FACTOR = 1.2;
+const AUTO_VACUUM_FREE_SPACE_FLOOR_BYTES = 128 * 1024 * 1024;
 
 function readBackupKeep(): number {
   const raw = Number(process.env.AGENT_IN_BOX_MIGRATION_BACKUP_KEEP);
@@ -27,6 +39,7 @@ function readBackupKeep(): number {
 
 @Injectable()
 export class DatabaseService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(DatabaseService.name);
   readonly filename: string;
   readonly dataRoot: string;
   readonly dataRootSource: DataRootSource;
@@ -34,7 +47,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
   readonly layout: StorageLayout;
   readonly backupsDirectory: string;
   lastMigrationBackup: MigrationBackupInfo | null = null;
-  private readonly appDatabase: AppDatabase;
+  readonly appDatabase: AppDatabase;
   private readonly databaseExisted: boolean;
   private readonly backupKeep: number;
 
@@ -99,6 +112,49 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       });
     }
     await this.appDatabase.migrate();
+    await this.prepareSpaceReclamation();
+  }
+
+  /**
+   * Gives a database created before incremental vacuum the same space
+   * reclamation as a new one. This runs once, at startup, where a rewrite
+   * cannot interrupt a running task; later passes only reclaim what retention
+   * frees. A failed conversion is not fatal: retention still deletes rows, the
+   * file just keeps its free pages.
+   */
+  private async prepareSpaceReclamation(): Promise<void> {
+    try {
+      if ((await databaseSpace(this.appDatabase.db)).autoVacuum !== "none") return;
+      const sizeBytes = fs.statSync(this.filename).size;
+      if (sizeBytes > MAX_AUTO_VACUUM_CONVERSION_BYTES) {
+        this.logger.warn(
+          `数据库 ${sizeBytes} 字节，超过增量 vacuum 转换上限，保留原有空间回收方式`,
+        );
+        return;
+      }
+      const space = await diskSpace(this.dataRoot);
+      const required =
+        sizeBytes * AUTO_VACUUM_FREE_SPACE_FACTOR + AUTO_VACUUM_FREE_SPACE_FLOOR_BYTES;
+      if (space.freeBytes > 0 && space.freeBytes < required) {
+        this.logger.warn(
+          `可用空间 ${space.freeBytes} 字节不足以安全转换增量 vacuum（需要 ${required} 字节），跳过`,
+        );
+        return;
+      }
+      const startedAt = Date.now();
+      const setup = await enableIncrementalAutoVacuum(
+        this.appDatabase.db,
+        sizeBytes,
+        MAX_AUTO_VACUUM_CONVERSION_BYTES,
+      );
+      if (!setup.converted) return;
+      await truncateWal(this.appDatabase.db);
+      this.logger.log(`已启用增量 vacuum，转换耗时 ${Date.now() - startedAt} ms`);
+    } catch (error) {
+      this.logger.warn(
+        `启用增量 vacuum 失败，保留原有空间回收方式：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 
   async onModuleDestroy(): Promise<void> {

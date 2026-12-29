@@ -8,6 +8,7 @@ import {
 } from "@agent-in-box/bot-connector";
 import { OutboxRepository } from "../persistence/repositories/outbox-repository";
 import type { DatabaseSchema } from "../persistence/schema";
+import { botRetentionDays, retentionCutoffFor } from "../persistence/retention";
 import { nowIso } from "../persistence/time";
 import { KYSELY } from "../persistence/tokens";
 
@@ -16,8 +17,6 @@ const MAX_RAW_JSON = 512 * 1024;
 /** Admission caps keep a chatty or hostile bot from filling the database. */
 const MAX_PENDING_EVENTS = 500;
 const MAX_PENDING_BYTES = 32 * 1024 * 1024;
-/** Terminal events are diagnostics; they do not need unlimited retention. */
-const TERMINAL_RETENTION_MS = 7 * 24 * 60 * 60_000;
 
 /** Per-account durable admission store wired into the bot connector pipeline. */
 export class BotIngressStore implements DurableIngressStore {
@@ -39,7 +38,7 @@ export class BotIngressStore implements DurableIngressStore {
         .deleteFrom("bot_events")
         .where("account_id", "=", this.account.id)
         .where("state", "in", ["processed", "failed"])
-        .where("updated_at", "<", new Date(Date.now() - TERMINAL_RETENTION_MS).toISOString())
+        .where("updated_at", "<", retentionCutoffFor(botRetentionDays()))
         .execute();
 
       // Distinguish an already-known event from a new event that cannot fit.

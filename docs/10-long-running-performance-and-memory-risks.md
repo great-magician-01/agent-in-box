@@ -454,3 +454,48 @@ Worker 默认每 750 ms 调度一次，每轮最多读取 500 个 Worker。对�
 - 桌面日志持续风暴下的丢日志行为与退出刷盘；
 - Pi 摘要现在沿用 `get_last_assistant_text` 的选择语义（会 trim，最后一条 assistant 无文本时直接回退到消息数摘要，不再向前查找更早的 assistant），需要按产品预期确认该语义可接受。
 
+## 11. 长期数据增长与空间回收（2026-12-29）
+
+### 11.1 问题
+
+多数历史表只写入不清理。外键 cascade 只在会话或 Worker 被删除时生效，而归档 Worker 和历史任务默认永久保留，所以 `conversation_messages`、`router_messages`、`router_tool_calls`、`worker_resume_contexts`、`worker_inputs`、`bot_outbound`、`bot_turns`、`processed_events`、`idempotency_keys` 实际是单调增长的。数据库没有启用 `auto_vacuum`，删除后的空闲页不会归还操作系统；WAL 也不做截断检查点，文件停留在历史高水位。两者都会拖慢迁移、备份和升级备份。
+
+### 11.2 保留策略
+
+所有窗口集中在 `services/control-plane/src/persistence/retention.ts`，每个窗口可用环境变量配置；非法值回退到默认值，不会因为写错而放宽删除。
+
+| 类别 | 表 | 默认 | 环境变量 |
+| --- | --- | --- | --- |
+| 任务与 Worker 历史 | `task_events`、`project_activities`、`cua_*`、`notifications`、`model_requests`、`worker_inputs`、`worker_resume_contexts` | 90 天 | `AGENT_IN_BOX_RETENTION_DAYS` |
+| 用户可见聊天 | `conversation_messages`、`router_messages`、`router_tool_calls` | 365 天 | 应用内设置“设置 → 存储 → 数据保留”；`AGENT_IN_BOX_CONVERSATION_RETENTION_DAYS` 设置时覆盖它（0 表示永久保留） |
+| 事件去重 | `processed_events` | 7 天 | `AGENT_IN_BOX_DEDUP_RETENTION_DAYS` |
+| 任务幂等键 | `idempotency_keys` | 30 天 | `AGENT_IN_BOX_IDEMPOTENCY_RETENTION_DAYS` |
+| 机器人终态记录 | `bot_events`、`bot_outbound`、`bot_turns` | 7 天 | `AGENT_IN_BOX_BOT_RETENTION_DAYS` |
+
+窗口的语义：
+
+- 去重窗口过期后，同一事件再次到达会被重新处理。
+- 幂等窗口过期后，同一请求重试会新建任务。现有调用方的键都按单次请求生成（随机 UUID、工具调用 ID），不存在 30 天后的重试。
+- 聊天窗口只按 `created_at` 判断，不区分会话是否活跃。
+- 聊天保留时长是应用内设置，存放在 `app_settings` 的 `retention` 键，取值为 0～3650 的整数天数；设置接口 `GET`/`PATCH /api/v1/settings` 的 `retention.chatRetentionDays` 读写它。存储内容损坏时本轮跳过聊天清理，不会用默认值去猜。
+
+永不清理的内容：活跃任务的历史、待审批或待人工验证的证据、`pending` 的 `worker_inputs`、`pending`/`sending` 的 `bot_outbound`、`running` 的 `bot_turns`、关联到未结束任务或仍待审批任务的 `bot_turns`（删除回合会级联删除 `bot_task_links`）、未投递的 outbox、未读通知。
+
+`DataRetentionService` 启动 60 秒后首次运行，之后每 6 小时一轮。每张表按 500 行一批删除，单表预算 2 秒，预算用完则留给下一轮；`worker_resume_contexts` 先删截图文件再删记录，文件删除失败时保留记录下次重试。聊天三张表在迁移 `021_retention_indexes` 中各加了一个 `created_at` 索引，清理按索引取最旧的一批，不再全表扫描。
+
+### 11.3 空间回收
+
+- 新建数据库在创建任何表之前设置 `auto_vacuum = INCREMENTAL`。必须在切换 WAL 之前设置，否则文件已算“存在”，需要 `VACUUM` 才能生效。
+- 旧数据库在启动迁移完成后一次性转换：`pragma auto_vacuum = INCREMENTAL`、`VACUUM`、`wal_checkpoint(TRUNCATE)`。数据库超过 2 GiB 或可用空间不足（文件大小的 1.2 倍加 128 MiB）时跳过并记录警告，不阻塞启动；转换失败同样只记录警告。
+- 每轮保留清理之后先做增量 vacuum，再截断 WAL。增量 vacuum 每块 1024 页、预算 1 秒、单轮上限 262144 页，块之间让出事件循环；`wal_checkpoint(TRUNCATE)` 返回 busy 时只记录警告，下一轮重试。
+- 增量 vacuum 必须通过原生连接 `exec` 执行：预编译语句单步只回收 1 页。它也不能在事务内执行，有打开的事务时本轮跳过。
+
+### 11.4 诊断
+
+`DiagnosticsReport.database` 新增 `space`（页大小、页数、空闲页、可回收字节、`auto_vacuum` 模式）和 `retention`（当前各窗口天数、上一轮运行时间与删除行数），`tableCounts` 覆盖全部增长表，并新增检查项“数据库空间回收”：未启用增量 vacuum、空闲页超过 64 MiB 且占文件 25% 以上、或 WAL 超过 64 MiB 时为 warning。
+
+### 11.5 验证状态
+
+- 已通过：`data-retention.service.test.ts`（各窗口、保留条件、聊天窗口为 0 时不清理、删除后文件缩小且 WAL 截断）、`space.test.ts`（新库模式、旧库转换与数据完整性、体积上限、事务内拒绝）、`diagnostics.service.test.ts`。
+- 未验证：真实大库上的启动转换耗时与磁盘峰值、长时间运行后的数据库/WAL 大小曲线、用户可见聊天按时间清理后的界面表现。
+

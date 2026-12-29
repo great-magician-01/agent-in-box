@@ -66,6 +66,19 @@ describe("DiagnosticsService", () => {
     expect(report.database.pendingMigrations).toEqual([]);
     expect(report.database.quickCheck).toBe("ok");
     expect(report.database.tableCounts.projects).toBe(1);
+    expect(report.database.tableCounts.conversation_messages).toBe(0);
+    expect(report.database.space.autoVacuum).toBe("incremental");
+    expect(report.database.space.pageSize).toBeGreaterThan(0);
+    expect(report.database.retention).toMatchObject({
+      historyDays: 90,
+      conversationDays: 365,
+      dedupDays: 7,
+      idempotencyDays: 30,
+      botDays: 7,
+      lastRunAt: null,
+      lastRun: null,
+    });
+    expect(report.checks.find((check) => check.name === "数据库空间回收")?.status).toBe("ok");
     expect(report.state.tasksByStatus).toEqual({});
     expect(report.checks.find((check) => check.name === "SQLite 完整性")?.status).toBe("ok");
     expect(report.settings.security.requireApprovalForSensitiveActions).toBe(true);

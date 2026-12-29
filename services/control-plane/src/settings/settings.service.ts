@@ -2,6 +2,7 @@ import { Inject, Injectable, Optional } from "@nestjs/common";
 import { AuthService } from "../auth/auth.service";
 import type { Kysely } from "kysely";
 import type {
+  DataRetentionSettings,
   LocalUserRecord,
   ModelSelection,
   ModelSelectionConfig,
@@ -12,6 +13,7 @@ import type {
 } from "@agent-in-box/protocol";
 import { nowIso } from "../persistence/time";
 import { PersistenceError } from "../persistence/errors";
+import { readRetentionSettings } from "../persistence/retention-settings";
 import { KYSELY } from "../persistence/tokens";
 import type { DatabaseExecutor } from "../persistence/executor";
 import type { DatabaseSchema } from "../persistence/schema";
@@ -33,6 +35,7 @@ export const SETTINGS_KEYS = {
   resourcePolicy: "resourcePolicy",
   security: "security",
   workerLifecycle: "workerLifecycle",
+  retention: "retention",
   preferredModelProvider: "preferredModelProvider",
   credentialsConfigured: "credentialsConfigured",
   modelSelection: "modelSelection",
@@ -312,6 +315,10 @@ export class SettingsService {
     );
   }
 
+  async retentionSettings(): Promise<DataRetentionSettings> {
+    return readRetentionSettings(this.db);
+  }
+
   async modelSelection(): Promise<ModelSelectionConfig> {
     return normalizeModelSelectionConfig(await this.getJson<unknown>(SETTINGS_KEYS.modelSelection));
   }
@@ -462,6 +469,7 @@ export class SettingsService {
     resourcePolicy?: ResourcePolicy;
     security?: SecuritySettings;
     workerLifecycle?: WorkerLifecyclePolicy;
+    retention?: DataRetentionSettings;
   }): Promise<void> {
     await this.db.transaction().execute(async (trx) => {
       if (input.resourcePolicy) {
@@ -472,6 +480,9 @@ export class SettingsService {
       }
       if (input.workerLifecycle) {
         await this.setJson(SETTINGS_KEYS.workerLifecycle, input.workerLifecycle, trx);
+      }
+      if (input.retention) {
+        await this.setJson(SETTINGS_KEYS.retention, input.retention, trx);
       }
     });
   }

@@ -17,6 +17,13 @@ export interface OpenDatabaseOptions {
   filename: string;
 }
 
+function isEmptyDatabase(sqlite: BetterSqlite3.Database): boolean {
+  const row = sqlite.prepare("select count(*) as count from sqlite_master").get() as {
+    count: number;
+  };
+  return Number(row.count) === 0;
+}
+
 // SQLite starts transactions as deferred by default. In WAL mode a deferred
 // transaction that reads before it writes can fail with SQLITE_BUSY_SNAPSHOT
 // when another connection commits in between, and busy_timeout does not help
@@ -84,6 +91,15 @@ export class AppDatabase {
     sqlite.pragma("foreign_keys = ON");
     sqlite.pragma("busy_timeout = 5000");
     if (!isMemory) {
+      // auto_vacuum only takes effect while the database has no tables, and
+      // switching to WAL first would already write page 1 and make the file
+      // count as existing. A brand-new file therefore gets INCREMENTAL before
+      // WAL, so freed pages can be returned to the operating system; a
+      // database created before this was added is converted once by
+      // DatabaseService after migrations.
+      if (isEmptyDatabase(sqlite)) {
+        sqlite.pragma("auto_vacuum = INCREMENTAL");
+      }
       sqlite.pragma("journal_mode = WAL");
     }
 

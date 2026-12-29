@@ -182,6 +182,19 @@ describe("onboarding", () => {
     });
     expect(state.security.requireApprovalForSensitiveActions).toBe(false);
   });
+
+  it("stores the chat retention window and rejects an invalid one", async () => {
+    const fixture = await createFixture();
+    expect(await fixture.onboarding.retentionSettings()).toEqual({ chatRetentionDays: 365 });
+
+    await fixture.onboarding.updateSettings({ retention: { chatRetentionDays: 30 } });
+    expect(await fixture.onboarding.retentionSettings()).toEqual({ chatRetentionDays: 30 });
+
+    await expect(
+      fixture.onboarding.updateSettings({ retention: { chatRetentionDays: -1 } }),
+    ).rejects.toThrow("保留时长");
+    expect(await fixture.onboarding.retentionSettings()).toEqual({ chatRetentionDays: 30 });
+  });
 });
 
 describe("settings validation", () => {

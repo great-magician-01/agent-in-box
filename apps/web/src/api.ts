@@ -82,6 +82,9 @@ import type {
   VmInstanceView,
   VmListResponse,
   ConversationMessageRecord,
+  ModelAnalyticsDimension,
+  ModelAnalyticsRange,
+  ModelAnalyticsResponse,
   ModelConfigurationUpdate,
   ModelConfigurationView,
   ModelProviderUpsert,
@@ -645,6 +648,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ title }),
     }),
+  modelAnalytics: (dimension: ModelAnalyticsDimension, range: ModelAnalyticsRange) => {
+    const query = new URLSearchParams({ dimension, range });
+    return apiFetch<ModelAnalyticsResponse>(`/api/v1/models/analytics?${query.toString()}`);
+  },
   modelProviders: () => apiFetch<ModelProviderView[]>("/api/v1/models/providers"),
   modelConfiguration: () => apiFetch<ModelConfigurationView>("/api/v1/models/configuration"),
   updateModelConfiguration: (body: ModelConfigurationUpdate) =>

@@ -1,0 +1,160 @@
+/* 用量分析：汇总指标卡 + 维度明细表。只作用在 .analytics-page 内。 */
+
+body .analytics-page {
+  container-type: inline-size;
+  container-name: analytics;
+}
+
+/* 指标卡 + 明细表 + 口径说明可能超过一屏：让 page-body 真正滚动，
+   而不是把 grid 自动行压到 min-content 后裁掉表格。 */
+body .analytics-page .page-body {
+  grid-auto-rows: max-content;
+}
+
+body .analytics-page .analytics-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+body .analytics-page .stat-card {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+body .analytics-page .stat-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+body .analytics-page .stat-label svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+body .analytics-page .stat-value {
+  font-size: 20px;
+  font-weight: 650;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+body .analytics-page .stat-sub {
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+body .analytics-page .analytics-card {
+  padding: 0;
+  overflow: hidden;
+}
+
+body .analytics-page .analytics-card-head {
+  flex-wrap: wrap;
+}
+
+body .analytics-page .analytics-table-wrap {
+  overflow-x: auto;
+}
+
+body .analytics-page .analytics-tbl {
+  width: 100%;
+  min-width: 860px;
+  table-layout: fixed;
+}
+
+body .analytics-page .analytics-tbl th {
+  padding: 10px 12px;
+  vertical-align: bottom;
+  line-height: 1.4;
+  white-space: normal;
+}
+
+body .analytics-page .analytics-tbl th:nth-child(1) {
+  width: 17%;
+}
+body .analytics-page .analytics-tbl th:nth-child(2) {
+  width: 15%;
+}
+body .analytics-page .analytics-tbl th:nth-child(3) {
+  width: 20%;
+}
+body .analytics-page .analytics-tbl th:nth-child(4) {
+  width: 11%;
+}
+body .analytics-page .analytics-tbl th:nth-child(5) {
+  width: 15%;
+}
+body .analytics-page .analytics-tbl th:nth-child(6) {
+  width: 10%;
+}
+body .analytics-page .analytics-tbl th:nth-child(7) {
+  width: 12%;
+}
+
+body .analytics-page .analytics-tbl td {
+  padding: 12px;
+  vertical-align: top;
+}
+
+body .analytics-page .analytics-tbl tbody tr {
+  cursor: default;
+}
+
+body .analytics-page .analytics-tbl tbody tr:hover {
+  background: var(--surface-2);
+}
+
+body .analytics-page .analytics-tbl .t-main {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+body .analytics-page .analytics-tbl .t-meta {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+body .analytics-page .analytics-tbl td:first-child {
+  max-width: 240px;
+}
+
+body .analytics-page .analytics-tbl td:first-child .t-main,
+body .analytics-page .analytics-tbl td:first-child .t-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+body .analytics-page .analytics-note {
+  margin: 0;
+  line-height: 1.65;
+}
+
+@container analytics (max-width: 900px) {
+  body .analytics-page .analytics-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container analytics (max-width: 560px) {
+  body .analytics-page .analytics-stats {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

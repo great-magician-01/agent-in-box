@@ -10,6 +10,7 @@ import {
   Query,
 } from "@nestjs/common";
 import type {
+  ModelAnalyticsResponse,
   ModelConfigurationUpdate,
   ModelConfigurationView,
   ModelProviderUpsert,
@@ -20,6 +21,7 @@ import type {
 } from "@agent-in-box/protocol";
 import { PersistenceError } from "../persistence/errors";
 import { SettingsService } from "../settings/settings.service";
+import { ModelAnalyticsService } from "./model-analytics.service";
 import { ModelBrokerService } from "./model-broker.service";
 import { ModelProviderService } from "./model-provider.service";
 import { ModelTokenService } from "./model-token.service";
@@ -37,7 +39,16 @@ export class ModelController {
     private readonly tokens: ModelTokenService,
     private readonly settings: SettingsService,
     private readonly validation: ModelValidationService,
+    private readonly analytics: ModelAnalyticsService,
   ) {}
+
+  @Get("analytics")
+  modelAnalytics(
+    @Query("dimension") dimension?: string,
+    @Query("range") range?: string,
+  ): Promise<ModelAnalyticsResponse> {
+    return this.analytics.snapshot({ dimension, range });
+  }
 
   @Get("providers")
   listProviders(): Promise<ModelProviderView[]> {

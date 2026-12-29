@@ -48,6 +48,7 @@ const WorkerConversation = lazy(() =>
 
 const NAV_ITEMS: Array<{ id: AppView; label: string; hint: string }> = [
   { id: "overview", label: "总览", hint: "本机状态与快速摘要" },
+  { id: "analytics", label: "用量分析", hint: "模型 Token、耗时与任务质量聚合" },
   { id: "session", label: "主会话", hint: "Router 主会话与结构化工具" },
   { id: "projects", label: "项目", hint: "项目、绑定、Worker 与文件投递" },
   { id: "tasks", label: "任务", hint: "持久任务看板与 Trace" },

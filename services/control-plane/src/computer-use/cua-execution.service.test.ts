@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GuestDesktopInfo, GuestScreenshot, GuestVerifyRequest } from "@agent-in-box/protocol";
 import { LeaseRepository } from "../persistence/repositories/lease-repository";
 import { OutboxRepository } from "../persistence/repositories/outbox-repository";
@@ -11,6 +13,7 @@ import { createTestContext, type TestContext } from "../persistence/testing/fixt
 import { PersistenceError } from "../persistence/errors";
 import { SettingsService } from "../settings/settings.service";
 import type { GuestService } from "../vms/guest.service";
+import type { TaskFileService } from "../tasks/task-file.service";
 import { ApprovalService } from "./approval.service";
 import { CuaExecutionService } from "./cua-execution.service";
 import { CuaPolicyService } from "./cua-policy.service";
@@ -97,7 +100,9 @@ interface Harness {
   token: CuaTokenContext;
 }
 
-async function createHarness(options: { screenshotCacheBytes?: number } = {}): Promise<Harness> {
+async function createHarness(
+  options: { screenshotCacheBytes?: number; taskFiles?: TaskFileService } = {},
+): Promise<Harness> {
   const ctx = await createTestContext();
   await ctx.app.db
     .updateTable("vm_instances")
@@ -154,6 +159,7 @@ async function createHarness(options: { screenshotCacheBytes?: number } = {}): P
     options.screenshotCacheBytes !== undefined
       ? { screenshotCacheBytes: options.screenshotCacheBytes }
       : {},
+    options.taskFiles,
   );
   await cua.startExecution({
     taskId: claimed.id,
@@ -726,6 +732,109 @@ describe("CuaExecutionService", () => {
     expect((await h.cua.execution(h.taskId))?.outcome).toBe("completed");
     const events = (await h.tasks.detail(h.taskId)).events.map((event) => event.type);
     expect(events).toEqual(expect.arrayContaining(["worker.completion_verified"]));
+  });
+
+  it("stages declared artifacts and places them atomically before completing", async () => {
+    const content = Buffer.from("host artifact");
+    const sha256 = createHash("sha256").update(content).digest("hex");
+    let root = "";
+    const discard = vi.fn(async () => undefined);
+    const descriptor = {
+      relativePath: `tasks/test/${sha256}/report.txt`,
+      sha256,
+      sizeBytes: content.byteLength,
+      name: "report.txt",
+      mediaType: "text/plain",
+    };
+    const stageArtifact = vi.fn(async () => ({
+      descriptor,
+      finalize: async () => {
+        const destination = path.join(root, "artifacts", ...descriptor.relativePath.split("/"));
+        await mkdir(path.dirname(destination), { recursive: true });
+        await writeFile(destination, content);
+        return descriptor;
+      },
+      discard,
+    }));
+    const h = await createHarness({
+      taskFiles: { stageArtifact } as unknown as TaskFileService,
+    });
+    root = h.ctx.dir;
+    try {
+      await h.cua.complete(h.token, {
+        summary: "报告已回传",
+        evidence: [{ type: "process", name: "worker" }],
+        artifacts: [
+          {
+            path: "/home/worker/workspace/report.txt",
+            sha256,
+            sizeBytes: content.byteLength,
+            name: "report.txt",
+          },
+        ],
+      });
+      expect(stageArtifact).toHaveBeenCalledWith(
+        h.taskId,
+        expect.objectContaining({ path: "/home/worker/workspace/report.txt" }),
+        expect.any(Number),
+      );
+      expect(discard).not.toHaveBeenCalled();
+      const detail = await h.tasks.detail(h.taskId);
+      expect(detail.task.status).toBe("completed");
+      expect(detail.artifacts).toHaveLength(1);
+      expect(detail.artifacts[0]).toMatchObject({
+        name: "report.txt",
+        sha256,
+        sizeBytes: content.byteLength,
+      });
+    } finally {
+      await h.ctx.close();
+    }
+  });
+
+  it("discards staged artifacts when completion fails after download", async () => {
+    const content = Buffer.from("rejected artifact");
+    const sha256 = createHash("sha256").update(content).digest("hex");
+    const discard = vi.fn(async () => undefined);
+    const descriptor = {
+      relativePath: `tasks/test/${sha256}/report.txt`,
+      sha256,
+      sizeBytes: content.byteLength,
+      name: "report.txt",
+      mediaType: "text/plain",
+    };
+    const stageArtifact = vi.fn(async () => ({
+      descriptor,
+      finalize: async () => descriptor,
+      discard,
+    }));
+    const h = await createHarness({
+      taskFiles: { stageArtifact } as unknown as TaskFileService,
+    });
+    try {
+      const commit = vi
+        .spyOn(h.tasks, "complete")
+        .mockRejectedValueOnce(new PersistenceError("conflict", "任务已取消"));
+      await expect(
+        h.cua.complete(h.token, {
+          summary: "报告已回传",
+          evidence: [{ type: "process", name: "worker" }],
+          artifacts: [
+            {
+              path: "/home/worker/workspace/report.txt",
+              sha256,
+              sizeBytes: content.byteLength,
+              name: "report.txt",
+            },
+          ],
+        }),
+      ).rejects.toMatchObject({ code: "conflict" });
+      expect(commit).toHaveBeenCalledTimes(1);
+      expect(discard).toHaveBeenCalledTimes(1);
+      expect((await h.tasks.get(h.taskId))?.status).toBe("running");
+    } finally {
+      await h.ctx.close();
+    }
   });
 
   it("replays a verified completion request without new evidence checks", async () => {

@@ -139,6 +139,8 @@ export interface GuestAgentCapabilities {
   unicodeInput: boolean;
   sessionState?: GuestSessionState;
   updateSupported?: boolean;
+  /** Guest Agent supports /v1/files/upload and /v1/files/download. */
+  fileTransfer?: boolean;
 }
 
 export interface GuestDesktopInfo {

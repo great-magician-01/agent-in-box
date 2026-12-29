@@ -1,5 +1,5 @@
 import type { HttpClient, HttpResponse, WsConnector, WsSocket } from "@agent-in-box/bot-connector";
-import { DefaultWsConnector } from "@agent-in-box/bot-connector";
+import { DEFAULT_BOT_HTTP_TIMEOUT_MS, DefaultWsConnector } from "@agent-in-box/bot-connector";
 import { fetchSafeOutbound, fixedDnsLookup, resolveSafeOutboundUrl } from "../security/outbound";
 
 const MAX_BOT_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -33,11 +33,22 @@ export const safeBotHttpClient: HttpClient = async (request) => {
     method: request.method,
     redirect: "error",
     signal: request.signal
-      ? AbortSignal.any([request.signal, AbortSignal.timeout(20_000)])
-      : AbortSignal.timeout(20_000),
+      ? AbortSignal.any([
+          request.signal,
+          AbortSignal.timeout(request.timeoutMs ?? DEFAULT_BOT_HTTP_TIMEOUT_MS),
+        ])
+      : AbortSignal.timeout(request.timeoutMs ?? DEFAULT_BOT_HTTP_TIMEOUT_MS),
   };
   if (request.headers) init.headers = request.headers;
-  if (request.body !== undefined) init.body = request.body;
+  if (request.body !== undefined) {
+    if (typeof request.body === "string") {
+      init.body = request.body;
+    } else {
+      const copy = new ArrayBuffer(request.body.byteLength);
+      new Uint8Array(copy).set(request.body);
+      init.body = copy;
+    }
+  }
   const response = await fetchSafeOutbound(request.url, init, { allowLoopback: true });
   const result: HttpResponse = { status: response.status, body: await readBounded(response) };
   return result;

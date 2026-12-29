@@ -30,6 +30,22 @@ export const DEFAULT_INBOX_MAX_BYTES = 256 * 1024 * 1024;
 export const DEFAULT_INBOX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_NAME_LENGTH = 180;
 
+/**
+ * A task in one of these states may still execute or be cancelled into a
+ * retryable state, so its inputs must remain in Inbox. Failed, blocked and
+ * terminal tasks can release bytes; failed/blocked retry then reports the
+ * missing input instead of running with fewer attachments.
+ */
+const INBOX_ATTACHMENT_BLOCKING_TASK_STATUSES = [
+  "created",
+  "waiting_resources",
+  "waiting_vm",
+  "queued",
+  "running",
+  "waiting_approval",
+  "waiting_human",
+] as const;
+
 export interface InboxOptions {
   maxBytes?: number;
   /** Total bytes allowed across active inbox files. */
@@ -290,6 +306,7 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
             project_id: input.projectId,
             created_at: createdAt,
             deleted_at: null,
+            content_removed_at: null,
           })
           .execute();
       });
@@ -330,49 +347,133 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
   async remove(id: string): Promise<InboxFileRecord> {
     const row = await this.requireRow(id);
     const deletedAt = nowIso(this.now());
-    await this.db
+    // Single conditional UPDATE closes the check-then-delete race with task
+    // creation: whichever writes first wins, and a newly inserted active
+    // attachment prevents the soft delete.
+    const updated = await this.db
       .updateTable("inbox_files")
       .set({ deleted_at: deletedAt })
       .where("id", "=", id)
       .where("deleted_at", "is", null)
-      .execute();
-    await fs.promises.rm(row.stored_path, { force: true }).catch(() => undefined);
-    return toRecord({ ...row, deleted_at: deletedAt });
+      .where((expression) =>
+        expression.not(
+          expression.exists(
+            expression
+              .selectFrom("task_attachments")
+              .innerJoin("tasks", "tasks.id", "task_attachments.task_id")
+              .select("task_attachments.task_id")
+              .whereRef("task_attachments.inbox_file_id", "=", "inbox_files.id")
+              .where("tasks.status", "in", [...INBOX_ATTACHMENT_BLOCKING_TASK_STATUSES]),
+          ),
+        ),
+      )
+      .executeTakeFirst();
+    if (Number(updated.numUpdatedRows ?? 0) !== 1) {
+      const blocking = await this.db
+        .selectFrom("task_attachments")
+        .innerJoin("tasks", "tasks.id", "task_attachments.task_id")
+        .select("tasks.status")
+        .where("task_attachments.inbox_file_id", "=", id)
+        .where("tasks.status", "in", [...INBOX_ATTACHMENT_BLOCKING_TASK_STATUSES])
+        .limit(1)
+        .executeTakeFirst();
+      if (blocking) {
+        throw new PersistenceError(
+          "conflict",
+          "文件仍被未结束任务引用，请等待任务结束或取消任务后再删除",
+        );
+      }
+      await this.requireRow(id);
+      throw new PersistenceError("conflict", "文件状态已变化，请重试");
+    }
+    let contentRemoved = false;
+    try {
+      await fs.promises.rm(row.stored_path, { force: true });
+      contentRemoved = true;
+    } catch (error) {
+      // Keep content_removed_at unset so purgeDeleted() retries even while a
+      // historical task still references this metadata row.
+      this.logger.warn(
+        `收件箱文件字节删除失败，将在清理任务中重试：${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+    if (contentRemoved) {
+      await this.db
+        .updateTable("inbox_files")
+        .set({ content_removed_at: deletedAt })
+        .where("id", "=", id)
+        .execute();
+    }
+    return toRecord({
+      ...row,
+      deleted_at: deletedAt,
+      content_removed_at: contentRemoved ? deletedAt : null,
+    });
   }
 
   /**
-   * Retries file removal for soft-deleted rows and finally drops rows whose
-   * bytes are gone once they are older than the history retention window.
+   * Retries byte removal for every soft-deleted row whose bytes are not yet
+   * confirmed gone (including rows still referenced by historical tasks), then
+   * drops unreferenced metadata rows once they are older than the retention
+   * window.
    */
   async purgeDeleted(
     now: Date = this.now(),
   ): Promise<{ filesRemoved: number; rowsRemoved: number }> {
     const cutoff = retentionCutoff(now);
-    const rows = await this.db
+    let filesRemoved = 0;
+    let rowsRemoved = 0;
+    const pending = await this.db
       .selectFrom("inbox_files")
-      .select(["id", "stored_path", "deleted_at"])
+      .select(["id", "stored_path"])
       .where("deleted_at", "is not", null)
+      .where("content_removed_at", "is", null)
       .orderBy("deleted_at", "asc")
       .limit(RETENTION_BATCH_SIZE)
       .execute();
-    let filesRemoved = 0;
-    let rowsRemoved = 0;
-    for (const row of rows) {
+    for (const row of pending) {
       try {
         await fs.promises.rm(row.stored_path, { force: true });
-        filesRemoved += 1;
       } catch {
-        // The file may be locked by an active reader; keep the row for a later
-        // pass so we never delete the only record of a still-present file.
+        // The file may be locked by an active reader; retry on a later pass.
         continue;
       }
-      if (row.deleted_at && row.deleted_at < cutoff) {
-        const result = await this.db
-          .deleteFrom("inbox_files")
-          .where("id", "=", row.id)
-          .executeTakeFirst();
-        rowsRemoved += Number(result.numDeletedRows ?? 0);
-      }
+      filesRemoved += 1;
+      await this.db
+        .updateTable("inbox_files")
+        .set({ content_removed_at: nowIso(now) })
+        .where("id", "=", row.id)
+        .execute();
+    }
+    const expired = await this.db
+      .selectFrom("inbox_files")
+      .select("id")
+      .where("deleted_at", "is not", null)
+      .where("deleted_at", "<", cutoff)
+      .where("content_removed_at", "is not", null)
+      // Keep the metadata row while any historical task still refers to it;
+      // the GUI renders the original task input after the bytes are released.
+      .where((expression) =>
+        expression.not(
+          expression.exists(
+            expression
+              .selectFrom("task_attachments")
+              .select("task_attachments.task_id")
+              .whereRef("task_attachments.inbox_file_id", "=", "inbox_files.id"),
+          ),
+        ),
+      )
+      .orderBy("deleted_at", "asc")
+      .limit(RETENTION_BATCH_SIZE)
+      .execute();
+    for (const row of expired) {
+      const result = await this.db
+        .deleteFrom("inbox_files")
+        .where("id", "=", row.id)
+        .executeTakeFirst();
+      rowsRemoved += Number(result.numDeletedRows ?? 0);
     }
     return { filesRemoved, rowsRemoved };
   }

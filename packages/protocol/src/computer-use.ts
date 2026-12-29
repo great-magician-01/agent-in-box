@@ -199,9 +199,20 @@ export type CuaCompletionEvidence =
   | { type: "file"; path: string; sha256?: string; sizeBytes?: number }
   | { type: "process"; name: string };
 
+export interface CuaArtifactInput {
+  /** Absolute Guest path inside the project's allowed file-exchange roots. */
+  path: string;
+  sha256: string;
+  sizeBytes: number;
+  name?: string;
+  mediaType?: string;
+}
+
 export interface CuaCompleteRequest {
   summary: string;
   evidence: CuaCompletionEvidence[];
+  /** Files to pull to the host after independent evidence verification. */
+  artifacts?: CuaArtifactInput[];
   requestId?: string;
 }
 

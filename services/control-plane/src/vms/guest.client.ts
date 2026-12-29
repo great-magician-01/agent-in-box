@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
-import { lstat, readFile, stat, unlink } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { constants, createReadStream, createWriteStream } from "node:fs";
+import { lstat, open, readFile, rename, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
@@ -235,6 +235,155 @@ export class GuestClient {
     } catch {
       throw new PersistenceError("unavailable", "Guest Agent 返回了无效的 workspace 恢复结果");
     }
+  }
+
+  async uploadFile(
+    target: GuestTarget,
+    input: {
+      sourcePath: string;
+      guestPath: string;
+      sha256: string;
+      sizeBytes: number;
+      maxBytes?: number;
+    },
+  ): Promise<{ path: string; sizeBytes: number; sha256: string }> {
+    const maxBytes = input.maxBytes ?? 256 * 1024 * 1024;
+    const sha256 = input.sha256.toLowerCase();
+    if (
+      !/^[a-f0-9]{64}$/.test(sha256) ||
+      !Number.isSafeInteger(input.sizeBytes) ||
+      input.sizeBytes < 0 ||
+      input.sizeBytes > maxBytes
+    ) {
+      throw new PersistenceError("validation_failed", "任务附件大小或 SHA-256 无效");
+    }
+    const handle = await open(
+      input.sourcePath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+    ).catch((error: unknown) => {
+      throw new PersistenceError(
+        "validation_failed",
+        `任务附件无法安全打开：${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.size !== input.sizeBytes) {
+        throw new PersistenceError("validation_failed", "任务附件大小已变化或不是普通文件");
+      }
+      const query = new URLSearchParams({
+        path: input.guestPath,
+        sha256,
+        sizeBytes: String(input.sizeBytes),
+      });
+      const response = await this.sendRaw(
+        target,
+        "POST",
+        `/v1/files/upload?${query.toString()}`,
+        Readable.toWeb(handle.createReadStream()) as unknown as BodyInit,
+        {
+          "content-type": "application/octet-stream",
+          "content-length": String(input.sizeBytes),
+        },
+        15 * 60_000,
+      );
+      const result = JSON.parse(
+        Buffer.from(await readLimited(response, 1024 * 1024)).toString("utf8"),
+      ) as {
+        path?: unknown;
+        sizeBytes?: unknown;
+        sha256?: unknown;
+      };
+      if (
+        result.path !== input.guestPath ||
+        result.sizeBytes !== input.sizeBytes ||
+        result.sha256 !== sha256
+      ) {
+        throw new PersistenceError("unavailable", "Guest Agent 返回了不一致的附件校验结果");
+      }
+      return { path: result.path, sizeBytes: result.sizeBytes, sha256: result.sha256 };
+    } catch (error) {
+      if (error instanceof PersistenceError) throw error;
+      throw new PersistenceError(
+        "unavailable",
+        `上传任务附件失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+  }
+
+  async downloadFile(
+    target: GuestTarget,
+    input: {
+      guestPath: string;
+      destination: string;
+      sha256: string;
+      sizeBytes: number;
+      maxBytes: number;
+    },
+  ): Promise<{ sizeBytes: number; sha256: string }> {
+    const sha256 = input.sha256.toLowerCase();
+    if (
+      !/^[a-f0-9]{64}$/.test(sha256) ||
+      !Number.isSafeInteger(input.sizeBytes) ||
+      input.sizeBytes < 0 ||
+      input.sizeBytes > input.maxBytes
+    ) {
+      throw new PersistenceError("validation_failed", "产物大小或 SHA-256 无效");
+    }
+    const query = new URLSearchParams({
+      path: input.guestPath,
+      sha256,
+      sizeBytes: String(input.sizeBytes),
+    });
+    const response = await this.sendRaw(
+      target,
+      "GET",
+      `/v1/files/download?${query.toString()}`,
+      undefined,
+      undefined,
+      15 * 60_000,
+    );
+    const declared = Number(response.headers.get("content-length"));
+    if (declared !== input.sizeBytes || response.headers.get("x-agent-in-box-sha256") !== sha256) {
+      throw new PersistenceError("unavailable", "Guest Agent 返回的产物元数据不匹配");
+    }
+    if (!response.body) throw new PersistenceError("unavailable", "Guest Agent 未返回产物内容");
+    const temporary = `${input.destination}.download-${randomUUID()}.tmp`;
+    const hash = createHash("sha256");
+    let sizeBytes = 0;
+    const counter = new Transform({
+      transform(chunk: Buffer | Uint8Array, _encoding, callback) {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        sizeBytes += buffer.byteLength;
+        if (sizeBytes > input.maxBytes || sizeBytes > input.sizeBytes) {
+          callback(new PersistenceError("unavailable", "Guest 产物超过声明大小"));
+          return;
+        }
+        hash.update(buffer);
+        callback(null, chunk);
+      },
+    });
+    try {
+      await pipeline(
+        Readable.fromWeb(response.body as unknown as NodeReadableStream),
+        counter,
+        createWriteStream(temporary, { flags: "wx", mode: 0o600 }),
+      );
+      if (sizeBytes !== input.sizeBytes || hash.digest("hex") !== sha256) {
+        throw new PersistenceError("unavailable", "Guest 产物内容校验失败");
+      }
+      await rename(temporary, input.destination);
+    } catch (error) {
+      await unlink(temporary).catch(() => undefined);
+      if (error instanceof PersistenceError) throw error;
+      throw new PersistenceError(
+        "unavailable",
+        `下载 Guest 产物失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    return { sizeBytes, sha256 };
   }
 
   private async request<T>(target: GuestTarget, route: string, body?: unknown): Promise<T> {

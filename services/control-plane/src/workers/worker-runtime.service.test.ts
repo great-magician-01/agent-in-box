@@ -28,12 +28,14 @@ import { TaskService } from "../persistence/services/task-service";
 import { createTestContext, type TestContext } from "../persistence/testing/fixtures";
 import type { DatabaseService } from "../persistence/database.service";
 import type { SupervisorClient } from "../vms/supervisor.client";
+import type { TaskFileService } from "../tasks/task-file.service";
 import { WorkerRegistryService } from "./worker-registry.service";
 import { WorkerRuntimeService, type WorkerGuestConnection } from "./worker-runtime.service";
 
 class FakeConnection implements WorkerGuestConnection {
   readonly prompts: string[] = [];
   readonly promptImages: Array<WorkerInput["images"]> = [];
+  readonly promptAttachments: Array<WorkerInput["attachments"]> = [];
   readonly specs: WorkerSessionSpec[] = [];
   subscribedSessionId: string | null = null;
   abortCalls = 0;
@@ -91,6 +93,7 @@ class FakeConnection implements WorkerGuestConnection {
   async prompt(_sessionId: string, input: WorkerInput) {
     this.prompts.push(input.text);
     this.promptImages.push(input.images);
+    this.promptAttachments.push(input.attachments);
     this.turn = input.turn;
     this.hold = input.text.startsWith("[hold]");
     this.emit({ type: "text_delta", delta: "working" });
@@ -177,6 +180,7 @@ async function createHarness(
     ctx?: TestContext;
     lifecyclePolicy?: { autoArchiveEnabled: boolean; idleTimeoutMs: number };
     heartbeatIntervalMs?: number;
+    taskFiles?: TaskFileService;
   } = {},
 ): Promise<Harness> {
   const ctx = options.ctx ?? (await createTestContext());
@@ -289,6 +293,10 @@ async function createHarness(
       },
       resumeContextRoot: path.join(ctx.dir, "archives", "resume-contexts"),
     },
+    undefined,
+    undefined,
+    undefined,
+    options.taskFiles,
   );
   await service.onModuleInit();
   return {
@@ -327,6 +335,56 @@ afterEach(async () => {
 });
 
 describe("WorkerRuntimeService", () => {
+  it("stages task files before prompting with Guest paths and image attachments", async () => {
+    const stageAttachments = vi.fn(async (taskId: string) => ({
+      outputDirectory: `/home/worker/workspace/.agent-in-box/tasks/${taskId}/outputs`,
+      attachments: [
+        {
+          taskId,
+          inboxFileId: "inbox-image",
+          name: "input.png",
+          mediaType: "application/octet-stream",
+          sizeBytes: 4,
+          sha256: "a".repeat(64),
+          guestPath: `/home/worker/workspace/.agent-in-box/tasks/${taskId}/inputs/0.png`,
+          createdAt: new Date().toISOString(),
+        },
+        {
+          taskId,
+          inboxFileId: "oversized-image",
+          name: "large.png",
+          mediaType: "application/octet-stream",
+          sizeBytes: 20 * 1024 * 1024 + 1,
+          sha256: "b".repeat(64),
+          guestPath: `/home/worker/workspace/.agent-in-box/tasks/${taskId}/inputs/1.png`,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    }));
+    const harness = await createHarness({
+      taskFiles: { stageAttachments } as unknown as TaskFileService,
+    });
+    active = harness;
+    const created = await harness.service.create({
+      projectId: harness.ctx.projectId,
+      vmId: harness.ctx.vmId,
+    });
+    const prompted = await harness.service.prompt(created.worker.id, {
+      text: "Inspect the attachment",
+    });
+    await waitFor(() => harness.connection.prompts.length === 1, "attachment prompt");
+    expect(stageAttachments).toHaveBeenCalledWith(prompted.taskId);
+    expect(harness.connection.prompts[0]).toContain("input.png =>");
+    expect(harness.connection.prompts[0]).toContain("large.png =>");
+    expect(harness.connection.prompts[0]).toContain("/outputs");
+    expect(harness.connection.promptImages[0]).toBeUndefined();
+    // Images above Pi's 20 MiB limit stay regular Guest files instead of
+    // failing the Worker turn as image inputs.
+    expect(harness.connection.promptAttachments[0]).toEqual([
+      `/home/worker/workspace/.agent-in-box/tasks/${prompted.taskId}/inputs/0.png`,
+    ]);
+  });
+
   it("starts its tick timer lazily and skips database work when no Worker is attached", async () => {
     const harness = await createHarness();
     active = harness;

@@ -5,6 +5,7 @@ import { PersistenceModule } from "../persistence/persistence.module";
 import { SettingsModule } from "../settings/settings.module";
 import { VmModule } from "../vms/vm.module";
 import { PluginModule } from "../plugins/plugin.module";
+import { TaskFileModule } from "../tasks/task-file.module";
 import { WorkerController } from "./worker.controller";
 import { WorkerRegistryController } from "./worker-registry.controller";
 import { WorkerRegistryService } from "./worker-registry.service";
@@ -16,6 +17,7 @@ import { WorkerRuntimeService } from "./worker-runtime.service";
     VmModule,
     ModelsModule,
     ComputerUseModule,
+    TaskFileModule,
     SettingsModule,
     PluginModule,
   ],

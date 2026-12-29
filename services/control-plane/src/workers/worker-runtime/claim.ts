@@ -7,9 +7,12 @@ import { abortTurn, failWorker } from "./lifecycle";
 import { ensureUserMessage, markInputs } from "./messages";
 import { errorMessage, forEachWithConcurrency } from "./shared";
 import type { ActiveWorker, WorkerRuntimeContext } from "./types";
+import type { StagedTaskAttachments } from "../../tasks/task-file.service";
 
 /** Parallel Workers serviced per tick; a slow Guest RPC must not stall the rest. */
 const WORKER_TICK_CONCURRENCY = 8;
+/** Mirrors the Pi engine limit for Worker image inputs. */
+const MAX_WORKER_IMAGE_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 
 export function scheduleTick(ctx: WorkerRuntimeContext): void {
   if (ctx.state.stopped || ctx.state.active.size === 0) return;
@@ -318,8 +321,31 @@ async function claimAndRun(
       turnId,
       executionAttempt,
     });
+    const staged = ctx.taskFiles ? await ctx.taskFiles.stageAttachments(claimed.id) : null;
+    if (staged && staged.attachments.length > 0) {
+      await ctx.tasks.recordWorkerEvent(claimed.id, "task.attachments_staged", {
+        attachments: staged.attachments.map((file) => ({
+          inboxFileId: file.inboxFileId,
+          guestPath: file.guestPath,
+          sha256: file.sha256,
+          sizeBytes: file.sizeBytes,
+        })),
+      });
+    }
+    // Pi rejects image inputs above 20 MiB and would fail the whole turn.
+    // Larger image files are still staged as regular Guest files listed in
+    // the prompt; only images within the engine limit become image inputs.
+    const imageAttachments = (staged?.attachments ?? [])
+      .filter(
+        (file) =>
+          file.sizeBytes <= MAX_WORKER_IMAGE_ATTACHMENT_BYTES &&
+          /\.(?:png|jpe?g|webp)$/i.test(file.guestPath ?? ""),
+      )
+      .map((file) => file.guestPath)
+      .filter((value): value is string => value !== null);
     await active.connection.prompt(active.sessionId, {
-      text: await claimPrompt(ctx, claimed),
+      text: await claimPrompt(ctx, claimed, staged),
+      ...(imageAttachments.length > 0 ? { attachments: imageAttachments } : {}),
       turn: { turnId, taskId: claimed.id, executionAttempt },
     });
   } catch (error) {
@@ -370,7 +396,11 @@ async function listQueuedVmIds(
  * A task resumed after human verification starts a fresh Worker turn. Tell
  * the model to observe again instead of replaying pre-verification actions.
  */
-async function claimPrompt(ctx: WorkerRuntimeContext, task: TaskRecord): Promise<string> {
+async function claimPrompt(
+  ctx: WorkerRuntimeContext,
+  task: TaskRecord,
+  staged?: StagedTaskAttachments | null,
+): Promise<string> {
   const resolved = await ctx.db
     .selectFrom("task_events")
     .select("id")
@@ -379,14 +409,36 @@ async function claimPrompt(ctx: WorkerRuntimeContext, task: TaskRecord): Promise
     .orderBy("id", "desc")
     .limit(1)
     .executeTakeFirst();
-  if (!resolved) return task.objective;
-  return [
-    "[Host] 人工已完成此前的扫码/验证码处理，任务已恢复。",
-    "请先调用 vm_screenshot 重新观察当前 VM 屏幕，确认人工处理后的状态，再继续原任务。",
-    "不要重放人工处理前的桌面动作。",
+  let prompt = task.objective;
+  if (resolved) {
+    prompt = [
+      "[Host] 人工已完成此前的扫码/验证码处理，任务已恢复。",
+      "请先调用 vm_screenshot 重新观察当前 VM 屏幕，确认人工处理后的状态，再继续原任务。",
+      "不要重放人工处理前的桌面动作。",
+      "",
+      task.objective,
+    ].join("\n");
+  }
+  if (!staged) return prompt;
+  const lines = [
+    prompt,
     "",
-    task.objective,
-  ].join("\n");
+    "[Host] 任务文件已隔离在 Guest 任务目录中。",
+    `产物输出目录：${staged.outputDirectory}`,
+  ];
+  if (staged.attachments.length > 0) {
+    lines.push("输入附件（原始文件名 => Guest 本地路径）：");
+    for (const file of staged.attachments) {
+      lines.push(`- ${file.name} => ${file.guestPath ?? "上传失败"}`);
+    }
+    lines.push(
+      "请使用本地文件工具读取这些附件；不超过 20 MiB 的图片附件同时作为 Worker 图片输入传入，更大的图片请直接用本地文件工具读取。",
+    );
+  }
+  lines.push(
+    "需要回传的文件必须通过 vm_task_complete 的 artifacts 声明绝对路径、实际 SHA-256 和大小；不要声称宿主可直接访问 Guest 路径。",
+  );
+  return lines.join("\n");
 }
 
 export async function reconcileRestart(ctx: WorkerRuntimeContext): Promise<void> {

@@ -5,11 +5,13 @@ import type {
   CuaCompleteResult,
   CuaEvidenceResult,
   GuestVerifyCheck,
+  TaskArtifactInput,
   TaskTraceView,
 } from "@agent-in-box/protocol";
 import { toHumanVerificationRecord } from "../../persistence/mappers";
 import { PersistenceError } from "../../persistence/errors";
 import { nowIso } from "../../persistence/time";
+import type { StagedTaskArtifact } from "../../tasks/task-file.service";
 import type { GuestService } from "../../vms/guest.service";
 import {
   pathAllowed,
@@ -199,28 +201,70 @@ export async function complete(
       throw new PersistenceError("validation_failed", "完成证据未全部通过独立校验", { evidence });
     }
 
-    const current = await guards.requireBinding(deps, token, ["running"]);
-    await deps.tasks.complete(
-      current.task.id,
-      {
-        summary: input.summary,
-        result: {
-          evidence,
-          workerId: current.workerId,
-          executionAttempt: current.executionAttempt,
-          ...(requestId ? { requestId } : {}),
-          verifiedAt: nowIso(),
+    // Download first into private staging directories. Files only enter the
+    // final artifacts tree after the task binding was re-checked, and are
+    // removed again if completion is rejected, cancelled or otherwise fails.
+    const stagedArtifacts: StagedTaskArtifact[] = [];
+    let committed = false;
+    try {
+      for (const artifact of input.artifacts ?? []) {
+        if (
+          !policy.fileExchange.enabled ||
+          !pathAllowed(artifact.path, policy.fileExchange.allowedRoots)
+        ) {
+          throw new PersistenceError(
+            "validation_failed",
+            "产物不在项目允许的 Guest 文件交换目录内",
+          );
+        }
+        if (!deps.taskFiles) {
+          throw new PersistenceError("unavailable", "服务端未配置任务产物传输");
+        }
+        stagedArtifacts.push(
+          await deps.taskFiles.stageArtifact(
+            binding.task.id,
+            artifact,
+            policy.fileExchange.maxBytes,
+          ),
+        );
+      }
+
+      const current = await guards.requireBinding(deps, token, ["running"]);
+      const artifacts: TaskArtifactInput[] = [];
+      for (const staged of stagedArtifacts) {
+        artifacts.push(await staged.finalize());
+      }
+      await deps.tasks.complete(
+        current.task.id,
+        {
+          summary: input.summary,
+          artifacts,
+          result: {
+            evidence,
+            workerId: current.workerId,
+            executionAttempt: current.executionAttempt,
+            ...(requestId ? { requestId } : {}),
+            verifiedAt: nowIso(),
+          },
         },
-      },
-      { workerId: current.workerId, executionAttempt: current.executionAttempt },
-    );
-    await deps.tasks.recordWorkerEvent(binding.task.id, "worker.completion_verified", {
-      workerId: binding.workerId,
-      evidence,
-    });
-    await guards.finishExecution(deps, current.task.id, "completed", current.executionAttempt);
-    return { taskId: binding.task.id, completed: true, evidence };
+        { workerId: current.workerId, executionAttempt: current.executionAttempt },
+      );
+      committed = true;
+      await deps.tasks.recordWorkerEvent(binding.task.id, "worker.completion_verified", {
+        workerId: binding.workerId,
+        evidence,
+      });
+      await guards.finishExecution(deps, current.task.id, "completed", current.executionAttempt);
+      return { taskId: binding.task.id, completed: true, evidence };
+    } catch (error) {
+      if (!committed) await discardStagedArtifacts(stagedArtifacts);
+      throw error;
+    }
   });
+}
+
+async function discardStagedArtifacts(staged: readonly StagedTaskArtifact[]): Promise<void> {
+  await Promise.all(staged.map((item) => item.discard().catch(() => undefined)));
 }
 
 /**

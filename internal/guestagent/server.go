@@ -92,10 +92,13 @@ type ServerOptions struct {
 	// VerifyRoots bounds read-only completion evidence to explicit guest roots.
 	// When empty, file evidence is rejected rather than silently allowed.
 	VerifyRoots []string
-	// WorkspaceRoots bounds project workspace archive/restore operations.
+	// WorkspaceRoots bounds project workspace archive/restore and file transfer operations.
 	WorkspaceRoots []string
 	// MaxWorkspaceArchiveBytes caps both uploaded and downloaded workspace archives.
 	MaxWorkspaceArchiveBytes int64
+	// MaxFileTransferBytes caps each single-file upload and download. Values <= 0
+	// use the 256 MiB default.
+	MaxFileTransferBytes int64
 	// AllowedClientCIDRs restricts which peers may call the authenticated API.
 	// QEMU's user-mode NAT forwards host connections to the guest from the
 	// gateway address 10.0.2.2, so configuring that /32 prevents a process
@@ -121,6 +124,7 @@ type Server struct {
 	verifyRoots              []string
 	workspaceRoots           []string
 	maxWorkspaceArchiveBytes int64
+	maxFileTransferBytes     int64
 	workspaceArchiveSem      chan struct{}
 	allowedClientNets        []*net.IPNet
 	configurationError       error
@@ -166,6 +170,10 @@ func NewServerWithOptions(options ServerOptions) *Server {
 	if maxWorkspaceArchiveBytes <= 0 || maxWorkspaceArchiveBytes > defaultMaxWorkspaceArchiveBytes {
 		maxWorkspaceArchiveBytes = defaultMaxWorkspaceArchiveBytes
 	}
+	maxFileTransferBytes := options.MaxFileTransferBytes
+	if maxFileTransferBytes <= 0 {
+		maxFileTransferBytes = defaultMaxFileTransferBytes
+	}
 	allowedNets, allowedNetError := parseClientCIDRs(options.AllowedClientCIDRs)
 	return &Server{
 		token:                    options.Token,
@@ -182,6 +190,7 @@ func NewServerWithOptions(options ServerOptions) *Server {
 		verifyRoots:              normalizeVerifyRoots(options.VerifyRoots),
 		workspaceRoots:           normalizeVerifyRoots(options.WorkspaceRoots),
 		maxWorkspaceArchiveBytes: maxWorkspaceArchiveBytes,
+		maxFileTransferBytes:     maxFileTransferBytes,
 		workspaceArchiveSem:      make(chan struct{}, 1),
 		allowedClientNets:        allowedNets,
 		configurationError:       allowedNetError,
@@ -237,6 +246,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/update", s.update)
 	mux.HandleFunc("GET /v1/workspace/archive", s.archiveWorkspace)
 	mux.HandleFunc("POST /v1/workspace/restore", s.restoreWorkspace)
+	mux.HandleFunc("POST /v1/files/upload", s.uploadFile)
+	mux.HandleFunc("GET /v1/files/download", s.downloadFile)
 	return s.authenticate(mux)
 }
 
@@ -314,6 +325,7 @@ func (s *Server) capabilities(w http.ResponseWriter, r *http.Request) {
 		ProtocolVersion: protocolVersion,
 		AgentVersion:    s.agentVersion,
 		Platform:        runtime.GOOS,
+		FileTransfer:    true,
 	}
 	if s.desktop != nil {
 		info, err := s.desktop.Info(r.Context())

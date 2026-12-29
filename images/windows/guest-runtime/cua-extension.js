@@ -306,6 +306,20 @@ export default function registerComputerUse(pi) {
         }),
         { minItems: 1, maxItems: 8 },
       ),
+      artifacts: Type.Optional(
+        Type.Array(
+          Type.Object({
+            path: Type.String({
+              description: "absolute guest path of a file to return to the host",
+            }),
+            sha256: Type.String({ description: "actual SHA-256 of the complete file" }),
+            sizeBytes: Type.Number({ description: "actual file size in bytes" }),
+            name: Type.Optional(Type.String({ description: "download file name" })),
+            mediaType: Type.Optional(Type.String()),
+          }),
+          { maxItems: 8 },
+        ),
+      ),
     }),
     async execute(id, params, signal) {
       const result = await broker(
@@ -313,6 +327,7 @@ export default function registerComputerUse(pi) {
         {
           summary: params.summary,
           evidence: params.evidence,
+          ...(params.artifacts ? { artifacts: params.artifacts } : {}),
           requestId: `tool-${createHash("sha256")
             .update(String(id ?? ""))
             .digest("hex")}`,

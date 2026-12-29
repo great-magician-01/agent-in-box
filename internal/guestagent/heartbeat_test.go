@@ -104,6 +104,9 @@ func TestHeartbeatAndVersionHandshake(t *testing.T) {
 	if capabilities.AgentVersion != "1.2.3-build.7" || capabilities.ProtocolVersion != protocolVersion {
 		t.Fatalf("capabilities must expose the explicit build version: %+v", capabilities)
 	}
+	if !capabilities.FileTransfer {
+		t.Fatalf("capabilities must advertise file transfer support: %+v", capabilities)
+	}
 }
 
 func TestHeartbeatDegradesWithoutDesktop(t *testing.T) {

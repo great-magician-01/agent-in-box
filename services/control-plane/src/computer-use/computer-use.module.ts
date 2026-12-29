@@ -2,6 +2,7 @@ import { Module } from "@nestjs/common";
 import { PersistenceModule } from "../persistence/persistence.module";
 import { SettingsModule } from "../settings/settings.module";
 import { VmModule } from "../vms/vm.module";
+import { TaskFileModule } from "../tasks/task-file.module";
 import { ApprovalService } from "./approval.service";
 import { CuaBrokerService } from "./cua-broker.service";
 import {
@@ -16,7 +17,7 @@ import { CuaRetentionService } from "./cua-retention.service";
 import { CuaTokenService } from "./cua-token.service";
 
 @Module({
-  imports: [PersistenceModule, SettingsModule, VmModule],
+  imports: [PersistenceModule, SettingsModule, VmModule, TaskFileModule],
   controllers: [
     CuaTaskController,
     CuaApprovalController,

@@ -33,6 +33,7 @@ import type { GuestService } from "../../vms/guest.service";
 import type { PluginService } from "../../plugins/plugin.service";
 import type { PluginDevelopmentService } from "../../plugins/plugin-development.service";
 import type { PeriodicTask } from "../../runtime/periodic-task";
+import type { TaskFileService } from "../../tasks/task-file.service";
 import type { WorkerRegistryService } from "../worker-registry.service";
 
 export const WORKER_RUNTIME_OPTIONS = Symbol("AGENT_IN_BOX_WORKER_RUNTIME_OPTIONS");
@@ -156,6 +157,7 @@ export interface WorkerRuntimeContext {
   plugins?: PluginService | undefined;
   development?: PluginDevelopmentService | undefined;
   conversations?: ConversationRepository | undefined;
+  taskFiles?: TaskFileService | undefined;
   connectorFactory: (target: WorkerGuestTarget) => WorkerGuestConnection;
   /** Reconcile task; started lazily only while at least one Worker is attached. */
   tickTask: PeriodicTask;

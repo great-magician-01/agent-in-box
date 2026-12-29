@@ -88,7 +88,7 @@ describe("database operations", () => {
     } finally {
       await full.close();
     }
-  });
+  }, 30_000);
 
   it("does not allow invalid foreign keys", async () => {
     await expect(

@@ -102,6 +102,57 @@ export class GuestService {
     );
   }
 
+  async uploadFile(
+    id: string,
+    input: {
+      sourcePath: string;
+      guestPath: string;
+      sha256: string;
+      sizeBytes: number;
+      maxBytes?: number;
+    },
+  ): Promise<{ path: string; sizeBytes: number; sha256: string }> {
+    const target = await this.target(id);
+    await this.requireFileTransfer(target);
+    return this.guest.uploadFile(target, input);
+  }
+
+  async downloadFile(
+    id: string,
+    input: {
+      guestPath: string;
+      destination: string;
+      sha256: string;
+      sizeBytes: number;
+      maxBytes: number;
+    },
+  ): Promise<{ sizeBytes: number; sha256: string }> {
+    const target = await this.target(id);
+    await this.requireFileTransfer(target);
+    return this.guest.downloadFile(target, input);
+  }
+
+  /**
+   * Task file exchange was added without changing the 0.1.0 wire protocol.
+   * Old Guest Agents answer /v1/files/* with 404, so check the capability bit
+   * first and fail with an actionable upgrade message instead of a bare HTTP
+   * error that would only surface as an opaque Worker failure.
+   */
+  private async requireFileTransfer(target: GuestTarget): Promise<void> {
+    let capabilities: GuestAgentCapabilities;
+    try {
+      capabilities = await this.guest.capabilities(target);
+    } catch (error) {
+      if (error instanceof PersistenceError && /HTTP 404\b/.test(error.message)) {
+        throw fileTransferUnsupportedError();
+      }
+      throw error;
+    }
+    if (capabilities?.fileTransfer !== true) {
+      throw fileTransferUnsupportedError();
+    }
+  }
+
   private async target(id: string): Promise<GuestTarget> {
     const vm = await this.vms.getRecord(id);
     const runtime = await this.supervisor.get(id);
@@ -110,4 +161,11 @@ export class GuestService {
     }
     return { hostPort: runtime.guestHostPort, storageRoot: vm.storageRoot };
   }
+}
+
+function fileTransferUnsupportedError(): PersistenceError {
+  return new PersistenceError(
+    "unavailable",
+    "Guest Agent 版本过旧，不支持任务文件交换（缺少文件传输能力）；请升级该 VM 的 Guest Agent 或重建使用新版 Guest Agent 的 VM 镜像后重试",
+  );
 }

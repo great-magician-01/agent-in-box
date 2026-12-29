@@ -1,9 +1,9 @@
-import { useState } from "react";
-import type { ProjectDetail, TaskBoardItem } from "@agent-in-box/protocol";
+import { useEffect, useState } from "react";
+import type { InboxFileRecord, ProjectDetail, TaskBoardItem } from "@agent-in-box/protocol";
 import { api } from "../api";
 import type { ToastApi } from "../ui";
 import { useModalFocus } from "../useModalFocus";
-import { userFacingError } from "../errorMessage";
+import { apiErrorMessage, userFacingError } from "../errorMessage";
 
 interface UseTaskBoardActionsInput {
   selectedProject: ProjectDetail | null;
@@ -29,9 +29,28 @@ export function useTaskBoardActions({
   const [conversationId, setConversationId] = useState("");
   const [priority, setPriority] = useState(0);
   const [dependencyId, setDependencyId] = useState("");
+  const [inboxFiles, setInboxFiles] = useState<InboxFileRecord[]>([]);
+  const [attachmentIds, setAttachmentIds] = useState<string[]>([]);
   const [cancelTarget, setCancelTarget] = useState<TaskBoardItem | null>(null);
   const [rejectTarget, setRejectTarget] = useState<{ id: string; summary: string } | null>(null);
   const createPanelRef = useModalFocus<HTMLFormElement>(createOpen, closeCreate);
+
+  useEffect(() => {
+    const projectId = selectedProject?.project.id;
+    if (!createOpen || !projectId) return;
+    let active = true;
+    void api
+      .inbox(projectId)
+      .then((result) => {
+        if (active) setInboxFiles(result.items);
+      })
+      .catch((cause: unknown) => {
+        if (active) setError(apiErrorMessage(cause, "加载可附加文件失败"));
+      });
+    return () => {
+      active = false;
+    };
+  }, [createOpen, selectedProject?.project.id]);
 
   const primaryBinding =
     selectedProject?.bindings.find((item) => item.binding.isPrimary) ??
@@ -75,6 +94,7 @@ export function useTaskBoardActions({
           objective,
           priority,
           ...(dependencyId ? { dependsOn: [dependencyId] } : {}),
+          ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
         },
         crypto.randomUUID(),
       ),
@@ -82,9 +102,31 @@ export function useTaskBoardActions({
     if (result) {
       setObjective("");
       setDependencyId("");
+      setAttachmentIds([]);
       setCreateOpen(false);
       toast.success("任务已创建并入队");
       onSelectTask(result.task.id);
+    }
+  }
+
+  async function uploadTaskAttachments(event: React.ChangeEvent<HTMLInputElement>): Promise<void> {
+    const files = [...(event.target.files ?? [])];
+    event.target.value = "";
+    if (!selectedProject || files.length === 0) return;
+    if (files.length + attachmentIds.length > 8) {
+      setError("每个任务最多附加 8 个文件");
+      return;
+    }
+    const uploaded = await run(async () => {
+      const result: InboxFileRecord[] = [];
+      for (const file of files) {
+        result.push(await api.uploadInboxFile(file, selectedProject.project.id));
+      }
+      return result;
+    }, "文件已上传并附加到任务");
+    if (uploaded) {
+      setInboxFiles((current) => [...uploaded, ...current]);
+      setAttachmentIds((current) => [...current, ...uploaded.map((file) => file.id)]);
     }
   }
 
@@ -105,6 +147,7 @@ export function useTaskBoardActions({
 
   function closeCreate(): void {
     setCreateOpen(false);
+    setAttachmentIds([]);
     setError(null);
   }
 
@@ -119,6 +162,7 @@ export function useTaskBoardActions({
     setVmId("");
     setConversationId("");
     setDependencyId("");
+    setAttachmentIds([]);
     onSelectProject(projectId);
   }
 
@@ -137,6 +181,10 @@ export function useTaskBoardActions({
     setPriority,
     dependencyId,
     setDependencyId,
+    inboxFiles,
+    attachmentIds,
+    setAttachmentIds,
+    uploadTaskAttachments,
     cancelTarget,
     setCancelTarget,
     rejectTarget,

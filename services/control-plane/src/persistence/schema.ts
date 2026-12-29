@@ -137,6 +137,14 @@ export interface TaskDependenciesTable {
   created_at: string;
 }
 
+export interface TaskAttachmentsTable {
+  task_id: string;
+  inbox_file_id: string;
+  position: number;
+  guest_path: string | null;
+  created_at: string;
+}
+
 export interface TaskArtifactsTable {
   id: string;
   project_id: string;
@@ -598,9 +606,16 @@ export interface BotOutboundTable {
   ref_id: string | null;
   dedupe_key: string;
   reply_to_message_id: string | null;
+  attachments_json: string;
+  /** Reserved first passive-reply sequence for QQ groups of text + attachments. */
+  reply_msg_seq: number | null;
   identity_id: string | null;
   chat_id: string | null;
   authorization_mode: string;
+  /** 1 once the platform confirmed the text stage; retries skip it. */
+  text_sent: number;
+  /** Leading attachments already confirmed by the platform; retries resume here. */
+  attachments_sent: number;
   state: string;
   attempts: number;
   next_attempt_at: string;
@@ -703,6 +718,8 @@ export interface InboxFilesTable {
   project_id: string | null;
   created_at: string;
   deleted_at: string | null;
+  /** Set once the stored bytes are confirmed removed; retried by purgeDeleted(). */
+  content_removed_at: string | null;
 }
 
 export interface BootstrapStatesTable {
@@ -785,6 +802,7 @@ export interface DatabaseSchema {
   tasks: TasksTable;
   task_events: TaskEventsTable;
   task_dependencies: TaskDependenciesTable;
+  task_attachments: TaskAttachmentsTable;
   task_artifacts: TaskArtifactsTable;
   project_activities: ProjectActivitiesTable;
   outbox: OutboxTable;

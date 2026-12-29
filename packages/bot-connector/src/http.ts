@@ -6,9 +6,13 @@ export interface HttpRequest {
   url: string;
   method: HttpMethod;
   headers?: Readonly<Record<string, string>>;
-  body?: string;
+  body?: string | Uint8Array;
   signal?: AbortSignal;
+  /** Per-request timeout; defaults to 20 seconds. Large uploads pass a longer budget. */
+  timeoutMs?: number;
 }
+
+export const DEFAULT_BOT_HTTP_TIMEOUT_MS = 20_000;
 
 export interface HttpResponse {
   status: number;
@@ -25,14 +29,23 @@ export const fetchHttpClient: HttpClient = async (request) => {
     // to another host.
     redirect: "error",
     signal: request.signal
-      ? AbortSignal.any([request.signal, AbortSignal.timeout(20_000)])
-      : AbortSignal.timeout(20_000),
+      ? AbortSignal.any([
+          request.signal,
+          AbortSignal.timeout(request.timeoutMs ?? DEFAULT_BOT_HTTP_TIMEOUT_MS),
+        ])
+      : AbortSignal.timeout(request.timeoutMs ?? DEFAULT_BOT_HTTP_TIMEOUT_MS),
   };
   if (request.headers) {
     init.headers = request.headers;
   }
   if (request.body !== undefined) {
-    init.body = request.body;
+    if (typeof request.body === "string") {
+      init.body = request.body;
+    } else {
+      const copy = new ArrayBuffer(request.body.byteLength);
+      new Uint8Array(copy).set(request.body);
+      init.body = copy;
+    }
   }
   const response = await fetch(request.url, init);
   return { status: response.status, body: await readTextLimited(response, 2 * 1024 * 1024) };

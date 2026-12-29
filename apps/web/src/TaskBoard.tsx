@@ -98,6 +98,10 @@ export function TaskBoard({
     setPriority,
     dependencyId,
     setDependencyId,
+    inboxFiles,
+    attachmentIds,
+    setAttachmentIds,
+    uploadTaskAttachments,
     cancelTarget,
     setCancelTarget,
     rejectTarget,
@@ -670,6 +674,8 @@ export function TaskBoard({
           objective={objective}
           priority={priority}
           dependencyId={dependencyId}
+          inboxFiles={inboxFiles}
+          attachmentIds={attachmentIds}
           error={error}
           busy={busy}
           canCreate={canCreate}
@@ -679,6 +685,8 @@ export function TaskBoard({
           setObjective={setObjective}
           setPriority={setPriority}
           setDependencyId={setDependencyId}
+          setAttachmentIds={setAttachmentIds}
+          uploadTaskAttachments={uploadTaskAttachments}
           changeCreateProject={changeCreateProject}
           closeCreate={closeCreate}
           createTask={createTask}

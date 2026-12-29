@@ -36,6 +36,7 @@ import { CuaTokenService } from "../computer-use/cua-token.service";
 import { LeaseRepository } from "../persistence/repositories/lease-repository";
 import { LeaseService } from "../persistence/services/lease-service";
 import { TaskService } from "../persistence/services/task-service";
+import { TaskFileService } from "../tasks/task-file.service";
 import { SettingsService } from "../settings/settings.service";
 import { SupervisorClient } from "../vms/supervisor.client";
 import { GuestService } from "../vms/guest.service";
@@ -115,6 +116,7 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     @Optional()
     @Inject(ConversationRepository)
     conversations?: ConversationRepository,
+    @Optional() taskFiles?: TaskFileService,
   ) {
     const tickIntervalMs = Math.max(250, options.tickIntervalMs ?? 750);
     const heartbeatIntervalMs = Math.max(1000, options.heartbeatIntervalMs ?? 10_000);
@@ -182,6 +184,7 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
       plugins,
       development,
       conversations,
+      taskFiles,
       connectorFactory: createConnectionFactory(options),
       tickTask: this.tickTask,
       tickIntervalMs,

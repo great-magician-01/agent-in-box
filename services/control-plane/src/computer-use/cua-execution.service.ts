@@ -13,6 +13,7 @@ import { LeaseRepository } from "../persistence/repositories/lease-repository";
 import { TaskService } from "../persistence/services/task-service";
 import { KYSELY } from "../persistence/tokens";
 import { GuestService } from "../vms/guest.service";
+import { TaskFileService } from "../tasks/task-file.service";
 import { ApprovalService } from "./approval.service";
 import * as actOps from "./cua-execution/act";
 import * as completeOps from "./cua-execution/complete";
@@ -66,6 +67,7 @@ export class CuaExecutionService {
     private readonly policies: CuaPolicyService,
     private readonly approvals: ApprovalService,
     @Optional() @Inject(CUA_EXECUTION_OPTIONS) options: CuaExecutionOptions = {},
+    @Optional() private readonly taskFiles?: TaskFileService,
   ) {
     this.now = options.now ?? (() => new Date());
     // Base64 strings live on the heap. Entry count alone allowed 16 maximum-size
@@ -81,6 +83,7 @@ export class CuaExecutionService {
       approvals: this.approvals,
       now: this.now,
       logger: this.logger,
+      taskFiles: this.taskFiles,
       screenshots: this.screenshots,
       taskLocks: this.taskLocks,
       screenshotCache: this.screenshotCache,

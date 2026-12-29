@@ -1,5 +1,5 @@
-import type { ProjectDetail, TaskBoardSnapshot } from "@agent-in-box/protocol";
-import { TASK_STATUS_LABELS, VM_POWER_STATE_LABELS } from "../format";
+import type { InboxFileRecord, ProjectDetail, TaskBoardSnapshot } from "@agent-in-box/protocol";
+import { formatBytes, TASK_STATUS_LABELS, VM_POWER_STATE_LABELS } from "../format";
 import { Select } from "../Select";
 import { ErrorState } from "../ui";
 
@@ -11,6 +11,8 @@ export function TaskCreateDialog({
   objective,
   priority,
   dependencyId,
+  inboxFiles,
+  attachmentIds,
   error,
   busy,
   canCreate,
@@ -20,6 +22,8 @@ export function TaskCreateDialog({
   setObjective,
   setPriority,
   setDependencyId,
+  setAttachmentIds,
+  uploadTaskAttachments,
   changeCreateProject,
   closeCreate,
   createTask,
@@ -31,6 +35,8 @@ export function TaskCreateDialog({
   objective: string;
   priority: number;
   dependencyId: string;
+  inboxFiles: InboxFileRecord[];
+  attachmentIds: string[];
   error: string | null;
   busy: boolean;
   canCreate: boolean;
@@ -40,6 +46,8 @@ export function TaskCreateDialog({
   setObjective(value: string): void;
   setPriority(value: number): void;
   setDependencyId(value: string): void;
+  setAttachmentIds: React.Dispatch<React.SetStateAction<string[]>>;
+  uploadTaskAttachments(event: React.ChangeEvent<HTMLInputElement>): Promise<void>;
   changeCreateProject(projectId: string): void;
   closeCreate(): void;
   createTask(event: React.FormEvent): Promise<void>;
@@ -125,6 +133,45 @@ export function TaskCreateDialog({
               onChange={(event) => setObjective(event.target.value)}
             />
           </label>
+          <div className="field">
+            <span>任务附件（最多 8 个）</span>
+            <input
+              type="file"
+              multiple
+              disabled={busy || attachmentIds.length >= 8}
+              onChange={(event) => void uploadTaskAttachments(event)}
+            />
+            {inboxFiles.length > 0 ? (
+              <div className="task-attachment-options">
+                {inboxFiles.map((file) => {
+                  const checked = attachmentIds.includes(file.id);
+                  return (
+                    <label key={file.id}>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={busy || (!checked && attachmentIds.length >= 8)}
+                        onChange={() =>
+                          setAttachmentIds((current) =>
+                            checked
+                              ? current.filter((id) => id !== file.id)
+                              : [...current, file.id],
+                          )
+                        }
+                      />
+                      <span>{file.originalName}</span>
+                      <small>{formatBytes(file.sizeBytes)}</small>
+                    </label>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="field-help">可从项目文件投递区上传，或在这里直接选择本地文件。</p>
+            )}
+            <p className="field-help">
+              已选择 {attachmentIds.length} 个；文件只会在任务认领后传入该任务的 Guest 输入目录。
+            </p>
+          </div>
           <div className="cols-2">
             <label className="field">
               <span>优先级（-100～100）</span>

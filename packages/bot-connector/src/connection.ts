@@ -19,6 +19,7 @@ import {
   type BotPlatform,
   type InboundBotMessage,
   type OutboundBotMessage,
+  type OutboundSendOptions,
 } from "./contracts";
 import {
   InboundPipeline,
@@ -90,7 +91,11 @@ export interface BotProtocol {
   /** Bootstrap (endpoint/token exchange) followed by a WebSocket URL. */
   resolveConnection(signal: AbortSignal): Promise<ResolvedBotConnection>;
   createSession(context: ProtocolContext, connection: ResolvedBotConnection): BotProtocolSession;
-  sendMessage?(message: OutboundBotMessage, transport: ProtocolSendTransport): Promise<void>;
+  sendMessage?(
+    message: OutboundBotMessage,
+    transport: ProtocolSendTransport,
+    options?: OutboundSendOptions,
+  ): Promise<void>;
   /** Platforms whose close codes mean "do not retry" (bad token/intents/shard). */
   isTerminalClose?(code: number): boolean;
   /** Minimum delay for specific close codes, e.g. QQ 4008 rate limiting. */
@@ -273,7 +278,7 @@ export class ManagedBotConnection implements BotConnector {
     this.logger.info("bot connector disconnected", { platform: this.platform });
   }
 
-  async send(message: OutboundBotMessage): Promise<void> {
+  async send(message: OutboundBotMessage, options?: OutboundSendOptions): Promise<void> {
     if (message.platform !== this.platform) {
       throw new Error(
         `message platform ${message.platform} does not match connector platform ${this.platform}`,
@@ -282,10 +287,14 @@ export class ManagedBotConnection implements BotConnector {
     if (!this.protocol.sendMessage) {
       throw new Error(`${this.platform} adapter does not support outbound messages`);
     }
-    await this.protocol.sendMessage(message, {
-      sendRaw: (data) => this.sendRaw(data),
-      ready: this.state === "connected",
-    });
+    await this.protocol.sendMessage(
+      message,
+      {
+        sendRaw: (data) => this.sendRaw(data),
+        ready: this.state === "connected",
+      },
+      options,
+    );
   }
 
   onMessage(listener: (message: InboundBotMessage) => void): () => void {

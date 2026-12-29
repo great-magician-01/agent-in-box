@@ -45,3 +45,19 @@ func applyWorkspaceOwner(root *os.Root, owner workspaceOwner) error {
 		return root.Chown(name, owner.uid, owner.gid)
 	})
 }
+
+// applyWorkspaceRootOwner transfers a directory opened as an os.Root to the
+// workspace owner without resolving a pathname outside that pinned directory.
+func applyWorkspaceRootOwner(root *os.Root, owner workspaceOwner) error {
+	if !owner.valid {
+		return nil
+	}
+	return root.Chown(".", owner.uid, owner.gid)
+}
+
+func chownWorkspaceEntry(root *os.Root, name string, owner workspaceOwner) error {
+	if !owner.valid {
+		return nil
+	}
+	return root.Chown(name, owner.uid, owner.gid)
+}

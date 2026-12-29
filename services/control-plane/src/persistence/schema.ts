@@ -607,6 +607,8 @@ export interface BotOutboundTable {
   dedupe_key: string;
   reply_to_message_id: string | null;
   attachments_json: string;
+  /** Reserved first passive-reply sequence for QQ groups of text + attachments. */
+  reply_msg_seq: number | null;
   identity_id: string | null;
   chat_id: string | null;
   authorization_mode: string;

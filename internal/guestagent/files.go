@@ -93,7 +93,7 @@ func (s *Server) resolveFileTransferPath(raw string) (fileTransferTarget, error)
 // openFileTransferParent pins every directory in the parent chain. Lstat plus
 // SameFile rejects symlink components and detects replacement between checking
 // and opening; os.Root also prevents a racing symlink from escaping the root.
-func openFileTransferParent(root *os.Root, directory string, create bool) (*os.Root, error) {
+func openFileTransferParent(root *os.Root, directory string, create bool, owner workspaceOwner) (*os.Root, error) {
 	current, err := root.OpenRoot(".")
 	if err != nil {
 		return nil, err
@@ -107,11 +107,13 @@ func openFileTransferParent(root *os.Root, directory string, create bool) (*os.R
 			return nil, errUnsafeFileTransfer
 		}
 		info, err := current.Lstat(component)
+		created := false
 		if create && errors.Is(err, os.ErrNotExist) {
 			if mkdirErr := current.Mkdir(component, 0o700); mkdirErr != nil && !errors.Is(mkdirErr, os.ErrExist) {
 				_ = current.Close()
 				return nil, mkdirErr
 			}
+			created = true
 			info, err = current.Lstat(component)
 		}
 		if err != nil {
@@ -138,13 +140,20 @@ func openFileTransferParent(root *os.Root, directory string, create bool) (*os.R
 			_ = current.Close()
 			return nil, errUnsafeFileTransfer
 		}
+		if created {
+			if err := applyWorkspaceRootOwner(next, owner); err != nil {
+				_ = next.Close()
+				_ = current.Close()
+				return nil, err
+			}
+		}
 		_ = current.Close()
 		current = next
 	}
 	return current, nil
 }
 
-func createFileTransferTemp(parent *os.Root) (*os.File, string, error) {
+func createFileTransferTemp(parent *os.Root, owner workspaceOwner) (*os.File, string, error) {
 	for attempt := 0; attempt < 100; attempt++ {
 		suffix, err := randomSuffix()
 		if err != nil {
@@ -156,6 +165,11 @@ func createFileTransferTemp(parent *os.Root) (*os.File, string, error) {
 			continue
 		}
 		if err != nil {
+			return nil, "", err
+		}
+		if err := chownWorkspaceEntry(parent, name, owner); err != nil {
+			_ = file.Close()
+			_ = parent.Remove(name)
 			return nil, "", err
 		}
 		return file, name, nil
@@ -185,7 +199,12 @@ func (s *Server) uploadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer root.Close()
-	parent, err := openFileTransferParent(root, filepath.Dir(request.target.relative), true)
+	owner, err := workspaceOwnerAt(request.target.root)
+	if err != nil {
+		writeActionError(w, http.StatusInternalServerError, "", "unavailable", "could not inspect the workspace owner")
+		return
+	}
+	parent, err := openFileTransferParent(root, filepath.Dir(request.target.relative), true, owner)
 	if err != nil {
 		writeFileTransferParentError(w, err, false)
 		return
@@ -203,7 +222,7 @@ func (s *Server) uploadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	temp, tempName, err := createFileTransferTemp(parent)
+	temp, tempName, err := createFileTransferTemp(parent, owner)
 	if err != nil {
 		writeActionError(w, http.StatusInternalServerError, "", "unavailable", "could not stage upload")
 		return
@@ -277,7 +296,7 @@ func (s *Server) downloadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer root.Close()
-	parent, err := openFileTransferParent(root, filepath.Dir(request.target.relative), false)
+	parent, err := openFileTransferParent(root, filepath.Dir(request.target.relative), false, workspaceOwner{})
 	if err != nil {
 		writeFileTransferParentError(w, err, true)
 		return

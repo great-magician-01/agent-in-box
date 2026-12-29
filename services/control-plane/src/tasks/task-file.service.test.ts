@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { IdempotencyConflictError } from "../persistence/errors";
 import { CatalogRepository } from "../persistence/repositories/catalog-repository";
@@ -9,6 +10,7 @@ import { OutboxRepository } from "../persistence/repositories/outbox-repository"
 import { TaskRepository } from "../persistence/repositories/task-repository";
 import { TaskService, type CreateTaskInput } from "../persistence/services/task-service";
 import { createTestContext, type TestContext } from "../persistence/testing/fixtures";
+import { InboxService } from "../inbox/inbox.service";
 import type { DatabaseService } from "../persistence/database.service";
 import type { GuestService } from "../vms/guest.service";
 import { artifactPath, TaskFileService } from "./task-file.service";
@@ -79,6 +81,21 @@ function fileService(guest: GuestService): TaskFileService {
     layout: { inbox: inboxRoot, artifacts: artifactRoot },
   } as DatabaseService;
   return new TaskFileService(ctx.app.db, guest, database);
+}
+
+function inboxService(totalBytes = 1024): InboxService {
+  const database = { layout: { inbox: inboxRoot } } as DatabaseService;
+  return new InboxService(ctx.app.db, database, { maxBytes: totalBytes, totalBytes });
+}
+
+async function uploadInbox(inbox: InboxService, name: string, content: string) {
+  return inbox.upload({
+    fileName: name,
+    contentType: "text/plain",
+    projectId: ctx.projectId,
+    stream: Readable.from([Buffer.from(content)]),
+    declaredBytes: Buffer.byteLength(content),
+  });
 }
 
 describe("task attachments", () => {
@@ -188,6 +205,78 @@ describe("task attachments", () => {
       `C:\\Users\\aib\\workspace\\.agent-in-box\\tasks\\${task.id}\\inputs\\${file.id}`,
     );
   });
+});
+
+describe("task attachment release", () => {
+  it("blocks deletion while a task may still run, then releases failed retryable inputs", async () => {
+    const inbox = inboxService(64);
+    const file = await uploadInbox(inbox, "a.txt", "x".repeat(64));
+    const { task } = await tasks.create({
+      ...taskInput(),
+      attachmentIds: [file.id],
+    });
+
+    await expect(inbox.remove(file.id)).rejects.toMatchObject({ code: "conflict" });
+    await ctx.app.db
+      .updateTable("tasks")
+      .set({ status: "failed" })
+      .where("id", "=", task.id)
+      .execute();
+    const storedPath = path.join(inboxRoot, `${file.id}-a.txt`);
+    await expect(readFile(storedPath)).resolves.toEqual(Buffer.from("x".repeat(64)));
+    await inbox.remove(file.id);
+    await expect(readFile(storedPath)).rejects.toMatchObject({ code: "ENOENT" });
+
+    // The historical attachment row survives for task detail, and a retry
+    // cannot silently run without the deleted input.
+    expect((await tasks.detail(task.id)).attachments[0]?.inboxFileId).toBe(file.id);
+    await expect(tasks.retry(task.id)).rejects.toMatchObject({
+      code: "conflict",
+      message: expect.stringContaining("附件已删除"),
+    });
+    await ctx.app.db
+      .updateTable("tasks")
+      .set({ status: "blocked" })
+      .where("id", "=", task.id)
+      .execute();
+    await expect(tasks.requeue(task.id)).rejects.toMatchObject({
+      code: "conflict",
+      message: expect.stringContaining("附件已删除"),
+    });
+
+    // Deleting the input releases Inbox quota for another upload.
+    const next = await uploadInbox(inbox, "b.txt", "y".repeat(64));
+    expect(next.sizeBytes).toBe(64);
+
+    // Retention keeps the referenced metadata row even after the bytes were released.
+    await ctx.app.db
+      .updateTable("inbox_files")
+      .set({ deleted_at: "2020-01-01T00:00:00.000Z" })
+      .where("id", "=", file.id)
+      .execute();
+    expect((await inbox.purgeDeleted(new Date())).rowsRemoved).toBe(0);
+    expect(
+      await ctx.app.db
+        .selectFrom("inbox_files")
+        .select("id")
+        .where("id", "=", file.id)
+        .executeTakeFirst(),
+    ).toBeTruthy();
+  });
+
+  it.each(["completed", "cancelled"] as const)(
+    "allows deleting inputs after the task is %s",
+    async (status) => {
+      const inbox = inboxService();
+      const file = await uploadInbox(inbox, `${status}.txt`, "final");
+      const { task } = await tasks.create({
+        ...taskInput(),
+        attachmentIds: [file.id],
+      });
+      await ctx.app.db.updateTable("tasks").set({ status }).where("id", "=", task.id).execute();
+      await expect(inbox.remove(file.id)).resolves.toMatchObject({ id: file.id });
+    },
+  );
 });
 
 describe("task artifact pullback", () => {

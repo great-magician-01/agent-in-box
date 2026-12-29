@@ -107,40 +107,67 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
     // character cap so multi-byte Chinese text does not get rejected.
     const chunks = splitBotText(input.text, input.platform === "qq" ? 1500 : undefined);
     if (chunks.length === 0) return 0;
-    let queued = 0;
     const now = this.now().toISOString();
-    for (const [index, chunk] of chunks.entries()) {
-      const dedupeKey = chunks.length === 1 ? input.dedupeKey : `${input.dedupeKey}:part:${index}`;
-      const id = `${now}-${String(index).padStart(3, "0")}-${randomUUID()}`;
-      const inserted = await this.db
-        .insertInto("bot_outbound")
-        .values({
-          id,
-          account_id: input.accountId,
-          platform: input.platform,
-          conversation_id: input.conversationId,
-          text: chunk.slice(0, MAX_TEXT),
-          kind: input.kind,
-          ref_id: input.refId ?? null,
-          dedupe_key: dedupeKey,
-          reply_to_message_id: input.replyToMessageId ?? null,
-          attachments_json: JSON.stringify(index === 0 ? (input.attachments ?? []) : []),
-          identity_id: input.identityId ?? null,
-          chat_id: input.chatId ?? null,
-          authorization_mode:
-            input.authorizationMode ?? (input.kind === "test" ? "local" : "session"),
-          state: "pending",
-          attempts: 0,
-          next_attempt_at: now,
-          last_error: null,
-          created_at: now,
-          sent_at: null,
-        })
-        .onConflict((conflict) => conflict.column("dedupe_key").doNothing())
-        .executeTakeFirst();
-      if (Number(inserted.numInsertedOrUpdatedRows ?? 0) > 0) queued += 1;
-    }
-    return queued;
+    return this.db.transaction().execute(async (trx) => {
+      let queued = 0;
+      let nextReplySeq: number | null = null;
+      if (input.platform === "qq" && input.replyToMessageId) {
+        const existing = await trx
+          .selectFrom("bot_outbound")
+          .select(["reply_msg_seq", "attachments_json"])
+          .where("account_id", "=", input.accountId)
+          .where("platform", "=", input.platform)
+          .where("conversation_id", "=", input.conversationId)
+          .where("reply_to_message_id", "=", input.replyToMessageId)
+          .where("reply_msg_seq", "is not", null)
+          .execute();
+        nextReplySeq = 1;
+        for (const row of existing) {
+          // A row consumes one sequence for its text plus one per attachment.
+          nextReplySeq = Math.max(
+            nextReplySeq,
+            Number(row.reply_msg_seq) + 1 + parseAttachments(row.attachments_json).length,
+          );
+        }
+      }
+      for (const [index, chunk] of chunks.entries()) {
+        const dedupeKey =
+          chunks.length === 1 ? input.dedupeKey : `${input.dedupeKey}:part:${index}`;
+        const id = `${now}-${String(index).padStart(3, "0")}-${randomUUID()}`;
+        const attachments = index === 0 ? (input.attachments ?? []) : [];
+        const rowReplySeq = nextReplySeq;
+        if (nextReplySeq !== null) nextReplySeq += 1 + attachments.length;
+        const inserted = await trx
+          .insertInto("bot_outbound")
+          .values({
+            id,
+            account_id: input.accountId,
+            platform: input.platform,
+            conversation_id: input.conversationId,
+            text: chunk.slice(0, MAX_TEXT),
+            kind: input.kind,
+            ref_id: input.refId ?? null,
+            dedupe_key: dedupeKey,
+            reply_to_message_id: input.replyToMessageId ?? null,
+            attachments_json: JSON.stringify(attachments),
+            reply_msg_seq: rowReplySeq,
+            identity_id: input.identityId ?? null,
+            chat_id: input.chatId ?? null,
+            authorization_mode:
+              input.authorizationMode ?? (input.kind === "test" ? "local" : "session"),
+            state: "pending",
+            attempts: 0,
+            next_attempt_at: now,
+            last_error: null,
+            created_at: now,
+            sent_at: null,
+          })
+          .onConflict((conflict) => conflict.column("dedupe_key").doNothing())
+          .executeTakeFirst();
+        if (Number(inserted.numInsertedOrUpdatedRows ?? 0) > 0) queued += 1;
+      }
+      return queued;
+    });
   }
 
   async sendTest(accountId: string, conversationId: string, text: string): Promise<number> {
@@ -233,6 +260,7 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
     attempts: number;
     reply_to_message_id: string | null;
     attachments_json: string;
+    reply_msg_seq: number | null;
     identity_id: string | null;
     chat_id: string | null;
     authorization_mode: string;
@@ -270,6 +298,7 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
     try {
       const message: OutboundBotMessage & {
         replyToMessageId?: string;
+        msgSeq?: number;
       } = {
         platform: row.platform as BotPlatform,
         conversationId: row.conversation_id,
@@ -281,6 +310,7 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
       };
       if (row.platform === "qq" && row.reply_to_message_id) {
         message.replyToMessageId = row.reply_to_message_id;
+        if (row.reply_msg_seq !== null) message.msgSeq = row.reply_msg_seq;
       }
       await connector.send(message);
       const now = nowIso();

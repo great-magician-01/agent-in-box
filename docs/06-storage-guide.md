@@ -16,7 +16,7 @@
   snapshots/<vm-id>/  整机快照元数据/数据
   artifacts/       任务产物；闭环回传文件位于 tasks/<task-id>/（服务端校验 SHA-256）
   archives/        Worker 归档引用（JSONL 等）
-  inbox/           文件投递上传内容；已附加任务的文件保留用于重试
+  inbox/           文件投递上传内容；未结束任务的附件保留用于执行，失败的阻塞/终态任务可释放配额
   backups/         数据库迁移前备份（pre-migration-*.sqlite）
   tools/qemu/      应用托管的 QEMU 工具链（按版本目录）
   agent-in-box.sqlite

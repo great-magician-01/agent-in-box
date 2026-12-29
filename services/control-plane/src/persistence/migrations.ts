@@ -2026,6 +2026,17 @@ const migrations: Record<string, MigrationDefinition> = {
       await db.schema.dropTable("task_attachments").execute();
     },
   },
+  "022_bot_outbound_reply_sequence": {
+    async up(db: Kysely<DatabaseSchema>): Promise<void> {
+      // QQ rejects reusing msg_id + msg_seq. Reserve each outbound row's first
+      // sequence at enqueue time and let retries reuse it instead of reallocating.
+      await db.schema.alterTable("bot_outbound").addColumn("reply_msg_seq", "integer").execute();
+    },
+
+    async down(db: Kysely<DatabaseSchema>): Promise<void> {
+      await db.schema.alterTable("bot_outbound").dropColumn("reply_msg_seq").execute();
+    },
+  },
 };
 
 /** Migration ids in the order the runner applies them. */

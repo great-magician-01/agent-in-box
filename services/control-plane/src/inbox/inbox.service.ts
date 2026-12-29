@@ -29,6 +29,22 @@ export const DEFAULT_INBOX_MAX_BYTES = 256 * 1024 * 1024;
 export const DEFAULT_INBOX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_NAME_LENGTH = 180;
 
+/**
+ * A task in one of these states may still execute or be cancelled into a
+ * retryable state, so its inputs must remain in Inbox. Failed, blocked and
+ * terminal tasks can release bytes; failed/blocked retry then reports the
+ * missing input instead of running with fewer attachments.
+ */
+const INBOX_ATTACHMENT_BLOCKING_TASK_STATUSES = [
+  "created",
+  "waiting_resources",
+  "waiting_vm",
+  "queued",
+  "running",
+  "waiting_approval",
+  "waiting_human",
+] as const;
+
 export interface InboxOptions {
   maxBytes?: number;
   /** Total bytes allowed across active inbox files. */
@@ -342,23 +358,47 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
    * on its low-frequency timer.
    */
   async remove(id: string): Promise<InboxFileRecord> {
-    const attached = await this.db
-      .selectFrom("task_attachments")
-      .select("task_id")
-      .where("inbox_file_id", "=", id)
-      .limit(1)
-      .executeTakeFirst();
-    if (attached) {
-      throw new PersistenceError("conflict", "文件已附加到任务，保留用于任务重试，不能删除");
-    }
     const row = await this.requireRow(id);
     const deletedAt = nowIso(this.now());
-    await this.db
+    // Single conditional UPDATE closes the check-then-delete race with task
+    // creation: whichever writes first wins, and a newly inserted active
+    // attachment prevents the soft delete.
+    const updated = await this.db
       .updateTable("inbox_files")
       .set({ deleted_at: deletedAt })
       .where("id", "=", id)
       .where("deleted_at", "is", null)
-      .execute();
+      .where((expression) =>
+        expression.not(
+          expression.exists(
+            expression
+              .selectFrom("task_attachments")
+              .innerJoin("tasks", "tasks.id", "task_attachments.task_id")
+              .select("task_attachments.task_id")
+              .whereRef("task_attachments.inbox_file_id", "=", "inbox_files.id")
+              .where("tasks.status", "in", [...INBOX_ATTACHMENT_BLOCKING_TASK_STATUSES]),
+          ),
+        ),
+      )
+      .executeTakeFirst();
+    if (Number(updated.numUpdatedRows ?? 0) !== 1) {
+      const blocking = await this.db
+        .selectFrom("task_attachments")
+        .innerJoin("tasks", "tasks.id", "task_attachments.task_id")
+        .select("tasks.status")
+        .where("task_attachments.inbox_file_id", "=", id)
+        .where("tasks.status", "in", [...INBOX_ATTACHMENT_BLOCKING_TASK_STATUSES])
+        .limit(1)
+        .executeTakeFirst();
+      if (blocking) {
+        throw new PersistenceError(
+          "conflict",
+          "文件仍被未结束任务引用，请等待任务结束或取消任务后再删除",
+        );
+      }
+      await this.requireRow(id);
+      throw new PersistenceError("conflict", "文件状态已变化，请重试");
+    }
     await fs.promises.rm(row.stored_path, { force: true }).catch(() => undefined);
     return toRecord({ ...row, deleted_at: deletedAt });
   }
@@ -375,6 +415,18 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
       .selectFrom("inbox_files")
       .select(["id", "stored_path", "deleted_at"])
       .where("deleted_at", "is not", null)
+      // Keep the metadata row while any historical task refers to it; the GUI
+      // still renders the original task input after the bytes are released.
+      .where((expression) =>
+        expression.not(
+          expression.exists(
+            expression
+              .selectFrom("task_attachments")
+              .select("task_attachments.task_id")
+              .whereRef("task_attachments.inbox_file_id", "=", "inbox_files.id"),
+          ),
+        ),
+      )
       .orderBy("deleted_at", "asc")
       .limit(RETENTION_BATCH_SIZE)
       .execute();

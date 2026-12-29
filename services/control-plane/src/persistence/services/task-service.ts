@@ -424,6 +424,7 @@ export class TaskService {
       if (current.status !== "failed") {
         throw new InvalidTransitionError("只有失败任务可以重试");
       }
+      await this.assertTaskAttachmentsAvailable(taskId, trx);
       const [project, binding, vm] = await Promise.all([
         trx
           .selectFrom("projects")
@@ -490,6 +491,7 @@ export class TaskService {
       if (current.status !== "blocked") {
         throw new InvalidTransitionError("只有 Blocked 任务可以重新排队");
       }
+      await this.assertTaskAttachmentsAvailable(taskId, trx);
       const [project, binding, vm] = await Promise.all([
         trx
           .selectFrom("projects")
@@ -1706,6 +1708,22 @@ export class TaskService {
         created_at: createdAt,
       })
       .execute();
+  }
+
+  /** Failed/blocked tasks may have released Inbox bytes; retry must not silently drop inputs. */
+  private async assertTaskAttachmentsAvailable(
+    taskId: string,
+    trx: DatabaseExecutor,
+  ): Promise<void> {
+    const rows = await trx
+      .selectFrom("task_attachments")
+      .leftJoin("inbox_files", "inbox_files.id", "task_attachments.inbox_file_id")
+      .select(["inbox_files.id as inbox_id", "inbox_files.deleted_at as deleted_at"])
+      .where("task_attachments.task_id", "=", taskId)
+      .execute();
+    if (rows.some((row) => !row.inbox_id || row.deleted_at !== null)) {
+      throw new PersistenceError("conflict", "任务附件已删除，无法重试或重新排队；请创建新任务");
+    }
   }
 
   private async verifyArtifactFile(input: TaskArtifactInput): Promise<VerifiedArtifact> {

@@ -67,6 +67,7 @@ describe("DiagnosticsService", () => {
     expect(report.database.quickCheck).toBe("ok");
     expect(report.database.tableCounts.projects).toBe(1);
     expect(report.state.tasksByStatus).toEqual({});
+    expect(Array.isArray(report.scheduler)).toBe(true);
     expect(report.checks.find((check) => check.name === "SQLite 完整性")?.status).toBe("ok");
     expect(report.settings.security.requireApprovalForSensitiveActions).toBe(true);
     const serialized = JSON.stringify(report);

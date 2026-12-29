@@ -20,6 +20,7 @@ import {
   retentionCutoff,
 } from "../persistence/retention";
 import { KYSELY } from "../persistence/tokens";
+import { PeriodicTask } from "../runtime/periodic-task";
 import type { DatabaseSchema, InboxFilesTable } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
 
@@ -64,8 +65,7 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
   private readonly totalBytes: number;
   private readonly now: () => Date;
   private readonly logger = new Logger(InboxService.name);
-  private timer: NodeJS.Timeout | null = null;
-  private stopped = false;
+  private readonly retentionTask: PeriodicTask;
   /** Uploads reserve total capacity, so they must not interleave in-process. */
   private uploadChain: Promise<void> = Promise.resolve();
 
@@ -77,35 +77,21 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
     this.maxBytes = options.maxBytes ?? DEFAULT_INBOX_MAX_BYTES;
     this.totalBytes = Math.max(this.maxBytes, options.totalBytes ?? DEFAULT_INBOX_TOTAL_BYTES);
     this.now = options.now ?? (() => new Date());
+    this.retentionTask = new PeriodicTask({
+      name: "inbox.retention",
+      intervalMs: RETENTION_INTERVAL_MS,
+      startDelayMs: RETENTION_START_DELAY_MS,
+      logger: this.logger,
+      task: () => this.purgeDeleted(),
+    });
   }
 
   onModuleInit(): void {
-    this.schedule(RETENTION_START_DELAY_MS);
+    this.retentionTask.start();
   }
 
   onModuleDestroy(): void {
-    this.stopped = true;
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-  }
-
-  private schedule(delay: number): void {
-    if (this.stopped) return;
-    this.timer = setTimeout(() => {
-      void this.purgeDeleted()
-        .catch((error: unknown) => {
-          this.logger.warn(
-            `收件箱软删清理失败：${error instanceof Error ? error.message : String(error)}`,
-          );
-        })
-        .finally(() => {
-          this.timer = null;
-          this.schedule(RETENTION_INTERVAL_MS);
-        });
-    }, delay);
-    this.timer.unref();
+    this.retentionTask.stop();
   }
 
   directory(): string {
@@ -264,6 +250,13 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
       throwIfUploadCancelled(input.signal);
     } catch (error) {
       output.destroy();
+      // Windows refuses to unlink a file while the write stream still holds its
+      // handle; wait for close before removing the temporary upload.
+      if (!output.closed) {
+        await new Promise<void>((resolve) => {
+          output.once("close", () => resolve());
+        });
+      }
       await fs.promises.rm(temporary, { force: true }).catch(() => undefined);
       await fs.promises.rm(storedPath, { force: true }).catch(() => undefined);
       throwIfUploadCancelled(input.signal);

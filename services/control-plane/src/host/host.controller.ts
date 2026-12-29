@@ -7,7 +7,10 @@ export class HostController {
   constructor(private readonly host: HostInspectionService) {}
 
   @Get("inspection")
-  inspect(@Query("dataRoot") dataRoot?: string): Promise<HostInspectionReport> {
-    return this.host.inspect(dataRoot);
+  inspect(
+    @Query("dataRoot") dataRoot?: string,
+    @Query("refresh") refresh?: string,
+  ): Promise<HostInspectionReport> {
+    return this.host.inspect(dataRoot, { fresh: refresh === "1" || refresh === "true" });
   }
 }

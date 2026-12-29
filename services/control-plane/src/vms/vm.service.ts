@@ -22,6 +22,7 @@ import { ImageService } from "../images/image.service";
 import { DatabaseService } from "../persistence/database.service";
 import { NotFoundError, PersistenceError } from "../persistence/errors";
 import { toVmInstanceRecord } from "../persistence/mappers";
+import { notifyOutboxAppended } from "../persistence/repositories/outbox-repository";
 import type { DatabaseSchema } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
 import { KYSELY } from "../persistence/tokens";
@@ -386,6 +387,7 @@ export class VmService {
           last_error: null,
         })
         .execute();
+      notifyOutboxAppended();
     });
     await this.supervisor.delete(id).catch((error: unknown) => {
       this.logger.warn(
@@ -562,6 +564,7 @@ export class VmService {
             last_error: null,
           })
           .execute();
+        notifyOutboxAppended();
       }
     });
   }

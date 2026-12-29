@@ -64,6 +64,11 @@ import type {
   TaskDetail,
   TaskListFilters,
   TaskRecord,
+  TaskRuleCreateRequest,
+  TaskRuleDetail,
+  TaskRuleRecord,
+  TaskRuleRunRecord,
+  TaskRuleUpdateRequest,
   TaskStreamState,
   TaskTraceView,
   CuaApprovalRecord,
@@ -825,6 +830,64 @@ export const api = {
       `/api/v1/tasks/${encodeURIComponent(taskId)}/artifacts/${encodeURIComponent(artifactId)}/verify`,
       { method: "POST" },
     ),
+  taskRules: (filters: { projectId?: string; status?: string } = {}) => {
+    const query = new URLSearchParams();
+    if (filters.projectId) query.set("projectId", filters.projectId);
+    if (filters.status) query.set("status", filters.status);
+    const encoded = query.toString();
+    return apiFetch<TaskRuleRecord[]>(`/api/v1/task-rules${encoded ? `?${encoded}` : ""}`);
+  },
+  taskRuleDetail: (
+    id: string,
+    input: { limit?: number; offset?: number; signal?: AbortSignal } = {},
+  ) => {
+    const query = new URLSearchParams();
+    if (input.limit !== undefined) query.set("limit", String(input.limit));
+    if (input.offset !== undefined && input.offset > 0) query.set("offset", String(input.offset));
+    const encoded = query.toString();
+    return apiFetch<TaskRuleDetail>(
+      `/api/v1/task-rules/${encodeURIComponent(id)}${encoded ? `?${encoded}` : ""}`,
+      input.signal ? { signal: input.signal } : {},
+    );
+  },
+  taskRuleRuns: (
+    id: string,
+    input: { limit?: number; offset?: number; signal?: AbortSignal } = {},
+  ) => {
+    const query = new URLSearchParams();
+    if (input.limit !== undefined) query.set("limit", String(input.limit));
+    if (input.offset !== undefined && input.offset > 0) query.set("offset", String(input.offset));
+    const encoded = query.toString();
+    return apiFetch<TaskRuleRunRecord[]>(
+      `/api/v1/task-rules/${encodeURIComponent(id)}/runs${encoded ? `?${encoded}` : ""}`,
+      input.signal ? { signal: input.signal } : {},
+    );
+  },
+  createTaskRule: (body: TaskRuleCreateRequest) =>
+    apiFetch<TaskRuleRecord>("/api/v1/task-rules", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateTaskRule: (id: string, body: TaskRuleUpdateRequest) =>
+    apiFetch<TaskRuleRecord>(`/api/v1/task-rules/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  pauseTaskRule: (id: string) =>
+    apiFetch<TaskRuleRecord>(`/api/v1/task-rules/${encodeURIComponent(id)}/pause`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  resumeTaskRule: (id: string) =>
+    apiFetch<TaskRuleRecord>(`/api/v1/task-rules/${encodeURIComponent(id)}/resume`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  deleteTaskRule: (id: string) =>
+    apiFetch<{ deleted: true }>(`/api/v1/task-rules/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
   taskTrace: (
     taskId: string,
     input: { limit?: number; offset?: number; signal?: AbortSignal } = {},

@@ -1,5 +1,13 @@
 export type AppView =
-  "overview" | "session" | "projects" | "tasks" | "vms" | "archive" | "notifications" | "settings";
+  | "overview"
+  | "session"
+  | "projects"
+  | "tasks"
+  | "schedules"
+  | "vms"
+  | "archive"
+  | "notifications"
+  | "settings";
 
 export type SettingsSection =
   "models" | "general" | "runtime" | "plugins" | "bots" | "storage" | "security" | "diagnostics";
@@ -17,6 +25,7 @@ const VIEWS = new Set<AppView>([
   "session",
   "projects",
   "tasks",
+  "schedules",
   "vms",
   "archive",
   "notifications",

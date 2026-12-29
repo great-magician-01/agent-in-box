@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Archive,
   Bell,
+  CalendarClock,
   ChevronDown,
   ChevronRight,
   Folder,
@@ -51,6 +52,7 @@ const WORKSPACE_VIEWS: Array<{ id: AppView; label: string; icon: LucideIcon }> =
   { id: "overview", label: "总览", icon: LayoutGrid },
   { id: "projects", label: "项目", icon: Folder },
   { id: "tasks", label: "任务", icon: ListChecks },
+  { id: "schedules", label: "定时任务", icon: CalendarClock },
   { id: "vms", label: "虚拟机", icon: Monitor },
   { id: "archive", label: "归档", icon: Archive },
 ];

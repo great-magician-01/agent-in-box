@@ -774,6 +774,42 @@ export interface PluginDevelopmentTokensTable {
   last_used_at: string | null;
 }
 
+export interface TaskRulesTable {
+  id: string;
+  name: string;
+  project_id: string;
+  vm_id: string;
+  origin_conversation_id: string;
+  objective: string;
+  priority: number;
+  target_worker_id: string | null;
+  trigger_type: string;
+  trigger_config_json: string;
+  status: string;
+  next_run_at: string | null;
+  last_run_at: string | null;
+  paused_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskRuleRunsTable {
+  id: string;
+  rule_id: string;
+  trigger_type: string;
+  scheduled_for: string;
+  status: string;
+  payload_json: string;
+  task_id: string | null;
+  attempts: number;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+  dispatched_at: string | null;
+}
+
 export interface DatabaseSchema {
   schema_migrations: SchemaMigrationsTable;
   images: ImagesTable;
@@ -834,4 +870,6 @@ export interface DatabaseSchema {
   plugin_enablements: PluginEnablementsTable;
   plugin_session_snapshots: PluginSessionSnapshotsTable;
   plugin_development_tokens: PluginDevelopmentTokensTable;
+  task_rules: TaskRulesTable;
+  task_rule_runs: TaskRuleRunsTable;
 }

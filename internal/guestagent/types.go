@@ -99,6 +99,10 @@ type Capabilities struct {
 	Input         bool   `json:"input"`
 	UnicodeInput  bool   `json:"unicodeInput"`
 	SessionState  string `json:"sessionState,omitempty"`
+	// FileTransfer advertises /v1/files/upload and /v1/files/download. Older
+	// agents omit it, letting the host fail with an explicit upgrade prompt
+	// instead of a bare 404.
+	FileTransfer bool `json:"fileTransfer"`
 }
 
 // VersionInfo is the host-facing version handshake.

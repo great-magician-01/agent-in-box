@@ -2037,6 +2037,38 @@ const migrations: Record<string, MigrationDefinition> = {
       await db.schema.alterTable("bot_outbound").dropColumn("reply_msg_seq").execute();
     },
   },
+  "023_bot_outbound_delivery_progress": {
+    async up(db: Kysely<DatabaseSchema>): Promise<void> {
+      // Retrying a row after a partial failure must not resend the text or
+      // already delivered attachments. Persist each confirmed stage so a
+      // retry (including after a host restart) resumes where it stopped.
+      await db.schema
+        .alterTable("bot_outbound")
+        .addColumn("text_sent", "integer", (column) => column.notNull().defaultTo(0))
+        .execute();
+      await db.schema
+        .alterTable("bot_outbound")
+        .addColumn("attachments_sent", "integer", (column) => column.notNull().defaultTo(0))
+        .execute();
+    },
+
+    async down(db: Kysely<DatabaseSchema>): Promise<void> {
+      await db.schema.alterTable("bot_outbound").dropColumn("attachments_sent").execute();
+      await db.schema.alterTable("bot_outbound").dropColumn("text_sent").execute();
+    },
+  },
+  "024_inbox_content_removed_at": {
+    async up(db: Kysely<DatabaseSchema>): Promise<void> {
+      // Track byte removal separately from soft deletion so purgeDeleted()
+      // keeps retrying a failed unlink even while a task still references the
+      // historical metadata row.
+      await db.schema.alterTable("inbox_files").addColumn("content_removed_at", "text").execute();
+    },
+
+    async down(db: Kysely<DatabaseSchema>): Promise<void> {
+      await db.schema.alterTable("inbox_files").dropColumn("content_removed_at").execute();
+    },
+  },
 };
 
 /** Migration ids in the order the runner applies them. */

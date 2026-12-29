@@ -91,6 +91,8 @@ export const WORKER_RUNTIME_OPTIONS = Symbol("AGENT_IN_BOX_WORKER_RUNTIME_OPTION
 
 /** Event streams refresh last_active_at at most once per interval. */
 const TOUCH_INTERVAL_MS = 5000;
+/** Mirrors the Pi engine limit for Worker image inputs. */
+const MAX_WORKER_IMAGE_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 /** Parallel Workers serviced per tick; a slow Guest RPC must not stall the rest. */
 const WORKER_TICK_CONCURRENCY = 8;
 
@@ -2354,8 +2356,15 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
           })),
         });
       }
+      // Pi rejects image inputs above 20 MiB and would fail the whole turn.
+      // Larger image files are still staged as regular Guest files listed in
+      // the prompt; only images within the engine limit become image inputs.
       const imageAttachments = (staged?.attachments ?? [])
-        .filter((file) => /\.(?:png|jpe?g|webp)$/i.test(file.guestPath ?? ""))
+        .filter(
+          (file) =>
+            file.sizeBytes <= MAX_WORKER_IMAGE_ATTACHMENT_BYTES &&
+            /\.(?:png|jpe?g|webp)$/i.test(file.guestPath ?? ""),
+        )
         .map((file) => file.guestPath)
         .filter((value): value is string => value !== null);
       await active.connection.prompt(active.sessionId, {
@@ -2442,7 +2451,9 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
       for (const file of staged.attachments) {
         lines.push(`- ${file.name} => ${file.guestPath ?? "上传失败"}`);
       }
-      lines.push("请使用本地文件工具读取这些附件；图片附件同时作为 Worker 图片输入传入。");
+      lines.push(
+        "请使用本地文件工具读取这些附件；不超过 20 MiB 的图片附件同时作为 Worker 图片输入传入，更大的图片请直接用本地文件工具读取。",
+      );
     }
     lines.push(
       "需要回传的文件必须通过 vm_task_complete 的 artifacts 声明绝对路径、实际 SHA-256 和大小；不要声称宿主可直接访问 Guest 路径。",

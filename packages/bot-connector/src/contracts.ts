@@ -32,6 +32,35 @@ export interface OutboundBotMessage {
   attachments?: readonly string[];
 }
 
+/** Delivery stages already confirmed by the platform; used to resume retries. */
+export interface OutboundSendProgress {
+  /** Whether the text message has been delivered. */
+  textSent: boolean;
+  /** Number of leading attachments (in message.attachments order) already delivered. */
+  attachmentsSent: number;
+}
+
+export interface OutboundSendOptions {
+  /** Stages confirmed by a previous attempt; those stages are skipped. */
+  progress?: OutboundSendProgress;
+  /** Invoked after each stage is delivered so durable callers can persist it immediately. */
+  onProgress?: (progress: OutboundSendProgress) => void | Promise<void>;
+}
+
+export function normalizeOutboundSendProgress(
+  progress: OutboundSendProgress | undefined,
+  attachmentCount: number,
+): OutboundSendProgress {
+  const sent = progress?.attachmentsSent;
+  return {
+    textSent: progress?.textSent === true,
+    attachmentsSent:
+      typeof sent === "number" && Number.isFinite(sent)
+        ? Math.max(0, Math.min(attachmentCount, Math.trunc(sent)))
+        : 0,
+  };
+}
+
 export interface BotConnectorStatus {
   platform: BotPlatform;
   state: BotConnectionState;
@@ -44,7 +73,7 @@ export interface BotConnector {
   connect(): Promise<void>;
   disconnect(): Promise<void>;
   getStatus(): BotConnectorStatus;
-  send(message: OutboundBotMessage): Promise<void>;
+  send(message: OutboundBotMessage, options?: OutboundSendOptions): Promise<void>;
   onMessage(listener: (message: InboundBotMessage) => void): () => void;
   /** Present on the built-in adapters; lets durable consumers clear the memory queue. */
   drainIngress?(): InboundBotMessage[];

@@ -300,4 +300,195 @@ describe("bot attachment sending", () => {
 
     expect(requests.map(requestTarget)).toEqual(["/v2/users/user-1/messages"]);
   });
+
+  it("resumes a partially delivered Feishu message without resending earlier stages", async () => {
+    const requests: HttpRequest[] = [];
+    const httpClient: HttpClient = async (request) => {
+      requests.push(request);
+      if (new URL(request.url).pathname === "/open-apis/im/v1/files") {
+        return {
+          status: 200,
+          body: JSON.stringify({ code: 0, data: { file_key: "second-file-key" } }),
+        };
+      }
+      return { status: 200, body: JSON.stringify({ code: 0 }) };
+    };
+    const connector = createFeishuBotConnector({
+      appId: FEISHU_APP_ID,
+      appSecret: "test-secret",
+      deviceId: "device-1",
+      domain: "https://feishu.invalid",
+      httpClient,
+      tokenProvider: fixedFeishuToken(),
+    });
+    const progress: Array<{ textSent: boolean; attachmentsSent: number }> = [];
+    await withTempFile("first.bin", Buffer.from("first"), async (firstPath) => {
+      await withTempFile("second.bin", Buffer.from("second"), async (secondPath) => {
+        await connector.send(
+          {
+            platform: "feishu",
+            conversationId: "oc_chat_1",
+            text: "already delivered text",
+            attachments: [firstPath, secondPath],
+          },
+          {
+            progress: { textSent: true, attachmentsSent: 1 },
+            onProgress: (next) => {
+              progress.push(next);
+            },
+          },
+        );
+        expect(requests.map(requestTarget)).toEqual([
+          "/open-apis/im/v1/files",
+          "/open-apis/im/v1/messages?receive_id_type=chat_id",
+        ]);
+        const multipartText = binaryBody(requests[0]!).toString("utf8");
+        expect(multipartText).toContain('filename="second.bin"');
+        expect(multipartText).not.toContain("first.bin");
+        expect(jsonBody(requests[1]!)).toMatchObject({ receive_id: "oc_chat_1", msg_type: "file" });
+        expect(JSON.parse(String(jsonBody(requests[1]!).content))).toEqual({
+          file_key: "second-file-key",
+        });
+        expect(progress).toEqual([{ textSent: true, attachmentsSent: 2 }]);
+      });
+    });
+  });
+
+  it("gives Feishu file uploads a timeout long enough for 30 MiB attachments", async () => {
+    const requests: HttpRequest[] = [];
+    const httpClient: HttpClient = async (request) => {
+      requests.push(request);
+      if (new URL(request.url).pathname === "/open-apis/im/v1/files") {
+        return { status: 200, body: JSON.stringify({ code: 0, data: { file_key: "file-key" } }) };
+      }
+      return { status: 200, body: JSON.stringify({ code: 0 }) };
+    };
+    const connector = createFeishuBotConnector({
+      appId: FEISHU_APP_ID,
+      appSecret: "test-secret",
+      deviceId: "device-1",
+      domain: "https://feishu.invalid",
+      httpClient,
+      tokenProvider: fixedFeishuToken(),
+    });
+    await withTempFile("report.bin", Buffer.from("payload"), async (filePath) => {
+      await connector.send({
+        platform: "feishu",
+        conversationId: "oc_chat_1",
+        text: "timeout check",
+        attachments: [filePath],
+      });
+    });
+    const upload = requests.find((request) => requestTarget(request) === "/open-apis/im/v1/files");
+    expect(upload?.timeoutMs).toBe(120_000);
+    const textMessage = requests.find(
+      (request) => requestTarget(request) === "/open-apis/im/v1/messages?receive_id_type=chat_id",
+    );
+    expect(textMessage?.timeoutMs).toBeUndefined();
+  });
+
+  it("resumes a partially delivered QQ reply without resending the text", async () => {
+    const requests: HttpRequest[] = [];
+    const httpClient: HttpClient = async (request) => {
+      requests.push(request);
+      if (new URL(request.url).pathname.endsWith("/files")) {
+        return { status: 200, body: JSON.stringify({ file_info: "qq-media-handle" }) };
+      }
+      return { status: 200, body: JSON.stringify({ id: "message-id" }) };
+    };
+    const protocol = new QqProtocol({
+      apiBase: "https://qq.invalid",
+      httpClient,
+      tokenProvider: { getToken: async () => "qq-token" },
+      intents: 1 << 25,
+      shard: [0, 1],
+      rateLimitReconnectDelayMs: 60_000,
+    });
+    const progress: Array<{ textSent: boolean; attachmentsSent: number }> = [];
+    await withTempFile("photo.bin", Buffer.from("qq-bytes"), async (filePath) => {
+      const message: QqOutboundBotMessage = {
+        platform: "qq",
+        conversationId: qqConversationId("group", "group-1"),
+        text: "already delivered text",
+        attachments: [filePath],
+        replyToMessageId: "incoming-message",
+        msgSeq: 3,
+      };
+      await protocol.sendMessage(message, undefined, {
+        progress: { textSent: true, attachmentsSent: 0 },
+        onProgress: (next) => {
+          progress.push(next);
+        },
+      });
+    });
+    expect(requests.map(requestTarget)).toEqual([
+      "/v2/groups/group-1/files",
+      "/v2/groups/group-1/messages",
+    ]);
+    expect(jsonBody(requests[1]!)).toEqual({
+      msg_type: 7,
+      media: { file_info: "qq-media-handle" },
+      msg_id: "incoming-message",
+      msg_seq: 4,
+    });
+    expect(progress).toEqual([{ textSent: true, attachmentsSent: 1 }]);
+  });
+
+  it("treats a QQ duplicate passive reply as delivered and still sends the attachment", async () => {
+    const requests: HttpRequest[] = [];
+    let messageAttempts = 0;
+    const httpClient: HttpClient = async (request) => {
+      requests.push(request);
+      const pathname = new URL(request.url).pathname;
+      if (pathname.endsWith("/files")) {
+        return { status: 200, body: JSON.stringify({ file_info: "qq-media-handle" }) };
+      }
+      messageAttempts += 1;
+      if (messageAttempts === 1) {
+        return {
+          status: 400,
+          body: JSON.stringify({ err_code: 40054005, message: "duplicate msg_seq" }),
+        };
+      }
+      return { status: 200, body: JSON.stringify({ id: "message-id" }) };
+    };
+    const protocol = new QqProtocol({
+      apiBase: "https://qq.invalid",
+      httpClient,
+      tokenProvider: { getToken: async () => "qq-token" },
+      intents: 1 << 25,
+      shard: [0, 1],
+      rateLimitReconnectDelayMs: 60_000,
+    });
+    const progress: Array<{ textSent: boolean; attachmentsSent: number }> = [];
+    await withTempFile("photo.bin", Buffer.from("qq-bytes"), async (filePath) => {
+      const message: QqOutboundBotMessage = {
+        platform: "qq",
+        conversationId: qqConversationId("group", "group-1"),
+        text: "retried passive reply",
+        attachments: [filePath],
+        replyToMessageId: "incoming-message",
+        msgSeq: 3,
+      };
+      await protocol.sendMessage(message, undefined, {
+        onProgress: (next) => {
+          progress.push(next);
+        },
+      });
+    });
+    expect(requests.map(requestTarget)).toEqual([
+      "/v2/groups/group-1/messages",
+      "/v2/groups/group-1/files",
+      "/v2/groups/group-1/messages",
+    ]);
+    expect(jsonBody(requests[2]!)).toMatchObject({
+      msg_type: 7,
+      msg_id: "incoming-message",
+      msg_seq: 4,
+    });
+    expect(progress).toEqual([
+      { textSent: true, attachmentsSent: 0 },
+      { textSent: true, attachmentsSent: 1 },
+    ]);
+  });
 });

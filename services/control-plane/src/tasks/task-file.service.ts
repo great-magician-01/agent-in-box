@@ -1,9 +1,10 @@
+import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { lstat, mkdir } from "node:fs/promises";
+import { lstat, mkdir, rename, rm, rmdir } from "node:fs/promises";
 import path from "node:path";
 import { Inject, Injectable } from "@nestjs/common";
 import type { Kysely } from "kysely";
-import { isSafeAbsoluteGuestPath, isWindowsGuestPath } from "@agent-in-box/domain";
+import { isSafeAbsoluteGuestPath } from "@agent-in-box/domain";
 import type {
   CuaArtifactInput,
   TaskArtifactInput,
@@ -20,10 +21,23 @@ import {
 } from "../persistence/services/task-artifact.verifier";
 import { GuestService } from "../vms/guest.service";
 import { sanitizeFileName } from "../inbox/inbox.service";
+import { guestAttachmentPath, guestTaskDirectory } from "./task-file-paths";
 
 export interface StagedTaskAttachments {
   attachments: TaskAttachmentRecord[];
   outputDirectory: string;
+}
+
+/**
+ * A downloaded artifact that has not been placed in the final artifact tree
+ * yet. Bytes are written under `artifacts/.staging/<uuid>/`; finalize() moves
+ * them into `artifacts/tasks/<taskId>/<sha256>/<name>` atomically, and
+ * discard() cleans staging (or the moved file after a rolled-back completion).
+ */
+export interface StagedTaskArtifact {
+  readonly descriptor: TaskArtifactInput;
+  finalize(): Promise<TaskArtifactInput>;
+  discard(): Promise<void>;
 }
 
 @Injectable()
@@ -63,12 +77,12 @@ export class TaskFileService {
     );
     const rows = await this.attachmentRows(taskId);
     for (const file of rows) {
-      const rawExtension = path.extname(file.original_name);
-      const extension = /^\.[A-Za-z0-9]{1,16}$/.test(rawExtension) ? rawExtension : "";
-      const guestPath = joinGuestPath(
-        guestTaskDirectory(binding.guest_workspace_path, task.os_family, task.id, "inputs"),
-        `${file.inbox_file_id}${extension}`,
+      const guestPath = guestAttachmentPath(
+        binding.guest_workspace_path,
         task.os_family,
+        task.id,
+        file.position,
+        file.original_name,
       );
       await this.guest.uploadFile(task.vm_id, {
         sourcePath: withinRoot(this.database.layout.inbox, file.stored_path),
@@ -87,11 +101,17 @@ export class TaskFileService {
     return { attachments: rows.map(toAttachmentRecord), outputDirectory };
   }
 
-  async pullArtifact(
+  /**
+   * Downloads a declared artifact into a private staging directory. The final
+   * `artifacts/tasks/<taskId>/...` location is only populated by finalize(),
+   * after the task binding has been re-checked, and discard() removes staged
+   * or moved bytes when completion is rejected, cancelled or fails.
+   */
+  async stageArtifact(
     taskId: string,
     input: CuaArtifactInput,
     maxBytes: number,
-  ): Promise<TaskArtifactInput> {
+  ): Promise<StagedTaskArtifact> {
     if (!isSafeAbsoluteGuestPath(input.path)) {
       throw new PersistenceError("validation_failed", "产物必须使用安全的 Guest 绝对路径");
     }
@@ -109,26 +129,86 @@ export class TaskFileService {
     const name =
       sanitizeFileName(input.name?.trim() || guestBaseName(input.path)).replace(/[ .]+$/g, "") ||
       "artifact";
-    const relativePath = path.posix.join("tasks", taskId, `${sha256}-${name}`);
+    // The SHA-256 lives in the directory segment so the stored basename (which
+    // Feishu/QQ use as the uploaded file name) stays the clean display name.
+    const relativePath = path.posix.join("tasks", taskId, sha256, name);
     const destination = artifactPath(this.database.layout.artifacts, relativePath);
-    await mkdir(path.dirname(destination), { recursive: true, mode: 0o700 });
     const descriptor = { relativePath, sha256, sizeBytes: input.sizeBytes };
+    const finalInput: TaskArtifactInput = {
+      ...descriptor,
+      name: input.name?.trim() || name,
+      mediaType: input.mediaType?.trim() || "application/octet-stream",
+    };
     const existing = await lstat(destination).catch(() => null);
     if (existing) {
       await verifyTaskArtifactFile(descriptor, this.database.layout.artifacts);
-    } else {
-      await this.guest.downloadFile(await inputTaskVm(this.db, taskId), {
+      return {
+        descriptor: finalInput,
+        finalize: async () => finalInput,
+        discard: async () => undefined,
+      };
+    }
+
+    const stagingDirectory = path.join(this.database.layout.artifacts, ".staging", randomUUID());
+    const stagedPath = path.join(stagingDirectory, name);
+    const vmId = await inputTaskVm(this.db, taskId);
+    try {
+      await mkdir(stagingDirectory, { recursive: true, mode: 0o700 });
+      await this.guest.downloadFile(vmId, {
         guestPath: input.path,
-        destination,
+        destination: stagedPath,
         sha256,
         sizeBytes: input.sizeBytes,
         maxBytes,
       });
+    } catch (error) {
+      await rm(stagingDirectory, { recursive: true, force: true }).catch(() => undefined);
+      throw error;
     }
+
+    const cleanupStaging = async (): Promise<void> => {
+      await rm(stagingDirectory, { recursive: true, force: true }).catch(() => undefined);
+    };
+    let state: "staged" | "finalized" | "discarded" = "staged";
+    /** True only when finalize() moved bytes created by this staging handle. */
+    let moved = false;
     return {
-      ...descriptor,
-      name: input.name?.trim() || name,
-      mediaType: input.mediaType?.trim() || "application/octet-stream",
+      descriptor: finalInput,
+      finalize: async (): Promise<TaskArtifactInput> => {
+        if (state === "finalized") return finalInput;
+        if (state === "discarded") {
+          throw new PersistenceError("conflict", "产物暂存已清理，无法落位");
+        }
+        await mkdir(path.dirname(destination), { recursive: true, mode: 0o700 });
+        const raced = await lstat(destination).catch(() => null);
+        if (raced) {
+          await verifyTaskArtifactFile(descriptor, this.database.layout.artifacts);
+        } else {
+          try {
+            await rename(stagedPath, destination);
+            moved = true;
+          } catch (error) {
+            // Windows rename fails if the destination appeared concurrently;
+            // accept it only if it verifies as the same artifact.
+            const concurrent = await lstat(destination).catch(() => null);
+            if (!concurrent) throw error;
+            await verifyTaskArtifactFile(descriptor, this.database.layout.artifacts);
+          }
+        }
+        await cleanupStaging();
+        state = "finalized";
+        return finalInput;
+      },
+      discard: async (): Promise<void> => {
+        if (state === "discarded") return;
+        const removeFinal = state === "finalized" && moved;
+        state = "discarded";
+        await cleanupStaging();
+        if (removeFinal) {
+          await rm(destination, { force: true }).catch(() => undefined);
+          await rmdir(path.dirname(destination)).catch(() => undefined);
+        }
+      },
     };
   }
 
@@ -175,6 +255,7 @@ export class TaskFileService {
       .select([
         "task_attachments.task_id as task_id",
         "task_attachments.inbox_file_id as inbox_file_id",
+        "task_attachments.position as position",
         "task_attachments.guest_path as guest_path",
         "task_attachments.created_at as attachment_created_at",
         "inbox_files.original_name as original_name",
@@ -237,31 +318,6 @@ function withinRoot(root: string, candidate: string): string {
     throw new PersistenceError("validation_failed", "文件路径越出允许目录");
   }
   return resolved;
-}
-
-function guestTaskDirectory(
-  workspace: string,
-  osFamily: string,
-  taskId: string,
-  kind: "inputs" | "outputs",
-): string {
-  return joinGuestPath(
-    joinGuestPath(joinGuestPath(workspace, ".agent-in-box", osFamily), "tasks", osFamily),
-    `${taskId}/${kind}`,
-    osFamily,
-  );
-}
-
-function joinGuestPath(parent: string, child: string, osFamily: string): string {
-  const windows = osFamily === "windows" || isWindowsGuestPath(parent);
-  const cleanChild = child.replace(/[\\/]+/g, windows ? "\\" : "/");
-  const result = windows
-    ? `${parent.replace(/[\\/]+$/, "")}\\${cleanChild}`
-    : `${parent.replace(/\/+$/, "")}/${cleanChild}`;
-  if (!isSafeAbsoluteGuestPath(result)) {
-    throw new PersistenceError("validation_failed", "Guest 任务文件路径无效或过长");
-  }
-  return result;
 }
 
 function guestBaseName(value: string): string {

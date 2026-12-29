@@ -17,6 +17,7 @@ import type {
   TaskStatus,
 } from "@agent-in-box/protocol";
 import { normalizeQueuePriority } from "@agent-in-box/domain";
+import { guestAttachmentPath } from "../../tasks/task-file-paths";
 import { nowIso } from "../time";
 import {
   NotFoundError,
@@ -175,6 +176,7 @@ export class TaskService {
     const storageKey = `${normalized.projectId}:${idempotencyKey}`;
 
     return this.db.transaction().execute(async (trx) => {
+      let attachmentFiles: { id: string; project_id: string | null; original_name: string }[] = [];
       const existing = await this.tasks.findIdempotencyKey(storageKey, trx);
       if (existing) {
         if (existing.requestHash !== requestHash) {
@@ -196,7 +198,7 @@ export class TaskService {
       }
       const binding = await trx
         .selectFrom("project_vm_bindings")
-        .select("id")
+        .select(["id", "guest_workspace_path"])
         .where("project_id", "=", normalized.projectId)
         .where("vm_id", "=", normalized.vmId)
         .executeTakeFirst();
@@ -210,15 +212,15 @@ export class TaskService {
         .executeTakeFirst();
       if (!vm) throw new NotFoundError(`目标 VM 不存在：${normalized.vmId}`);
       if (attachmentIds.length > 0) {
-        const files = await trx
+        attachmentFiles = await trx
           .selectFrom("inbox_files")
-          .select(["id", "project_id"])
+          .select(["id", "project_id", "original_name"])
           .where("id", "in", attachmentIds)
           .where("deleted_at", "is", null)
           .execute();
         if (
-          files.length !== attachmentIds.length ||
-          files.some((file) => file.project_id !== normalized.projectId)
+          attachmentFiles.length !== attachmentIds.length ||
+          attachmentFiles.some((file) => file.project_id !== normalized.projectId)
         ) {
           throw new PersistenceError("validation_failed", "任务附件必须存在且全部属于同一项目");
         }
@@ -334,6 +336,30 @@ export class TaskService {
         errorMessage: null,
       };
 
+      if (attachmentIds.length > 0) {
+        // Reject a workspace that cannot fit the isolated task input paths up
+        // front instead of failing the Worker while claiming the task.
+        try {
+          for (const [position, inboxFileId] of attachmentIds.entries()) {
+            const file = attachmentFiles.find((item) => item.id === inboxFileId);
+            guestAttachmentPath(
+              binding.guest_workspace_path,
+              vm.os_family,
+              task.id,
+              position,
+              file?.original_name ?? "",
+            );
+          }
+        } catch (error) {
+          if (error instanceof PersistenceError) {
+            throw new PersistenceError(
+              "validation_failed",
+              "项目工作区路径过长，无法容纳任务附件目录（Guest 路径上限 240 字符）；请缩短工作区路径后重试",
+            );
+          }
+          throw error;
+        }
+      }
       await this.tasks.insertTask(task, trx);
       for (const [position, inboxFileId] of attachmentIds.entries()) {
         await trx

@@ -17,13 +17,15 @@ import { randomUUID } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import * as Lark from "@larksuiteoapi/node-sdk";
-import type {
-  BotConnectionState,
-  BotConnector,
-  BotConnectorStatus,
-  BotPlatform,
-  InboundBotMessage,
-  OutboundBotMessage,
+import {
+  normalizeOutboundSendProgress,
+  type BotConnectionState,
+  type BotConnector,
+  type BotConnectorStatus,
+  type BotPlatform,
+  type InboundBotMessage,
+  type OutboundBotMessage,
+  type OutboundSendOptions,
 } from "./contracts";
 import {
   InboundPipeline,
@@ -55,6 +57,8 @@ const FEISHU_DEFAULT_HEARTBEAT_TIMEOUT_MS = 30_000;
 const FEISHU_DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000;
 const FEISHU_APP_ID_PATTERN = /^cli_[0-9a-fA-F]{16}$/;
 const FEISHU_MESSAGE_EVENT = "im.message.receive_v1";
+/** A 30 MiB upload should not be cut off by the default 20s request timeout. */
+const FEISHU_FILE_UPLOAD_TIMEOUT_MS = 120_000;
 
 export interface AccessTokenProvider {
   getToken(signal?: AbortSignal): Promise<string>;
@@ -364,40 +368,48 @@ export class OfficialFeishuConnector implements BotConnector {
     return this.pipeline.onMessage(listener);
   }
 
-  async send(message: OutboundBotMessage): Promise<void> {
+  async send(message: OutboundBotMessage, options?: OutboundSendOptions): Promise<void> {
     if (message.platform !== this.platform) {
       throw new Error(
         `message platform ${message.platform} does not match connector platform ${this.platform}`,
       );
     }
-    const body = JSON.stringify({
-      receive_id: message.conversationId,
-      msg_type: "text",
-      content: JSON.stringify({ text: message.text }),
-    });
+    const attachments = message.attachments ?? [];
+    let progress = normalizeOutboundSendProgress(options?.progress, attachments.length);
+    if (!progress.textSent) {
+      const body = JSON.stringify({
+        receive_id: message.conversationId,
+        msg_type: "text",
+        content: JSON.stringify({ text: message.text }),
+      });
 
-    let token = await this.tokenProvider.getToken();
-    let response = await this.postMessage(token, body);
-    let parsed = parseJsonObject(response.body);
-    if (response.status === 401 || (asNumber(parsed?.code) ?? -1) === 99991663) {
-      // The cached tenant token was rejected. Drop it and retry once so an
-      // expired credential affects one reply instead of every reply for 2h.
-      this.tokenProvider.invalidate?.();
-      token = await this.tokenProvider.getToken();
-      response = await this.postMessage(token, body);
-      parsed = parseJsonObject(response.body);
+      let token = await this.tokenProvider.getToken();
+      let response = await this.postMessage(token, body);
+      let parsed = parseJsonObject(response.body);
+      if (response.status === 401 || (asNumber(parsed?.code) ?? -1) === 99991663) {
+        // The cached tenant token was rejected. Drop it and retry once so an
+        // expired credential affects one reply instead of every reply for 2h.
+        this.tokenProvider.invalidate?.();
+        token = await this.tokenProvider.getToken();
+        response = await this.postMessage(token, body);
+        parsed = parseJsonObject(response.body);
+      }
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error(
+          `feishu message send failed (HTTP ${response.status}, code ${asNumber(parsed?.code) ?? -1})`,
+        );
+      }
+      const code = asNumber(parsed?.code) ?? -1;
+      if (code !== 0) {
+        throw new Error(`feishu message send failed (code ${code})`);
+      }
+      progress = { textSent: true, attachmentsSent: progress.attachmentsSent };
+      await options?.onProgress?.(progress);
     }
-    if (response.status < 200 || response.status >= 300) {
-      throw new Error(
-        `feishu message send failed (HTTP ${response.status}, code ${asNumber(parsed?.code) ?? -1})`,
-      );
-    }
-    const code = asNumber(parsed?.code) ?? -1;
-    if (code !== 0) {
-      throw new Error(`feishu message send failed (code ${code})`);
-    }
-    for (const attachment of message.attachments ?? []) {
-      await this.sendFile(message.conversationId, attachment);
+    for (let index = progress.attachmentsSent; index < attachments.length; index += 1) {
+      await this.sendFile(message.conversationId, attachments[index]!);
+      progress = { textSent: true, attachmentsSent: index + 1 };
+      await options?.onProgress?.(progress);
     }
   }
 
@@ -428,6 +440,7 @@ export class OfficialFeishuConnector implements BotConnector {
           "Content-Type": `multipart/form-data; boundary=${boundary}`,
         },
         body: new Uint8Array(Buffer.concat([prefix, data, suffix])),
+        timeoutMs: FEISHU_FILE_UPLOAD_TIMEOUT_MS,
       });
     let response = await upload(token);
     let parsed = parseJsonObject(response.body);

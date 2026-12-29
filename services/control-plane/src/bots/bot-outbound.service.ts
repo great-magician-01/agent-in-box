@@ -151,6 +151,8 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
             reply_to_message_id: input.replyToMessageId ?? null,
             attachments_json: JSON.stringify(attachments),
             reply_msg_seq: rowReplySeq,
+            text_sent: 0,
+            attachments_sent: 0,
             identity_id: input.identityId ?? null,
             chat_id: input.chatId ?? null,
             authorization_mode:
@@ -261,6 +263,8 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
     reply_to_message_id: string | null;
     attachments_json: string;
     reply_msg_seq: number | null;
+    text_sent: number;
+    attachments_sent: number;
     identity_id: string | null;
     chat_id: string | null;
     authorization_mode: string;
@@ -312,7 +316,25 @@ export class BotOutboundService implements OnModuleInit, OnModuleDestroy {
         message.replyToMessageId = row.reply_to_message_id;
         if (row.reply_msg_seq !== null) message.msgSeq = row.reply_msg_seq;
       }
-      await connector.send(message);
+      await connector.send(message, {
+        progress: {
+          textSent: row.text_sent === 1,
+          attachmentsSent: Math.max(0, Number(row.attachments_sent) || 0),
+        },
+        // Persist each confirmed stage immediately. A retry then skips the
+        // text and any attachments the platform already accepted.
+        onProgress: async (progress) => {
+          await this.db
+            .updateTable("bot_outbound")
+            .set({
+              text_sent: progress.textSent ? 1 : 0,
+              attachments_sent: Math.max(0, Math.trunc(progress.attachmentsSent)),
+            })
+            .where("id", "=", row.id)
+            .where("state", "=", "sending")
+            .execute();
+        },
+      });
       const now = nowIso();
       await this.db
         .updateTable("bot_outbound")

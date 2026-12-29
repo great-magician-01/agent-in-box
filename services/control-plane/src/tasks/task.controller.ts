@@ -116,6 +116,11 @@ export class TaskController {
     );
     response.setHeader("Cache-Control", "no-store");
     stream.on("error", () => response.destroy());
+    // If the client disconnects mid-download, destroy the read stream so the
+    // verified file handle is closed instead of leaking until GC.
+    response.on("close", () => {
+      if (!stream.destroyed) stream.destroy();
+    });
     stream.pipe(response);
   }
 

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import fs from "node:fs";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -36,6 +37,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await ctx.close();
 });
 
@@ -71,6 +73,7 @@ async function addInbox(
       project_id: projectId,
       created_at: new Date().toISOString(),
       deleted_at: null,
+      content_removed_at: null,
     })
     .execute();
   return { id, storedPath, sha256, sizeBytes };
@@ -150,7 +153,7 @@ describe("task attachments", () => {
     );
     const service = fileService({ uploadFile } as unknown as GuestService);
     const staged = await service.stageAttachments(task.id);
-    const expected = `/home/worker/workspace/.agent-in-box/tasks/${task.id}/inputs/${file.id}.txt`;
+    const expected = `/home/worker/workspace/.agent-in-box/tasks/${task.id}/inputs/0.txt`;
     expect(staged.attachments[0]?.guestPath).toBe(expected);
     expect(staged.outputDirectory).toBe(
       `/home/worker/workspace/.agent-in-box/tasks/${task.id}/outputs`,
@@ -202,7 +205,7 @@ describe("task attachments", () => {
     const service = fileService({ uploadFile } as unknown as GuestService);
     const staged = await service.stageAttachments(task.id);
     expect(staged.attachments[0]?.guestPath).toBe(
-      `C:\\Users\\aib\\workspace\\.agent-in-box\\tasks\\${task.id}\\inputs\\${file.id}`,
+      `C:\\Users\\aib\\workspace\\.agent-in-box\\tasks\\${task.id}\\inputs\\0`,
     );
   });
 });
@@ -277,6 +280,84 @@ describe("task attachment release", () => {
       await expect(inbox.remove(file.id)).resolves.toMatchObject({ id: file.id });
     },
   );
+
+  it("retries byte deletion for a soft-deleted file still referenced by a task", async () => {
+    const inbox = inboxService(64);
+    const file = await uploadInbox(inbox, "locked.txt", "z".repeat(16));
+    const { task } = await tasks.create({ ...taskInput(), attachmentIds: [file.id] });
+    await ctx.app.db
+      .updateTable("tasks")
+      .set({ status: "failed" })
+      .where("id", "=", task.id)
+      .execute();
+    const storedPath = path.join(inboxRoot, `${file.id}-locked.txt`);
+    const rm = vi.spyOn(fs.promises, "rm").mockRejectedValueOnce(new Error("locked by reader"));
+    await expect(inbox.remove(file.id)).resolves.toMatchObject({ id: file.id });
+    rm.mockRestore();
+    await expect(readFile(storedPath)).resolves.toBeInstanceOf(Buffer);
+    expect(
+      await ctx.app.db
+        .selectFrom("inbox_files")
+        .select(["deleted_at", "content_removed_at"])
+        .where("id", "=", file.id)
+        .executeTakeFirst(),
+    ).toMatchObject({ deleted_at: expect.any(String), content_removed_at: null });
+
+    const purged = await inbox.purgeDeleted();
+    expect(purged.filesRemoved).toBe(1);
+    expect(purged.rowsRemoved).toBe(0);
+    await expect(readFile(storedPath)).rejects.toMatchObject({ code: "ENOENT" });
+    // The historical attachment row keeps its metadata, but bytes are not retried again.
+    expect((await inbox.purgeDeleted()).filesRemoved).toBe(0);
+    expect(
+      await ctx.app.db
+        .selectFrom("inbox_files")
+        .select("content_removed_at")
+        .where("id", "=", file.id)
+        .executeTakeFirst(),
+    ).toMatchObject({ content_removed_at: expect.any(String) });
+  });
+
+  it("rejects attachments when the workspace path cannot fit a Guest task directory", async () => {
+    const longWorkspace = `/${"w".repeat(190)}`;
+    await ctx.app.db
+      .updateTable("project_vm_bindings")
+      .set({ guest_workspace_path: longWorkspace })
+      .where("project_id", "=", ctx.projectId)
+      .where("vm_id", "=", ctx.vmId)
+      .execute();
+    const file = await addInbox("note.txt", "content");
+    await expect(tasks.create({ ...taskInput(), attachmentIds: [file.id] })).rejects.toMatchObject({
+      code: "validation_failed",
+      message: expect.stringContaining("工作区路径过长"),
+    });
+  });
+
+  it("keeps attachment paths within the Guest limit for long but usable workspaces", async () => {
+    const workspace = `/${"w".repeat(155)}`;
+    await ctx.app.db
+      .updateTable("project_vm_bindings")
+      .set({ guest_workspace_path: workspace })
+      .where("project_id", "=", ctx.projectId)
+      .where("vm_id", "=", ctx.vmId)
+      .execute();
+    const file = await addInbox("note.txt", "long workspace");
+    const { task } = await tasks.create({ ...taskInput(), attachmentIds: [file.id] });
+    const uploadFile = vi.fn(
+      async (_vmId: string, input: { guestPath: string; sizeBytes: number; sha256: string }) => ({
+        path: input.guestPath,
+        sizeBytes: input.sizeBytes,
+        sha256: input.sha256,
+      }),
+    );
+    const service = fileService({ uploadFile } as unknown as GuestService);
+    const staged = await service.stageAttachments(task.id);
+    expect(staged.attachments[0]?.guestPath).toBe(
+      `${workspace}/.agent-in-box/tasks/${task.id}/inputs/0.txt`,
+    );
+    expect(staged.attachments[0]!.guestPath!.length).toBeLessThanOrEqual(240);
+    expect(staged.outputDirectory.length).toBeLessThanOrEqual(240);
+  });
 });
 
 describe("task artifact pullback", () => {
@@ -302,10 +383,24 @@ describe("task artifact pullback", () => {
       name: "report.txt",
       mediaType: "text/plain",
     };
-    const descriptor = await service.pullArtifact(task.id, input, 1024);
+    const staged = await service.stageArtifact(task.id, input, 1024);
+    // Downloads stay in the private staging tree until finalize() is called.
+    expect(downloadFile).toHaveBeenCalledTimes(1);
+    expect(downloadFile.mock.calls[0]?.[1].destination).toContain(`${path.sep}.staging${path.sep}`);
+    await expect(
+      readFile(artifactPath(artifactRoot, staged.descriptor.relativePath)),
+    ).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    const descriptor = await staged.finalize();
     const stored = artifactPath(artifactRoot, descriptor.relativePath);
     expect(await readFile(stored, "utf8")).toBe(content);
-    await service.pullArtifact(task.id, input, 1024);
+    // The SHA-256 is a directory segment, so the basename stays clean for bot uploads.
+    expect(descriptor.relativePath).toBe(`tasks/${task.id}/${sha256}/report.txt`);
+    expect(path.posix.basename(descriptor.relativePath)).toBe("report.txt");
+    expect(await readdir(path.join(artifactRoot, ".staging"))).toEqual([]);
+    const reused = await service.stageArtifact(task.id, input, 1024);
+    await reused.discard();
     expect(downloadFile).toHaveBeenCalledTimes(1);
 
     await tasks.complete(task.id, { summary: "done", artifacts: [descriptor] });
@@ -324,7 +419,7 @@ describe("task artifact pullback", () => {
     const downloadFile = vi.fn();
     const service = fileService({ downloadFile } as unknown as GuestService);
     await expect(
-      service.pullArtifact(
+      service.stageArtifact(
         task.id,
         {
           path: "/home/worker/workspace/large.bin",
@@ -335,5 +430,64 @@ describe("task artifact pullback", () => {
       ),
     ).rejects.toMatchObject({ code: "validation_failed" });
     expect(downloadFile).not.toHaveBeenCalled();
+  });
+
+  it("cleans staged bytes on discard and after a rolled-back finalize", async () => {
+    const content = "staged artifact";
+    const sha256 = createHash("sha256").update(content).digest("hex");
+    const downloadFile = vi.fn(async (_vmId: string, input: { destination: string }) => {
+      await writeFile(input.destination, content);
+      return { sizeBytes: Buffer.byteLength(content), sha256 };
+    });
+    const service = fileService({ downloadFile } as unknown as GuestService);
+    const { task } = await tasks.create(taskInput("produce artifact"));
+    const input = {
+      path: "/home/worker/workspace/report.txt",
+      sha256,
+      sizeBytes: Buffer.byteLength(content),
+      name: "report.txt",
+    };
+
+    const discarded = await service.stageArtifact(task.id, input, 1024);
+    await discarded.discard();
+    expect(await readdir(path.join(artifactRoot, ".staging"))).toEqual([]);
+    await expect(
+      readFile(artifactPath(artifactRoot, discarded.descriptor.relativePath)),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+
+    const rolledBack = await service.stageArtifact(task.id, input, 1024);
+    const descriptor = await rolledBack.finalize();
+    expect(await readFile(artifactPath(artifactRoot, descriptor.relativePath), "utf8")).toBe(
+      content,
+    );
+    await rolledBack.discard();
+    await expect(
+      readFile(artifactPath(artifactRoot, descriptor.relativePath)),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("removes partial staging bytes when the Guest download fails", async () => {
+    const downloadFile = vi.fn(async (_vmId: string, input: { destination: string }) => {
+      await writeFile(input.destination, "partial");
+      throw new Error("connection reset");
+    });
+    const service = fileService({ downloadFile } as unknown as GuestService);
+    const { task } = await tasks.create(taskInput("produce artifact"));
+    await expect(
+      service.stageArtifact(
+        task.id,
+        {
+          path: "/home/worker/workspace/report.txt",
+          sha256: "b".repeat(64),
+          sizeBytes: 7,
+          name: "report.txt",
+        },
+        1024,
+      ),
+    ).rejects.toThrow("connection reset");
+    expect(await readdir(path.join(artifactRoot, ".staging"))).toEqual([]);
+    await expect(readdir(path.join(artifactRoot, "tasks"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
   });
 });

@@ -8,7 +8,11 @@ export interface HttpRequest {
   headers?: Readonly<Record<string, string>>;
   body?: string | Uint8Array;
   signal?: AbortSignal;
+  /** Per-request timeout; defaults to 20 seconds. Large uploads pass a longer budget. */
+  timeoutMs?: number;
 }
+
+export const DEFAULT_BOT_HTTP_TIMEOUT_MS = 20_000;
 
 export interface HttpResponse {
   status: number;
@@ -25,8 +29,11 @@ export const fetchHttpClient: HttpClient = async (request) => {
     // to another host.
     redirect: "error",
     signal: request.signal
-      ? AbortSignal.any([request.signal, AbortSignal.timeout(20_000)])
-      : AbortSignal.timeout(20_000),
+      ? AbortSignal.any([
+          request.signal,
+          AbortSignal.timeout(request.timeoutMs ?? DEFAULT_BOT_HTTP_TIMEOUT_MS),
+        ])
+      : AbortSignal.timeout(request.timeoutMs ?? DEFAULT_BOT_HTTP_TIMEOUT_MS),
   };
   if (request.headers) {
     init.headers = request.headers;

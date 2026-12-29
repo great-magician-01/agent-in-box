@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { OutboundBotMessage } from "@agent-in-box/bot-connector";
+import type { OutboundBotMessage, OutboundSendOptions } from "@agent-in-box/bot-connector";
 import type { QqOutboundBotMessage } from "@agent-in-box/bot-connector";
 import type { BotConnectorService } from "./bot-connector.service";
 import { BotAccountService } from "./bot-account.service";
@@ -146,5 +146,75 @@ describe("BotOutboundService attachments", () => {
           .executeTakeFirst()
       )?.reply_msg_seq,
     ).toBe(1);
+  });
+
+  it("persists delivery stages so a failed attachment retry skips the sent text", async () => {
+    const outbox = new OutboxRepository(ctx.app.db);
+    const settings = new SettingsService(ctx.app.db);
+    const accounts = new BotAccountService(ctx.app.db, settings, outbox);
+    const account = await accounts.create({
+      platform: "qq",
+      name: "QQ retry bot",
+      appId: "1020304051",
+      credentialProviderId: "bot-credential",
+      enabled: true,
+    });
+    await accounts.setActiveDevice(true);
+    let clock = Date.parse("2026-01-01T00:00:00.000Z");
+    const calls: Array<{ message: OutboundBotMessage; options: OutboundSendOptions | undefined }> =
+      [];
+    let failFirst = true;
+    const connectors = {
+      getConnected: () => ({
+        send: async (message: OutboundBotMessage, options?: OutboundSendOptions) => {
+          calls.push({ message, options });
+          const start = options?.progress ?? { textSent: false, attachmentsSent: 0 };
+          if (!start.textSent) {
+            await options?.onProgress?.({ textSent: true, attachmentsSent: 0 });
+          }
+          if (failFirst) {
+            failFirst = false;
+            throw new Error("attachment upload failed");
+          }
+          await options?.onProgress?.({ textSent: true, attachmentsSent: 1 });
+        },
+      }),
+    } as unknown as BotConnectorService;
+    const outbound = new BotOutboundService(ctx.app.db, connectors, accounts, outbox, {
+      autoTick: false,
+      now: () => new Date(clock),
+    });
+    await outbound.enqueue({
+      accountId: account.id,
+      platform: "qq",
+      conversationId: "group:open",
+      text: "artifact",
+      kind: "task-artifact",
+      dedupeKey: "qq-retry-1",
+      replyToMessageId: "incoming-1",
+      attachments: ["D:\\AgentInBox\\artifacts\\tasks\\task\\report.txt"],
+      authorizationMode: "local",
+    });
+    expect(await outbound.flush()).toBe(0);
+    expect(
+      await ctx.app.db
+        .selectFrom("bot_outbound")
+        .select(["state", "attempts", "text_sent", "attachments_sent"])
+        .where("dedupe_key", "=", "qq-retry-1")
+        .executeTakeFirst(),
+    ).toEqual({ state: "pending", attempts: 1, text_sent: 1, attachments_sent: 0 });
+
+    clock += 60_000;
+    expect(await outbound.flush()).toBe(1);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.options?.progress).toEqual({ textSent: false, attachmentsSent: 0 });
+    expect(calls[1]?.options?.progress).toEqual({ textSent: true, attachmentsSent: 0 });
+    expect(
+      await ctx.app.db
+        .selectFrom("bot_outbound")
+        .select(["state", "text_sent", "attachments_sent"])
+        .where("dedupe_key", "=", "qq-retry-1")
+        .executeTakeFirst(),
+    ).toEqual({ state: "sent", text_sent: 1, attachments_sent: 1 });
   });
 });

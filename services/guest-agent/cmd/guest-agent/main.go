@@ -95,6 +95,7 @@ func main() {
 	verifyRoots := flag.String("verify-roots", defaultVerifyRoots(), "path-list-separated absolute guest roots allowed for read-only completion file evidence (';' on Windows, ':' on Linux)")
 	workspaceRoots := flag.String("workspace-roots", defaultWorkspaceRoots(), "path-list-separated absolute guest roots allowed for project workspace archive and restore")
 	maxWorkspaceArchiveBytes := flag.Int64("workspace-max-bytes", 512<<20, "largest workspace archive accepted or produced (capped at 512 MiB)")
+	maxFileTransferBytes := flag.Int64("file-transfer-max-bytes", 256<<20, "largest single task attachment upload or artifact download in bytes (default 256 MiB)")
 	allowedClientCIDRs := flag.String("allowed-client-cidrs", "10.0.2.2/32", "comma-separated client CIDRs allowed to call the authenticated API; empty is rejected")
 	flag.Parse()
 
@@ -124,6 +125,7 @@ func main() {
 		VerifyRoots:              splitVerifyRoots(*verifyRoots),
 		WorkspaceRoots:           splitVerifyRoots(*workspaceRoots),
 		MaxWorkspaceArchiveBytes: *maxWorkspaceArchiveBytes,
+		MaxFileTransferBytes:     *maxFileTransferBytes,
 		AllowedClientCIDRs:       clientCIDRs,
 	})
 	if len(clientCIDRs) == 0 {

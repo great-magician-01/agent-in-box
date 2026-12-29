@@ -734,25 +734,30 @@ describe("CuaExecutionService", () => {
     expect(events).toEqual(expect.arrayContaining(["worker.completion_verified"]));
   });
 
-  it("pulls declared artifacts into host verification before completing", async () => {
+  it("stages declared artifacts and places them atomically before completing", async () => {
     const content = Buffer.from("host artifact");
     const sha256 = createHash("sha256").update(content).digest("hex");
     let root = "";
-    const pullArtifact = vi.fn(async () => {
-      const relativePath = "tasks/test/report.txt";
-      const destination = path.join(root, "artifacts", ...relativePath.split("/"));
-      await mkdir(path.dirname(destination), { recursive: true });
-      await writeFile(destination, content);
-      return {
-        relativePath,
-        sha256,
-        sizeBytes: content.byteLength,
-        name: "report.txt",
-        mediaType: "text/plain",
-      };
-    });
+    const discard = vi.fn(async () => undefined);
+    const descriptor = {
+      relativePath: `tasks/test/${sha256}/report.txt`,
+      sha256,
+      sizeBytes: content.byteLength,
+      name: "report.txt",
+      mediaType: "text/plain",
+    };
+    const stageArtifact = vi.fn(async () => ({
+      descriptor,
+      finalize: async () => {
+        const destination = path.join(root, "artifacts", ...descriptor.relativePath.split("/"));
+        await mkdir(path.dirname(destination), { recursive: true });
+        await writeFile(destination, content);
+        return descriptor;
+      },
+      discard,
+    }));
     const h = await createHarness({
-      taskFiles: { pullArtifact } as unknown as TaskFileService,
+      taskFiles: { stageArtifact } as unknown as TaskFileService,
     });
     root = h.ctx.dir;
     try {
@@ -768,11 +773,12 @@ describe("CuaExecutionService", () => {
           },
         ],
       });
-      expect(pullArtifact).toHaveBeenCalledWith(
+      expect(stageArtifact).toHaveBeenCalledWith(
         h.taskId,
         expect.objectContaining({ path: "/home/worker/workspace/report.txt" }),
         expect.any(Number),
       );
+      expect(discard).not.toHaveBeenCalled();
       const detail = await h.tasks.detail(h.taskId);
       expect(detail.task.status).toBe("completed");
       expect(detail.artifacts).toHaveLength(1);
@@ -781,6 +787,51 @@ describe("CuaExecutionService", () => {
         sha256,
         sizeBytes: content.byteLength,
       });
+    } finally {
+      await h.ctx.close();
+    }
+  });
+
+  it("discards staged artifacts when completion fails after download", async () => {
+    const content = Buffer.from("rejected artifact");
+    const sha256 = createHash("sha256").update(content).digest("hex");
+    const discard = vi.fn(async () => undefined);
+    const descriptor = {
+      relativePath: `tasks/test/${sha256}/report.txt`,
+      sha256,
+      sizeBytes: content.byteLength,
+      name: "report.txt",
+      mediaType: "text/plain",
+    };
+    const stageArtifact = vi.fn(async () => ({
+      descriptor,
+      finalize: async () => descriptor,
+      discard,
+    }));
+    const h = await createHarness({
+      taskFiles: { stageArtifact } as unknown as TaskFileService,
+    });
+    try {
+      const commit = vi
+        .spyOn(h.tasks, "complete")
+        .mockRejectedValueOnce(new PersistenceError("conflict", "任务已取消"));
+      await expect(
+        h.cua.complete(h.token, {
+          summary: "报告已回传",
+          evidence: [{ type: "process", name: "worker" }],
+          artifacts: [
+            {
+              path: "/home/worker/workspace/report.txt",
+              sha256,
+              sizeBytes: content.byteLength,
+              name: "report.txt",
+            },
+          ],
+        }),
+      ).rejects.toMatchObject({ code: "conflict" });
+      expect(commit).toHaveBeenCalledTimes(1);
+      expect(discard).toHaveBeenCalledTimes(1);
+      expect((await h.tasks.get(h.taskId))?.status).toBe("running");
     } finally {
       await h.ctx.close();
     }

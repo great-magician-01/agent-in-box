@@ -346,7 +346,17 @@ describe("WorkerRuntimeService", () => {
           mediaType: "application/octet-stream",
           sizeBytes: 4,
           sha256: "a".repeat(64),
-          guestPath: `/home/worker/workspace/.agent-in-box/tasks/${taskId}/inputs/inbox-image.png`,
+          guestPath: `/home/worker/workspace/.agent-in-box/tasks/${taskId}/inputs/0.png`,
+          createdAt: new Date().toISOString(),
+        },
+        {
+          taskId,
+          inboxFileId: "oversized-image",
+          name: "large.png",
+          mediaType: "application/octet-stream",
+          sizeBytes: 20 * 1024 * 1024 + 1,
+          sha256: "b".repeat(64),
+          guestPath: `/home/worker/workspace/.agent-in-box/tasks/${taskId}/inputs/1.png`,
           createdAt: new Date().toISOString(),
         },
       ],
@@ -365,10 +375,13 @@ describe("WorkerRuntimeService", () => {
     await waitFor(() => harness.connection.prompts.length === 1, "attachment prompt");
     expect(stageAttachments).toHaveBeenCalledWith(prompted.taskId);
     expect(harness.connection.prompts[0]).toContain("input.png =>");
+    expect(harness.connection.prompts[0]).toContain("large.png =>");
     expect(harness.connection.prompts[0]).toContain("/outputs");
     expect(harness.connection.promptImages[0]).toBeUndefined();
+    // Images above Pi's 20 MiB limit stay regular Guest files instead of
+    // failing the Worker turn as image inputs.
     expect(harness.connection.promptAttachments[0]).toEqual([
-      `/home/worker/workspace/.agent-in-box/tasks/${prompted.taskId}/inputs/inbox-image.png`,
+      `/home/worker/workspace/.agent-in-box/tasks/${prompted.taskId}/inputs/0.png`,
     ]);
   });
 

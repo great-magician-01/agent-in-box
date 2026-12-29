@@ -306,6 +306,7 @@ func (s *Server) capabilities(w http.ResponseWriter, r *http.Request) {
 		ProtocolVersion: protocolVersion,
 		AgentVersion:    s.agentVersion,
 		Platform:        runtime.GOOS,
+		FileTransfer:    true,
 	}
 	if s.desktop != nil {
 		info, err := s.desktop.Info(r.Context())

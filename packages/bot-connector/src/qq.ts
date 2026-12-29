@@ -39,7 +39,13 @@ import {
   type ResolvedBotConnection,
 } from "./connection";
 import type { BotConnectorLogger } from "./logger";
-import type { BotConnectorStatus, InboundBotMessage, OutboundBotMessage } from "./contracts";
+import {
+  normalizeOutboundSendProgress,
+  type BotConnectorStatus,
+  type InboundBotMessage,
+  type OutboundBotMessage,
+  type OutboundSendOptions,
+} from "./contracts";
 import {
   asNumber,
   asRecord,
@@ -65,6 +71,31 @@ const QQ_GROUP_AND_C2C_INTENT = 1 << 25;
 const QQ_DEFAULT_HEARTBEAT_MS = 45_000;
 const QQ_HEARTBEAT_MIN_MS = 10;
 const QQ_RATE_LIMIT_RECONNECT_DELAY_MS = 60_000;
+/** QQ rejects a reused passive-reply msg_id + msg_seq pair with this code. */
+const QQ_DUPLICATE_MESSAGE_ERROR_CODE = 40054005;
+
+/**
+ * QQ deduplicates passive replies by msg_id + msg_seq. When a partially
+ * delivered reply is retried (for example the process stopped after the text
+ * was sent but before progress was persisted), the platform reports the
+ * already-delivered message as a duplicate. Only passive replies can be
+ * treated as delivered in that case; proactive sends keep failing loudly.
+ */
+function isQqDuplicateReply(
+  status: number,
+  body: Record<string, unknown> | null,
+  errCode: number | undefined,
+  passiveReply: boolean,
+): boolean {
+  if (!passiveReply) return false;
+  if (errCode === QQ_DUPLICATE_MESSAGE_ERROR_CODE) return true;
+  const message = asString(body?.message) ?? asString(body?.msg) ?? "";
+  return (
+    status >= 400 &&
+    status < 500 &&
+    /duplicate|dedup|repeated|already (?:sent|used)|重复|已发送|去重/i.test(message)
+  );
+}
 
 const QQ_MESSAGE_EVENT_TYPES = new Set([
   "C2C_MESSAGE_CREATE",
@@ -347,51 +378,73 @@ export class QqProtocol implements BotProtocol {
     return code === 4008 ? this.options.rateLimitReconnectDelayMs : undefined;
   }
 
-  async sendMessage(message: OutboundBotMessage): Promise<void> {
+  async sendMessage(
+    message: OutboundBotMessage,
+    _transport?: unknown,
+    options?: OutboundSendOptions,
+  ): Promise<void> {
     const typed = message as QqOutboundBotMessage;
+    const attachments = message.attachments ?? [];
+    let progress = normalizeOutboundSendProgress(options?.progress, attachments.length);
     const { scene, openId } = parseQqConversationId(message.conversationId);
     if (scene !== "group" && scene !== "c2c") {
       throw new Error(`unsupported qq conversation scene: ${String(scene)}`);
     }
-    const token = await this.options.tokenProvider.getToken();
-    const path =
-      scene === "group"
-        ? `/v2/groups/${encodeURIComponent(openId)}/messages`
-        : `/v2/users/${encodeURIComponent(openId)}/messages`;
+    if (!progress.textSent) {
+      const token = await this.options.tokenProvider.getToken();
+      const path =
+        scene === "group"
+          ? `/v2/groups/${encodeURIComponent(openId)}/messages`
+          : `/v2/users/${encodeURIComponent(openId)}/messages`;
 
-    const body: Record<string, unknown> = {
-      msg_type: 0,
-      content: message.text,
-    };
-    if (typed.replyToMessageId) {
-      body.msg_id = typed.replyToMessageId;
-      body.msg_seq = typed.msgSeq ?? 1;
-    }
+      const body: Record<string, unknown> = {
+        msg_type: 0,
+        content: message.text,
+      };
+      if (typed.replyToMessageId) {
+        body.msg_id = typed.replyToMessageId;
+        body.msg_seq = typed.msgSeq ?? 1;
+      }
 
-    const response = await this.options.httpClient({
-      url: joinApiUrl(this.options.apiBase, path),
-      method: "POST",
-      headers: {
-        Authorization: `QQBot ${token}`,
-        "Content-Type": "application/json; charset=utf-8",
-      },
-      body: JSON.stringify(body),
-    });
-    const responseBody = parseJsonObject(response.body);
-    const errCode = asNumber(responseBody?.err_code);
-    if (
-      response.status < 200 ||
-      response.status >= 300 ||
-      (errCode !== undefined && errCode !== 0)
-    ) {
-      throw new Error(
-        `qq message send failed (HTTP ${response.status}, err_code ${errCode ?? -1})`,
-      );
+      const response = await this.options.httpClient({
+        url: joinApiUrl(this.options.apiBase, path),
+        method: "POST",
+        headers: {
+          Authorization: `QQBot ${token}`,
+          "Content-Type": "application/json; charset=utf-8",
+        },
+        body: JSON.stringify(body),
+      });
+      const responseBody = parseJsonObject(response.body);
+      const errCode = asNumber(responseBody?.err_code) ?? asNumber(responseBody?.code);
+      if (
+        response.status < 200 ||
+        response.status >= 300 ||
+        (errCode !== undefined && errCode !== 0)
+      ) {
+        if (
+          !isQqDuplicateReply(
+            response.status,
+            responseBody,
+            errCode,
+            Boolean(typed.replyToMessageId),
+          )
+        ) {
+          throw new Error(
+            `qq message send failed (HTTP ${response.status}, err_code ${errCode ?? -1})`,
+          );
+        }
+        // A previous attempt already delivered this passive reply.
+      }
+      progress = { textSent: true, attachmentsSent: progress.attachmentsSent };
+      await options?.onProgress?.(progress);
     }
     // The text message consumed the caller's sequence. QQ rejects repeated
     // msg_id + msg_seq pairs, so each attachment uses the next sequence.
-    for (const [index, attachment] of (message.attachments ?? []).entries()) {
-      await this.sendFile(message, attachment, index + 1);
+    for (let index = progress.attachmentsSent; index < attachments.length; index += 1) {
+      await this.sendFile(message, attachments[index]!, index + 1);
+      progress = { textSent: true, attachmentsSent: index + 1 };
+      await options?.onProgress?.(progress);
     }
   }
 
@@ -452,11 +505,14 @@ export class QqProtocol implements BotProtocol {
       body: JSON.stringify(body),
     });
     const sentBody = parseJsonObject(sent.body);
-    const errCode = asNumber(sentBody?.err_code);
+    const errCode = asNumber(sentBody?.err_code) ?? asNumber(sentBody?.code);
     if (sent.status < 200 || sent.status >= 300 || (errCode !== undefined && errCode !== 0)) {
-      throw new Error(
-        `qq file message send failed (HTTP ${sent.status}, err_code ${errCode ?? -1})`,
-      );
+      if (!isQqDuplicateReply(sent.status, sentBody, errCode, Boolean(typed.replyToMessageId))) {
+        throw new Error(
+          `qq file message send failed (HTTP ${sent.status}, err_code ${errCode ?? -1})`,
+        );
+      }
+      // This attachment message was delivered by a previous attempt.
     }
   }
 

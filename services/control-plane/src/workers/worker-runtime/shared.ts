@@ -71,10 +71,11 @@ export async function requireVm(
   powerState: string;
   storageRoot: string;
   osFamily: string;
+  targetKind: "vm" | "ssh";
 }> {
   const row = await ctx.db
     .selectFrom("vm_instances")
-    .select(["id", "power_state", "storage_root", "os_family"])
+    .select(["id", "power_state", "storage_root", "os_family", "target_kind"])
     .where("id", "=", vmId)
     .executeTakeFirst();
   if (!row) throw new PersistenceError("not_found", `VM 不存在：${vmId}`);
@@ -83,6 +84,7 @@ export async function requireVm(
     powerState: row.power_state,
     storageRoot: row.storage_root,
     osFamily: row.os_family,
+    targetKind: row.target_kind === "ssh" ? "ssh" : "vm",
   };
 }
 

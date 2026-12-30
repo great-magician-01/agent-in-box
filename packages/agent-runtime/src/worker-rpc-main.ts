@@ -18,6 +18,7 @@ async function main(): Promise<void> {
     "extensions",
     "plugin-development-extension.js",
   );
+  const workspaceExtensionPath = path.join(__dirname, "..", "extensions", "workspace-extension.js");
   const piLaunch = resolvePiLaunch();
   const engine = new PiWorkerEngine({
     sessionRoot,
@@ -25,6 +26,7 @@ async function main(): Promise<void> {
     argsPrefix: piLaunch.argsPrefix,
     subagentExtensionPath,
     developmentExtensionPath,
+    workspaceExtensionPath,
     ...(extensionPath ? { extensionPaths: [extensionPath] } : {}),
     engineVersion: process.env.AGENT_IN_BOX_PI_VERSION?.trim() || PI_ENGINE_VERSION,
     sessionVersion: PI_SESSION_FORMAT_VERSION,

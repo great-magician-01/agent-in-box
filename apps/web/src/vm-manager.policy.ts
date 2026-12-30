@@ -9,7 +9,10 @@ import type {
   VmSnapshotRecord,
   TaskStatus,
 } from "@agent-in-box/protocol";
-import { formatBytes, VM_POWER_STATE_LABELS } from "./format";
+import { Camera, Power, Trash2 } from "lucide-react";
+import { SSH_POWER_STATUS_LABELS, executionTargetStatusLabel, formatBytes } from "./format";
+import type { MoreMenuItem } from "./ui";
+import type { DetailTab } from "./vm-manager/types";
 
 export const GIB = 1024 * 1024 * 1024;
 
@@ -239,6 +242,13 @@ export function guestHealthFor(
   view: VmInstanceView,
   supervisorAvailable: boolean,
 ): GuestHealthState {
+  if (view.vm.targetKind === "ssh") {
+    const power = effectivePower(view);
+    if (view.ssh?.connectionPhase === "error" || power === "error") return "unreachable";
+    if (power === "running") return "healthy";
+    if (power === "starting") return "starting";
+    return "unknown";
+  }
   if (!supervisorAvailable) return "unknown";
   const power = effectivePower(view);
   if (power !== "running") return "unknown";
@@ -246,7 +256,13 @@ export function guestHealthFor(
 }
 
 export function powerLabelFor(view: VmInstanceView, supervisorAvailable: boolean): string {
-  return `${supervisorAvailable ? "" : "最后已知："}${VM_POWER_STATE_LABELS[effectivePower(view)]}`;
+  if (view.vm.targetKind === "ssh") {
+    if (view.ssh?.connectionPhase === "connecting" && effectivePower(view) !== "running") {
+      return SSH_POWER_STATUS_LABELS.starting;
+    }
+    return executionTargetStatusLabel(view.vm);
+  }
+  return `${supervisorAvailable ? "" : "最后已知："}${executionTargetStatusLabel(view.vm)}`;
 }
 
 export function diskPercentFor(view: VmInstanceView): number | null {
@@ -271,7 +287,12 @@ export function healthDotClass(health: GuestHealthState): string {
   return healthPillClass(health);
 }
 
-export function powerPillTone(power: VmPowerState, supervisorAvailable: boolean): string {
+export function powerPillTone(
+  power: VmPowerState,
+  supervisorAvailable: boolean,
+  targetKind?: "vm" | "ssh",
+): string {
+  if (targetKind === "ssh") return powerPillClass(power);
   if (!supervisorAvailable) return power === "error" ? "bad" : "warn";
   return powerPillClass(power);
 }
@@ -307,4 +328,63 @@ export function taskStatusPillClass(status: TaskStatus): string {
     default:
       return "";
   }
+}
+
+/** Overflow menu items per target kind — SSH targets never expose snapshots or force-stop. */
+export function buildVmMoreMenuItems(options: {
+  selectedView: VmInstanceView | null;
+  selectedPower: VmPowerState | null;
+  selectedBusy: boolean;
+  supervisorAvailable: boolean;
+  onChangeTab(tab: DetailTab): void;
+  onForceStop(view: VmInstanceView): void;
+  onDelete(view: VmInstanceView): void;
+}): MoreMenuItem[] {
+  const { selectedView, selectedPower, selectedBusy, supervisorAvailable } = options;
+  if (!selectedView) return [];
+  if (selectedView.vm.targetKind === "ssh") {
+    return [
+      {
+        id: "delete",
+        label: "删除执行目标…",
+        description:
+          selectedPower === "stopped" ? "移除目标记录（保留 SSH 连接档案）" : "需先断开连接",
+        icon: Trash2,
+        danger: true,
+        disabled: selectedBusy || selectedPower !== "stopped",
+        onSelect: () => options.onDelete(selectedView),
+      },
+    ];
+  }
+  return [
+    {
+      id: "snapshots",
+      label: "查看快照",
+      description: "创建或恢复整机快照",
+      icon: Camera,
+      onSelect: () => options.onChangeTab("snapshots"),
+    },
+    {
+      id: "force-stop",
+      label: "强制停止…",
+      description: "立即终止进程，可能丢失未保存的数据",
+      icon: Power,
+      danger: true,
+      disabled:
+        !supervisorAvailable ||
+        selectedBusy ||
+        (selectedPower !== "running" && selectedPower !== "suspended" && selectedPower !== "error"),
+      onSelect: () => options.onForceStop(selectedView),
+    },
+    {
+      id: "delete",
+      label: "删除虚拟机…",
+      description:
+        selectedPower === "stopped" ? "移除记录、覆盖盘和整机快照，不可恢复" : "需先停止虚拟机",
+      icon: Trash2,
+      danger: true,
+      disabled: !supervisorAvailable || selectedBusy || selectedPower !== "stopped",
+      onSelect: () => options.onDelete(selectedView),
+    },
+  ];
 }

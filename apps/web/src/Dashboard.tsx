@@ -14,6 +14,7 @@ import {
   MessageSquare,
   Palette,
   Plug,
+  Server,
   Shield,
   Sparkles,
   Wrench,
@@ -65,6 +66,9 @@ const SchedulePanel = lazy(() =>
 const ModelAnalytics = lazy(() =>
   import("./ModelAnalytics").then((module) => ({ default: module.ModelAnalytics })),
 );
+const SshSettings = lazy(() =>
+  import("./SshSettings").then((module) => ({ default: module.SshSettings })),
+);
 
 const SETTINGS_NAV_GROUPS: Array<{
   label: string;
@@ -83,6 +87,7 @@ const SETTINGS_NAV_GROUPS: Array<{
     items: [
       { id: "general", label: "通用", icon: Palette },
       { id: "runtime", label: "运行环境", icon: Wrench },
+      { id: "ssh", label: "SSH 远程主机", icon: Server },
       { id: "storage", label: "存储", icon: Database },
       { id: "security", label: "安全", icon: Shield },
       { id: "diagnostics", label: "诊断", icon: Activity },
@@ -309,6 +314,14 @@ export function Dashboard({
                 <div className="set-panel">
                   <Suspense fallback={<LoadingState label="正在加载机器人…" />}>
                     <BotManager bridge={bridge} />
+                  </Suspense>
+                </div>
+              )}
+
+              {settingsSection === "ssh" && (
+                <div className="set-panel">
+                  <Suspense fallback={<LoadingState label="正在加载 SSH 远程主机设置…" />}>
+                    <SshSettings />
                   </Suspense>
                 </div>
               )}

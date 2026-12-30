@@ -1,13 +1,14 @@
 /* eslint-disable react-hooks/set-state-in-effect -- selected server records initialize binding form defaults */
-import { useEffect, useMemo, useState } from "react";
-import type { ProjectBindingView, ProjectDetail, VmInstanceRecord } from "@agent-in-box/protocol";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type {
+  ProjectBindingView,
+  ProjectDetail,
+  VmInstanceRecord,
+  VmInstanceView,
+} from "@agent-in-box/protocol";
 import { api } from "../api";
 import type { ToastApi } from "../ui";
-import {
-  DEFAULT_LINUX_WORKSPACE,
-  DEFAULT_WINDOWS_WORKSPACE,
-  defaultGuestWorkspace,
-} from "./projectManagerModel";
+import { DEFAULT_LINUX_WORKSPACE, defaultGuestWorkspace } from "./projectManagerModel";
 
 interface UseProjectManagerBindingsInput {
   detail: ProjectDetail | null;
@@ -19,7 +20,11 @@ interface UseProjectManagerBindingsInput {
   toast: ToastApi;
 }
 
-/** Owns the add-binding form, workspace defaulting and unbind confirmation state. */
+/**
+ * Owns the add-binding form, workspace defaulting and unbind confirmation state.
+ * Fetches VmInstanceView entries (api.vms().items) so SSH targets are selectable
+ * and their `ssh.defaultWorkspacePath` seeds the editable workspace input.
+ */
 export function useProjectManagerBindings({
   detail,
   vms,
@@ -27,47 +32,105 @@ export function useProjectManagerBindings({
   toast,
 }: UseProjectManagerBindingsInput) {
   const [bindVmId, setBindVmId] = useState("");
-  const [bindPath, setBindPath] = useState(DEFAULT_LINUX_WORKSPACE);
+  const [bindPath, setBindPathState] = useState(DEFAULT_LINUX_WORKSPACE);
   const [bindPrimary, setBindPrimary] = useState(false);
   const [unbindError, setUnbindError] = useState<string | null>(null);
   const [unbindTarget, setUnbindTarget] = useState<ProjectBindingView | null>(null);
+  const [vmViews, setVmViews] = useState<VmInstanceView[]>([]);
+  const userEditedPathRef = useRef(false);
+
+  useEffect(() => {
+    let active = true;
+    if (typeof api.vms !== "function") return;
+    void api
+      .vms()
+      .then((list) => {
+        if (active) setVmViews(list.items);
+      })
+      .catch(() => {
+        // Falling back to board.vms keeps binding usable if target list is unavailable.
+      });
+    return () => {
+      active = false;
+    };
+  }, [detail?.project.id]);
+
+  const mergedVms = useMemo(() => {
+    const byId = new Map<string, VmInstanceRecord>();
+    for (const vm of vms) byId.set(vm.id, vm);
+    for (const item of vmViews) byId.set(item.vm.id, item.vm);
+    return [...byId.values()];
+  }, [vms, vmViews]);
+
+  function workspaceForVm(vm: VmInstanceRecord | undefined): string {
+    if (!vm) return DEFAULT_LINUX_WORKSPACE;
+    if (vm.targetKind === "ssh") {
+      const sshInfo = vmViews.find((item) => item.vm.id === vm.id)?.ssh;
+      // Never default an SSH user to /home/aib-worker/workspace — use the
+      // profile's defaultWorkspacePath or leave blank for explicit input.
+      return sshInfo?.defaultWorkspacePath ?? "";
+    }
+    return defaultGuestWorkspace(vm.osFamily);
+  }
 
   const availableVms = useMemo(() => {
     const bound = new Set(detail?.bindings.map((item) => item.vm.id) ?? []);
-    return vms.filter((vm) => !bound.has(vm.id));
-  }, [detail, vms]);
+    return mergedVms.filter((vm) => !bound.has(vm.id));
+  }, [detail, mergedVms]);
   const selectedBindVm = availableVms.some((vm) => vm.id === bindVmId)
     ? bindVmId
     : (availableVms[0]?.id ?? "");
 
-  function selectBindingVm(nextId: string): void {
-    setBindVmId(nextId);
-    const vm = vms.find((item) => item.id === nextId);
-    setBindPath(defaultGuestWorkspace(vm?.osFamily ?? "linux"));
+  function setBindPath(value: string): void {
+    userEditedPathRef.current = true;
+    setBindPathState(value);
   }
 
-  // When the first unbound VM is selected automatically, keep the suggested
-  // directory in sync with its Guest OS without overwriting a custom path.
+  function selectBindingVm(nextId: string): void {
+    userEditedPathRef.current = false;
+    setBindVmId(nextId);
+    setBindPathState(workspaceForVm(mergedVms.find((item) => item.id === nextId)));
+  }
+
+  // Keep the suggested directory in sync with the selected target until the user edits it.
   useEffect(() => {
-    const vm = vms.find((item) => item.id === selectedBindVm);
+    if (userEditedPathRef.current) return;
+    const vm = mergedVms.find((item) => item.id === selectedBindVm);
     if (!vm) return;
-    if (bindPath !== DEFAULT_LINUX_WORKSPACE && bindPath !== DEFAULT_WINDOWS_WORKSPACE) return;
-    setBindPath(defaultGuestWorkspace(vm.osFamily));
-  }, [selectedBindVm, vms, bindPath]);
+    const suggested = workspaceForVm(vm);
+    setBindPathState((current) => (current === suggested ? current : suggested));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- workspaceForVm depends only on mergedVms
+  }, [selectedBindVm, mergedVms]);
 
   async function addBinding(event: React.FormEvent): Promise<void> {
     event.preventDefault();
     if (!detail || !selectedBindVm) return;
+    const targetVm = mergedVms.find((item) => item.id === selectedBindVm);
+    const trimmedPath = bindPath.trim();
+    if (!trimmedPath) {
+      toast.error(
+        targetVm?.targetKind === "ssh"
+          ? "请填写远端工作目录（以 / 开头的绝对路径）"
+          : "请填写工作目录",
+      );
+      return;
+    }
+    if (targetVm?.targetKind === "ssh" && !trimmedPath.startsWith("/")) {
+      toast.error("远端工作目录必须是以 / 开头的 POSIX 绝对路径");
+      return;
+    }
     const created = await run(() =>
       api.bindProjectVm(detail.project.id, {
         vmId: selectedBindVm,
-        guestWorkspacePath: bindPath,
+        guestWorkspacePath: trimmedPath,
         isPrimary: bindPrimary,
       }),
     );
     if (created) {
+      userEditedPathRef.current = false;
       setBindVmId("");
       setBindPrimary(false);
+      setBindPathState(DEFAULT_LINUX_WORKSPACE);
     }
   }
 

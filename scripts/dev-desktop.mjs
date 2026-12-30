@@ -16,7 +16,19 @@ function run(args) {
   }
 }
 
+function runNodeScript(scriptPath) {
+  const result = spawnSync(process.execPath, [scriptPath], {
+    cwd: root,
+    stdio: "inherit",
+    env: process.env,
+  });
+  if (result.status !== 0) {
+    process.exit(result.status ?? 1);
+  }
+}
+
 run(["build:packages"]);
+runNodeScript("scripts/package-remote-worker-runtime.mjs");
 run(["package:vm-supervisor"]);
 run(["--filter", "@agent-in-box/web", "build"]);
 run(["--filter", "@agent-in-box/control-plane", "build"]);

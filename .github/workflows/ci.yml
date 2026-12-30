@@ -244,6 +244,25 @@ jobs:
         env:
           AGENT_IN_BOX_PHASE14_RESULT: ${{ runner.temp }}/phase14-smoke.json
 
+      - name: Ensure OpenSSH server is available for SSH target smoke
+        if: matrix.group == 'e' && runner.os == 'Linux'
+        run: |
+          if [ ! -x /usr/sbin/sshd ]; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-server
+          fi
+
+      - name: Build remote worker runtime for SSH target smoke
+        if: matrix.group == 'e' && runner.os == 'Linux'
+        run: pnpm package:remote-worker-runtime
+
+      - name: Run SSH remote host end-to-end smoke test
+        if: matrix.group == 'e' && runner.os == 'Linux'
+        run: pnpm smoke:ssh:run
+        env:
+          AGENT_IN_BOX_SSH_SMOKE_MODE: local
+          AGENT_IN_BOX_SSH_RESULT: ${{ runner.temp }}/phase15-smoke.json
+
       - name: Upload service smoke results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

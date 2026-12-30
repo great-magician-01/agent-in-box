@@ -161,7 +161,7 @@ export function useProjectWorkers({
     setConversationDialogOpen(false);
     onSelectTab("sessions");
     try {
-      if (binding && binding.vm.powerState === "running") {
+      if (binding && (binding.vm.powerState === "running" || binding.vm.targetKind === "ssh")) {
         try {
           const worker = await api.createWorker({
             projectId,
@@ -204,10 +204,18 @@ export function useProjectWorkers({
     return workers.some((item) => item.worker.conversationId === conversationId);
   }
 
-  async function startConversationWorker(conversation: ConversationRecord): Promise<void> {
+  async function startConversationWorker(
+    conversation: ConversationRecord,
+    vmId?: string,
+  ): Promise<void> {
     if (!detail || busy || startingConversationId || conversationBusy) return;
-    const binding = primaryBindingOf(detail);
-    if (!binding || binding.vm.powerState !== "running") return;
+    const binding =
+      (vmId ? detail.bindings.find((item) => item.vm.id === vmId) : undefined) ??
+      primaryBindingOf(detail);
+    // SSH targets auto-connect when the Worker starts; local VMs still require running.
+    if (!binding || (binding.vm.targetKind !== "ssh" && binding.vm.powerState !== "running")) {
+      return;
+    }
     setStartingConversationId(conversation.id);
     setSessionActionError(null);
     try {
@@ -221,7 +229,9 @@ export function useProjectWorkers({
         created,
       ]);
       setFocusRequest({ conversationId: conversation.id, focusComposer: false });
-      toast.success("已为会话「" + conversation.title + "」启动 Worker");
+      toast.success("已为会话「" + conversation.title + "」启动 Worker", {
+        description: `执行目标：${binding.vm.name}${binding.vm.targetKind === "ssh" ? "（SSH 远程主机）" : ""}`,
+      });
       await onChanged();
     } catch (cause) {
       setSessionActionError(errorMessage(cause));

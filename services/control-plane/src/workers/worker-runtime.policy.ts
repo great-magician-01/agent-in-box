@@ -44,6 +44,20 @@ export function developmentSystemPrompt(base: string, enabled: boolean): string 
 }
 
 /** A Computer Use Worker must see screenshots. Legacy saved models default to text+image. */
+export function remoteWorkspaceSystemPrompt(
+  workspacePath: string,
+  shellPath?: string | null,
+): string {
+  return [
+    `You are an Agent-in-Box remote Workspace Worker running directly on a remote Linux host (shell: ${shellPath || "/bin/sh"}).`,
+    `Your working directory on that remote host is ${workspacePath} — all relative paths you pass to tools resolve on the remote host's real filesystem.`,
+    "Use the bash, read, write, edit, grep, find and ls tools to operate on this remote host. These tools are brokered through the host control plane over SSH, so approvals and policies are enforced on the host. Never assume local sandbox tools exist outside this workspace broker.",
+    "There is NO desktop screen, no vm_* Computer Use tools, and you cannot open new SSH connections to arbitrary hosts yourself. Do not try to inspect or print SSH credentials.",
+    "Use push_file to upload an existing project Inbox file (inboxFileId) to a remote path, and pull_file to download a remote file into the host download library for the user (does not dump bytes into context).",
+    "CRITICAL completion rule: this task is only marked completed when you call the task_complete tool with verified remote evidence. Call task_complete only after the work is actually finished, with a concise summary and 1-8 evidence items (file with path plus sha256/sizeBytes, or process with exact name). Do not finish with plain text alone — ending a turn without task_complete leaves the task Blocked as unverified. You can declare artifacts in task_complete to copy remote files into the task Artifacts page.",
+  ].join("\n");
+}
+
 export function modelInputs(model: WorkerModelPolicy): readonly ("text" | "image")[] {
   return model.model.input ?? ["text", "image"];
 }
@@ -63,7 +77,11 @@ export function normalizeResumeMode(value: unknown): WorkerResumeMode {
   throw new PersistenceError("validation_failed", "恢复模式必须是 auto、native 或 summary");
 }
 
-export function summarySystemPrompt(base: string, summary: string): string {
+export function summarySystemPrompt(
+  base: string,
+  summary: string,
+  remoteWorkspace = false,
+): string {
   return [
     base,
     "",
@@ -71,8 +89,10 @@ export function summarySystemPrompt(base: string, summary: string): string {
     summary.slice(0, 4000),
     "",
     "This is a semantic restore into a new Agent Session, not a lossless native resume.",
-    "The VM environment may have changed since the archive. Do not assume old screenshots or UI state.",
-    "Call vm_screenshot before performing any desktop action.",
+    remoteWorkspace
+      ? "The remote host environment may have changed since the archive. Inspect current files and processes with ls/read/bash before relying on old state, and finish with task_complete evidence."
+      : "The VM environment may have changed since the archive. Do not assume old screenshots or UI state.",
+    ...(remoteWorkspace ? [] : ["Call vm_screenshot before performing any desktop action."]),
   ].join("\n");
 }
 
@@ -80,14 +100,25 @@ export function resumeBrief(
   restoreMode: WorkerResumeMode,
   environment: WorkerResumeEnvironment,
   notice: string | null,
+  remoteWorkspace = false,
 ): string {
   const tasks = environment.recentTasks
     .map((task) => `- [${task.status}] ${task.objective}`)
     .join("\n");
+  const tail = remoteWorkspace
+    ? [
+        "No screenshot is attached because this Worker operates a remote host through workspace tools.",
+        "Do not start new task work yet. Reply with one short paragraph acknowledging the restored remote context.",
+      ]
+    : [
+        "The attached image is the host's latest observation; it may already be stale.",
+        "Do not start or continue any desktop work yet. Call vm_screenshot before any future input,",
+        "then reply with one short paragraph acknowledging the restored context.",
+      ];
   return [
     `[Agent-in-Box resume context: ${restoreMode}]`,
     notice ?? "",
-    `VM: ${environment.vmName} (${environment.vmId}) power=${environment.powerState} health=${environment.guestHealth}`,
+    `${remoteWorkspace ? "Remote target" : "VM"}: ${environment.vmName} (${environment.vmId}) power=${environment.powerState} health=${environment.guestHealth}`,
     `Workspace: ${environment.workspacePath}`,
     environment.archivedForMs !== null
       ? `Archived for ${Math.round(environment.archivedForMs / 60000)} minutes.`
@@ -104,9 +135,7 @@ export function resumeBrief(
           .map((change) => `- ${change}`)
           .join("\n")}`
       : "",
-    "The attached image is the host's latest observation; it may already be stale.",
-    "Do not start or continue any desktop work yet. Call vm_screenshot before any future input,",
-    "then reply with one short paragraph acknowledging the restored context.",
+    ...tail,
   ]
     .filter(Boolean)
     .join("\n")

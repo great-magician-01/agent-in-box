@@ -3,6 +3,7 @@ import { ImageModule } from "../images/image.module";
 import { PersistenceModule } from "../persistence/persistence.module";
 import { ResourceModule } from "../resources/resources.module";
 import { ProvisioningService } from "../provisioning/provisioning.service";
+import { SshCoreModule } from "../ssh/ssh-core.module";
 import { ConsoleService } from "./console.service";
 import { ExecutionController } from "./execution.controller";
 import { GuestClient } from "./guest.client";
@@ -14,7 +15,7 @@ import { VmController } from "./vm.controller";
 import { VmService } from "./vm.service";
 
 @Module({
-  imports: [PersistenceModule, ImageModule, SupervisorModule, ResourceModule],
+  imports: [PersistenceModule, ImageModule, SupervisorModule, ResourceModule, SshCoreModule],
   controllers: [VmController, ExecutionController, GuestController],
   providers: [
     VmService,

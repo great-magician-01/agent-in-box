@@ -916,7 +916,98 @@ Windows Guest 的延迟验证只改变开发顺序，不改变其属于本期最
 - **实例身份与 Guest 更新**：控制平面和 VM Supervisor 使用公开 `instanceId` + 每次随机 challenge 的 HMAC 证明，密钥只存在 0600 文件和受保护环境，健康响应不再回显秘密。Guest `/v1/update` 要求 Ed25519 manifest 签名（域 `agent-in-box/guest-agent-update/v1`，覆盖 version/url/size/sha/protocol/os/arch）；未配置公钥时更新功能不可用，签名缺失或篡改在下载前拒绝。
 - **前端竞态**：长操作不再继承普通查询的 30 秒超时；存储校验、Worker 切换、快照/备份恢复影响、VM 刷新和未读筛选均绑定请求代际或尾随刷新。
 
-## 20. 参考资料
+## 20. SSH 远程主机执行目标（026）
+
+SSH 远程主机把“远端 Linux 服务器”纳入与本地 QEMU VM 相同的任务、Worker、Lease、审批与 Trace 闭环，但执行体、网络拓扑与生命周期完全不同。设计目标是**任何 VM 能做的非图形工作（项目绑定、会话选目标、命令/文件工作区、任务闭环、产物回收、人工控制台）在 SSH 目标上都能做**，同时**绝不伪造 QEMU 电源/快照调用，也绝不让远端 Worker 绕过宿主审批**。
+
+### 20.1 数据模型与迁移 `026_ssh_remote_hosts`
+
+- `vm_instances` 增加 `target_kind text NOT NULL DEFAULT 'vm'`（`'vm' | 'ssh'`），`image_id` 放宽为可空（外键 `vm_instances_image_fk` 保留 `ON DELETE RESTRICT`）。SSH 目标行 `image_id = null`、`os_family = 'linux'`、`power_state` 复用现有状态机（`stopped`/`starting`/`running`/`stopping`/`error`，拒绝 `suspended`），`storage_root` 指向本地 `<dataRoot>/vms/<targetId>`（0700，仅放本地 token 文件）。
+- 因此外键关联表零改动复用：`project_vm_bindings.vm_id`、`workers.vm_id`、`tasks.vm_id`（含 `tasks_single_execution_idx` 同目标单活动任务唯一索引）、`vm_leases.vm_id`、`cua_actions.vm_id`、`cua_approvals`、`task_artifacts`、`worker_archives.vm_id`。
+- SQLite 重建父表的陷阱与解法：`ON DELETE RESTRICT` 不可延迟（`defer_foreign_keys` 对它无效），且 `ALTER TABLE RENAME` 在 `foreign_keys=ON` 时会重写子表引用。因此迁移定义支持 `foreignKeysOff: true`，严格按 SQLite 官方流程：`PRAGMA foreign_keys` 记录原状态 → 事务外 `PRAGMA foreign_keys = OFF` → `BEGIN IMMEDIATE` → 建新表 `vm_instances_new` → 拷贝 → `DROP TABLE vm_instances` → `ALTER TABLE vm_instances_new RENAME TO vm_instances` → 插入 `schema_migrations` 行 → `PRAGMA foreign_key_check`（非空即抛错回滚）→ `COMMIT` → `finally` 恢复原 `foreign_keys` 开关。绝不先 rename 旧父表。`down` 删除 `target_kind` 列并过滤非空 `image_id`（仅用于显式回滚工具，运行期不自动 down）。
+- 新表：
+  - `ssh_profiles`：非密连接信息与策略字段 + `password_ciphertext`/`private_key_ciphertext`/`passphrase_ciphertext`（密文列）。`command_approval ∈ ('non_readonly','all','none')`（默认 `'non_readonly'`）、`read_only`（默认 0）、`default_workspace_path`、超时字段与脱敏后的 `last_test_*`。名称唯一。
+  - `ssh_target_configs`：`vm_id` PK FK cascade、`profile_id` 可空 FK `ON DELETE SET NULL`（部分唯一索引 `WHERE profile_id IS NOT NULL`，保证一个档案最多对应一个目标，目标在档案删除后仍可 rebind）、非密 `host/port/username` 快照、`default_workspace_path`、`remote_runtime_root`、`additional_allowed_roots_json`、`max_tool_calls`（默认 800）、`max_duration_ms`（默认 30 分钟）、`max_transfer_bytes`（默认 256 MiB）、4 个持久化端口（`local_worker_port`、`remote_worker_port`、`remote_model_port`、`remote_workspace_port`）、`installed_bundle_sha256`、`desired_state`（`'connected' | 'disconnected'`）等。
+  - `ssh_known_hosts`：`(host, port)` 唯一，`key_type`、`fingerprint`（`SHA256:<base64url>`）、`source ∈ ('tofu','known_hosts')`。每个 host:port 只钉一个当前指纹。
+  - `ssh_file_transfers`：`pull_file` 下载记录（task/worker FK、`direction`、`remote_path`、宿主存储路径、文件名、size、sha256、status），下载接口据此做 AuthGuard 鉴权。
+  - `cua_tokens` 新增 `audience text NOT NULL DEFAULT 'cua'`。`CuaTokenService.authenticate(token, expectedAudience = "cua")` 强制匹配受众：CUA Broker 只收 `'cua'`，Workspace Broker 只收 `'workspace'`，两类令牌互不可混用。远端 Worker 的工作区令牌复用 `ActiveWorker.cuaTokenId` 生命周期（签发、续期、`bindTask`、`clearTask`、吊销），不另造并行令牌表。
+- `TraceActionType = ComputerActionType | WorkspaceTraceActionType`，其中 `WORKSPACE_TRACE_ACTION_TYPES = ["bash", "write", "edit", "push_file"]`。`COMPUTER_ACTION_TYPES` 常量数组保持不变（项目桌面策略开关不会混入 SSH 类型）。`CuaActionRecord.type` 与 `CuaApprovalRecord.actionType` 放宽到 `TraceActionType`；`CuaApprovalRecord.action` 只在工作区类型下由 `workspaceApprovalDetail` 输出脱敏详情（CUA `type_text` 原文依然不暴露）。回放 HTML 的 `ACTION_TYPE_LABELS` 同步补齐。`cua_actions` 写入 SSH 动作时 `screenshot_*` 为空、`display_json` 为 `{"width":0,"height":0,"dpi":null,"scaleFactor":null}`。
+
+### 20.2 模块分层与无环依赖
+
+- `SshCoreModule` 只依赖 `PersistenceModule`、`SettingsModule`、`ModelsModule`（单向无环），导出：`SshCredentialCipher`、`SshKnownHostService`、`SshProfileService`、`SshConnectionManager`、`SshTunnelService`、`SshFileTransferService`、`SshRemoteRuntimeInstaller`、`SshTargetRuntimeService`，以及 `SSH_OPTIONS` / `SSH_WORKSPACE_BROKER_OPTIONS` 注入令牌（测试可覆盖 `clientFactory`/`lookup`/`bundlePath` 等）。
+- `VmModule`、`ResourceModule`、`WorkerModule` 依赖 `SshCoreModule`；`SshModule`（完整功能）依赖 `SshCoreModule`、`ComputerUseModule`、`TaskFileModule`、`VmModule`，提供 `WorkspaceExecutionService`、`WorkspaceBrokerService`、`SshTerminalService`、`SshController`、`SshTerminalController`。`AppModule` 引入 `SshModule`，`main.ts` 把 `SshTerminalService.attach(httpServer)` 挂在 `attachUpgradeFallback` 之前，fallback 跳过 `/terminal/ws`。
+- 所有调用本地 Go Supervisor / Guest 桌面的路径都按 `targetKind` 分流或拒绝：
+  - `VmService`：`list` 只在有 QEMU VM 时查询 Supervisor，SSH 行永不因“Supervisor 里没有”被标 `missing` 错误；`start`/`stop`/`resume` 映射到连接/断开；`suspend`/`console` 拒绝 SSH；`delete` 只删数据库记录和本地 `layout.vms` 内 token 目录。`resourceReport` 排除 SSH 行内存预算。
+  - `GuestService`：`uploadFile`/`downloadFile`（任务附件与产物通道）分流到 SFTP（`contextForFileTransfer` 允许所有绑定项目工作区根、`/tmp` 与目标附加根），桌面/截图/进程等其余方法在 `target()` 处拒绝 SSH。`SnapshotService`、`ProjectBackupService`（create/impact/restore）、存储迁移“所有 VM 已停止”检查、资源自动休眠/挂起扫描均显式排除或拒绝 SSH。
+  - `ResourceManagerService`：`autoStartPolicy === "when_needed"` 时对存在 `queued`/`waiting_vm` 任务的已停止 SSH 目标调用非阻塞 `requestAutoConnect`（尊重 `desired_state='disconnected'` 的显式停止）。
+
+### 20.3 网络拓扑、隧道与三类 SSH 连接分离
+
+OpenSSH 默认 `MaxSessions=10` 限制单连接的通道数，若隧道、工具 exec、SFTP 与人工 PTY 混在一条连接上会互相饿死。因此分离为：
+
+1. **隧道控制连接（1 条 `ssh2.Client`）**：
+   - 宿主本地 TCP forward server 监听宿主 `127.0.0.1:<local_worker_port>`（先 `listen(0)` 取实际空闲端口后持久化，重启 `EADDRINUSE` 时回退新空闲端口并更新），每个入站 socket 通过 `client.forwardOut` 管道到远端 `127.0.0.1:<remote_worker_port>`（`WorkerRpcServer`）。
+   - 两条反向转发 `client.forwardIn('127.0.0.1', remoteModelPort)` 与 `client.forwardIn('127.0.0.1', remoteWorkspacePort)`（端口 0 让 sshd 分配并从回调 `boundPort` 取真实端口，持久化复用）。监听 `'tcp connection'` 事件按 `details.destPort` 路由，分别 `net.connect` 到宿主 `127.0.0.1:<modelBrokerPort>` 和 `127.0.0.1:<workspaceBrokerPort>`。反向监听只请求远端 `127.0.0.1`（绝不请求 `0.0.0.0` 或开 `GatewayPorts`）。
+2. **AI ops 连接池（最多 4 个 `ssh2.Client` 槽位）**：用于非 PTY `exec`（SFTP 会话、脚本执行）与 SFTP 文件操作。每个槽位同时只跑一个操作，FIFO 信号量排队；发生 abort、socket 错误或超时的槽位直接标记销毁重建，避免复用状态损坏的连接。上限 4 给 sshd 通道数留出充足余量。
+3. **人工交互终端专用独立 `ssh2.Client`**：每次打开终端会话新建一条专用连接 + PTY shell；关闭终端只销毁这条连接，绝不影响隧道或 ops 池。
+
+宿主调远端 Worker RPC 使用现有 `WorkerRpcClient`（HTTP `http://127.0.0.1:<localWorkerPort>`，token 从宿主本地 `<storageRoot>/worker-rpc.token` 读取；远端 `WorkerRpcServer` 的 token 文件在远端 `stateRoot/rpc-token` 0600，原子 rename 轮换、每次请求重读文件以支持无重启换 token）。Worker RPC 协议版本保持 `0.2.0`，通过握手响应的 `features` 数组声明 `"workspace_broker"` 做特性协商：旧本地 VM 不要求重刷运行时，SSH 目标则强制要求握手 `compatible && engineVersion === PI_ENGINE_VERSION && features.includes("workspace_broker")`。远端 Pi 的 Model Broker URL 和 Workspace Broker URL 在每次 `startSession`/`resume` 时从当前隧道实时端口生成（不写死在安装期配置里）。
+
+### 20.4 地址校验、Host Key TOFU 与凭据加密
+
+- **出站目标地址**：`normalizeSshHost` 拒绝 URL scheme、`@`、空白、端口夹带等；`resolveSshTargetAddresses` 解析 DNS（支持注入 `lookup` 测试）并**要求所有答案**都落在允许集合（公网单播、RFC1918、`100.64/10`、回环 `127/8`/`::1`、ULA `fc00::/7`），显式拒绝 `0.0.0.0/8`、`169.254.0.0/16`、`fe80::/10`、组播与保留/文档段（IPv4-mapped IPv6 先归一化）。`ssh2.connect` 的 `host` 直接传已验证的数字 IP（SSH 认证基于主机公钥而非 TLS SNI，因此钉 IP 不影响域名维度的 known_hosts 查找），彻底防 DNS rebinding。
+- **Host Key 验证**：`ssh2` 的异步 `hostVerifier(key, verify)` 内解析公钥 blob 算法名并计算 `SHA256:` 指纹：
+  1. DB `ssh_known_hosts` 已有该 `(host, port)` 记录：指纹一致才通过；不一致抛 `conflict` + `{ reason: "ssh_host_key_mismatch", expectedFingerprint, fingerprint, ... }`（无 `challengeId`，无绕过接口）。
+  2. DB 无记录但用户 `~/.ssh/known_hosts`（或 `AGENT_IN_BOX_SSH_KNOWN_HOSTS`）匹配（支持逗号多主机、`[host]:port`、跳过 `!`/通配符、OpenSSH `|1|salt|base64` HMAC-SHA1 `timingSafeEqual` 比对）：直接信任，来源标记 `known_hosts`。
+  3. 都未命中：生成一次性 5 分钟内存 challenge（记录真实握手指纹），抛 `conflict` + `{ reason: "ssh_host_key_untrusted", challengeId, host, port, keyType, fingerprint }`。`POST /api/v1/ssh/host-keys/confirm` 只接受 `{ challengeId }`，服务端从 challenge 取指纹写库（客户端无法伪造指纹），单次使用。指纹确认/删除会关闭对应缓存连接。
+- **凭据加密**：`SshCredentialCipher` 使用 AES-256-GCM（随机 12 字节 IV），AAD = `agent-in-box/ssh-credential/v1/<profileId>/<field>`（防跨档案、跨字段替换密文），输出 `v1.<ivB64url>.<tagB64url>.<ctB64url>`。32 字节主密钥首次用 `open(tmp,'wx',0o600)` 写入后 `link(tmp, target)` 原子落位（避免并发覆盖导致旧密文全部失效），POSIX 每次读取 `lstat` 校验非符号链接、普通文件、`(mode & 0o077) === 0`。错误消息经 `scrubSshError` 把已知密码/口令明文子串替换为 `[REDACTED]` 再过 `redactText`。认证方式 `password` 或 `private_key`（私钥保存前用 `ssh2.utils.parseKey` 预检），密码同时支持 `password` 与受限 `keyboard-interactive`（仅应答最多 3 个非回显密码提示）；`agentForward: false`。目标地址校验与 `hostVerifier` 都通过后才发出凭据。
+
+### 20.5 远端自包含运行时与 Supervisor
+
+- 打包：`scripts/package-remote-worker-runtime.mjs` 输出 `release/remote-worker-runtime/remote-worker-linux-x64.tar.gz`（约 83 MB）+ `.sha256` + `manifest.json`（外层元数据 + 内层 `bundleManifest`：`bundleSha256` = 规范化目录树哈希、`paths`、`criticalFiles` 16 项 sha256/sizeBytes）。内含：
+  - `node/`：固定版本与 SHA256 的 Node linux-x64 glibc 二进制；
+  - `pi/`：`--os=linux --cpu=x64 --libc=glibc --omit=dev --ignore-scripts` 预装的 Pi（固定 SHA512）；
+  - `worker/`：`worker-rpc-main.js` 等 Worker 运行时与全部扩展（含 `workspace-extension.js`、`workspace-ops.js`），**不含 `guest-agent`、`cua-extension.js`**；
+  - `remote/`：`supervisor.mjs`、`exec-runner.mjs`、`verify-evidence.mjs`（纯 JS `.mjs`，跨平台可测）。
+  - Windows 上构建的 tar 不保证 Unix 可执行位，宿主安装器激活后会显式对 `nodeBin` 和 `piScript` 执行 `chmod 0755`。
+- 远端目录：`<stateRoot>`（默认 `<loginHome>/.agent-in-box`，或目标 `remoteRuntimeRoot` 覆盖，拒绝 `/` 与非安全路径）下 `bundles/<bundleSha256>/`（含 `.complete` 标记与 `manifest.json`）、`rpc-token`（0600）、`sessions/`、`supervisor.json`（0600）、`status.json`、`logs/worker.log` 与 `logs/supervisor.log`。
+- 预检与安装：固定脚本输出带标签行检查 `uname -s` 为 `Linux`、`uname -m ∈ (x86_64, amd64)`、`getconf GNU_LIBC_VERSION` 或 `ldd` 含 glibc（musl 拒绝）、`command -v tar`。安装先按 `bundleSha256` + `.complete` 幂等跳过；否则 SFTP 1 MiB 分块带背压流式上传（节流回调更新 `provisioning_message`）→ 远端 `sha256sum`（可用时）→ 解压到 `bundles/.staging-*` → chmod → 用**包内自带 Node** 运行校验脚本逐个核对 `criticalFiles` 的 SHA256/size → 写 `.complete` → 原子 `sftpRename` 激活（失败清理 staging，不留半装目录）。包路径查找顺序：显式 `SSH_OPTIONS.bundlePath` → `AGENT_IN_BOX_REMOTE_WORKER_BUNDLE` → Electron resources（`main.ts` 传入）→ 仓库 `release/remote-worker-runtime`；缺失时错误提示运行 `pnpm package:remote-worker-runtime`。
+- Supervisor（`remote/supervisor.mjs`）：配置只含路径与端口（不含长期秘密）。强制 `host = 127.0.0.1`（配置非回环直接拒绝启动），构造**干净环境变量**（剥离宿主/远端不必要秘密变量，注入 Worker 必需的路径与 token 文件路径），以 `detached`（`setsid`）拉起 `worker-rpc-main.js`；滑动窗口指数退避重启（超限写 `failed` 并退出）；SIGTERM 优雅终止子进程组；stdout/stderr 追加写入并做 10 MiB `.1`/`.2` 滚动（0600）；原子写 `status.json`（`supervisorPid`、`workerPid`、`port`、`state`、`bundleSha256`、`versionDir`）。
+- 远端启停安全：启动前用 `cat status.json` + `/proc/<pid>/cmdline`（`tr '\0' '\n'` 后 `grep -Fx` 精确匹配当前版本的 `supervisor.mjs` 绝对路径）判断已有 Supervisor 是否就是期望实例（且 bundleSha256、port、state 匹配则直接复用，否则只对核实过的 PID 发 `SIGTERM` → 轮询 `kill -0` → 核实后 `SIGKILL`），**绝不使用 `pgrep -f`**。启动命令 `nohup <node> <supervisor> --config <cfg> >> <log> 2>&1 < /dev/null & echo $!` 三个标准 fd 全部脱离 SSH channel。停止目标时对 Supervisor 做同样的 `/proc` cmdline 核实后再优雅停止，并关闭隧道与 ops 池。
+
+### 20.6 远端 Pi 工具面与不可绕过的 Broker 边界
+
+如果远端 Pi 直接运行内建 `bash`/`write`，它在本机（远端机）直接执行，宿主的审批、Lease、Trace、预算都会失效；而在同进程扩展钩子里做审批也无法防住模型用 shell 伪造 HTTP 请求。因此架构选择是：
+
+- `capabilities: ["remote_workspace"]`（不含 `shell`/`filesystem`），`pi-engine.ts` 自动传 `--no-builtin-tools` 给 Pi 及所有 subagent 子进程；仅当 `spec.workspaceBroker` 存在时加载 `workspace-extension.js`（子代理继承同一扩展路径列表），并注入 `AGENT_IN_BOX_WORKSPACE_URL` / `AGENT_IN_BOX_WORKSPACE_TOKEN` / `AGENT_IN_BOX_WORKSPACE_ALLOW_IMAGES`。`sanitizeSpec` 剥离 `workspaceBroker`（token 不写入远端 `session.json`），`validateSpec` 强制 `workspaceBroker.baseUrl` 必须是 loopback `http:` URL。
+- `workspace-extension.js` 用 Pi 官方 `create*ToolDefinition` / `create*Tool` 工厂按**同名覆盖** `bash`、`read`、`write`、`edit`、`ls`、`find`、`grep`：保留官方参数 schema、`details`（diff、截断信息等）与确定性幂等 `actionId`，底层 `*Operations` 全部改为 HTTP 调宿主 Workspace Broker（`/v1/bash`、`/v1/fs/read`、`/v1/fs/write`、`/v1/fs/access`、`/v1/fs/mkdir`、`/v1/fs/stat`、`/v1/fs/readdir`、`/v1/fs/find`、`/v1/fs/grep`、`/v1/complete`、`/v1/files/push`、`/v1/files/pull`），外加独立 schema 工具 `task_complete`、`push_file`、`pull_file`（共 10 个工具）。`read` 支持图片多模态返回（仅当模型声明 `image` 输入时 `AGENT_IN_BOX_WORKSPACE_ALLOW_IMAGES=1`）。`edit` 通过 `expectedSha256` 实现乐观锁 CAS（不匹配则拒绝并提示重新 `read`）。
+- Workspace Broker（`WorkspaceBrokerService`）：
+  - HTTP 仅监听宿主 `127.0.0.1:6724`（`AGENT_IN_BOX_WORKSPACE_BROKER_PORT` 可配），`requestTimeout = 0` 以支持长 bash 流式输出；校验 `Host` 为回环、拒绝一切 `Origin` 头（防浏览器 CSRF）、Bearer `audience='workspace'` 认证、每令牌速率限制与并发上限（≤8），请求体上限 32 MiB。
+  - 工具参数**不含任何主机/连接标识**：Broker 从 `token -> worker -> task.vm_id` 解析目标，模型 prompt 注入无法把命令重定向到另一台 SSH 主机。
+  - 每次调用检查：`target_kind === 'ssh'`、任务状态/代际绑定（`requireBinding`）、Execution Lease（AI 执行期间持有/校验）、原子 `UPDATE ... SET step_count = step_count + 1` 预算扣减（`maxToolCalls` 与 `maxDurationMs` 来自 `ssh_target_configs`）、`readOnly` 档案硬开关、允许根校验（相对路径相对项目绑定 `guestWorkspacePath` 解析，词法 + SFTP `realpath` 双重 containment、拒绝写入路径穿越符号链接）。
+  - `bash` 流式 NDJSON（`application/x-ndjson`）：首条 `sendLine` 前才发 200 响应头，因此执行前被审批拒绝/预算超限/只读拒绝时返回非 2xx JSON `{ ok:false, error:{ code, message } }`；执行中流式发 `started` / `data`（base64 stdout/stderr）/ `exit` 行。`exec-runner.mjs` 在远端由自带 Node 启动：从 stdin 读取首行 JSON `{command, cwd, timeoutMs}`（模型命令**绝不进 argv**），`spawn(shellPath, ["-s"], { detached: true })` 建独立进程组，向 shell stdin 写入 `cd <quotedCwd> || exit 126` + 原始命令；自强制执行超时，收到 stdin `abort`、任意非空额外输入或 stdin EOF 时 `SIGTERM` 进程组、宽限后 `SIGKILL`，并上报真实 exit code/signal。宿主在 SSH channel 上保持 stdin 打开直到命令结束，取消/超时/人工接管时写 `"abort\n"` 并关闭 channel。宿主侧预审分类 `classifyShellCommand` 在远端执行前完成，保守拒绝一切复合/重定向/替换结构进入只读白名单。
+  - 审批与 Trace 复用 `CuaExecutionService.executionDeps()`（共享 `taskLocks`、`approvals`、`policies`、`tasks`、`leaseRepository`）：`cua_actions` 先写 `pending_approval` 行，审批通过/拒绝/超时/取消及执行结束后都落到终态；审批触发任务 `running ↔ waiting_approval` 状态转换（沿用桌面审批的 UI、通知与飞书/QQ 确认通道），批准后重新 `requireWorkspaceBinding` 复查再执行。`guards.finishExecution` 会把残留 `pending_approval` 一并结清。只读文件工具不写 `cua_actions` 行但仍做全部权限/预算检查。
+
+### 20.7 任务闭环、附件/产物与人工终端互斥
+
+- **Worker 生命周期**：`WorkerRuntimeService` 在 `create`/`resume` 对 SSH 分支调用 `sshTargets.ensureRunning(vmId)`（支持未连接时自动连接），跳过 `assertImageCapableWorkerModel`（允许纯文本模型），拒绝 `developmentMode`（AI 插件开发仅限 Guest），握手校验 `features` 含 `workspace_broker`，`spec.capabilities = ["remote_workspace"]`、`modelBroker.baseUrl` 用目标隧道入口、传 `workspaceBroker` 而不传 `computerUse`。`spec` 中远端系统提示说明 POSIX 环境、允许根与 `task_complete` 证据要求。认领任务（`claim`）时 `startExecution` 传 `maxDurationMs`（目标配置）与 `requiresObservation: false`（不要求桌面截图）；附件经 SFTP 上传到 `<远端工作区>/.agent-in-box/tasks/<taskId>/inputs/...`，纯文本模型过滤掉 image 附件块但保留文件路径。同一 `conversationId` 下若已有其他 `vm_id` 的非归档 SSH Worker，拒绝跨机混挂（单会话单主机）。
+- **完成证据与产物**：`task_complete` 拒绝 `screenshot` 证据，宿主通过独立 ops 连接运行 `verify-evidence.mjs <base64Json>`（base64 参数无 shell 注入面，模型命令也不进 argv）：对 `file` 证据 `realpath` 后校验允许根、流式计算大小与 SHA-256；对 `process` 证据扫 `/proc/<pid>/comm` 与 `/proc/<pid>/exe` basename 精确匹配并返回 PID（只回元数据不回文件字节）。最多允许 3 次不合格证据尝试，随后任务 `blocked`。证据通过后，对每个声明的 `artifacts` 项用 `TaskFileService.stageArtifact` 经 SFTP 下载暂存（核对声明 sha256/size）再 `tasks.complete` 原子落位 `artifacts/tasks/<taskId>/<sha256>/<name>`，任何一步失败都会清理暂存文件。
+- **人工终端独占**：`POST /api/v1/vms/:id/terminal/sessions` 要求本机认证（AuthGuard）：
+  1. 先用独立 `ssh2.Client` 连好 SSH 并开 PTY shell（TOFU/认证失败在此步抛出，不影响 AI）；
+  2. `leases.acquire({ owner: "human", ttlMs: 30_000 })` 获取目标 `vm_leases` 人工 Lease（已有 Lease 冲突则关闭 PTY 报错）；
+  3. 先查询并将该目标 `running`/`waiting_approval` 任务 `tasks.block(..., "human_control_active", ...)` + `cua.finishExecution(..., "blocked")`（先落 `blocked` 状态后，Worker 回合结束的守卫条件不会覆盖它，失败只记 warn 不影响终端打开），再调 `workspaceExecution.abortTarget(targetId)` 中止该目标正在跑的 AI bash（经 `exec-runner` stdin abort 杀进程组）。恢复路径为关闭终端释放 Lease 后调用 `POST /api/v1/tasks/:id/requeue`（`tasks.requeue` 仅接受 `blocked` 状态；注意 `retry` 只针对 `failed`）。
+  4. 生成一次性 60 秒 WS ticket（连接建立前到达的 PTY 输出缓存到 `earlyChunks`，attach 时先补发再无缝交接，避免早期 banner 丢失）。返回 `SshTerminalSession { vmId, webSocketUrl, lease, viewOnly: false, ticketExpiresAt, protocol: "ssh" }`。
+  - WS `GET /api/v1/vms/:id/terminal/ws?ticket=...`：升级处理检查回环 remote address、严格 `Host`（`127.0.0.1`/`localhost`/`::1`）、Origin 与既有 Console 规则一致；发送文本 `{type:"ready"}` 后，前端发**二进制帧**（原始字节避免 UTF-8 边界拆坏中文/vim 序列）与 JSON resize 消息（`{type:"resize",cols,rows}`，范围收敛）；每个输入帧和 resize 都经 `leases.executeWithLease(..., "human", ...)` 校验租约仍属本连接且未过期。输出背压超过 2 MiB 暂停远端读取、超过 8 MiB 关闭。每 10 秒续期 30s Lease，ping/pong 心跳；关闭时按**精确 Lease ID** `leases.release`（绝不误删新 Lease），未消费的过期 ticket 也会释放其预占 Lease。前端用 `@xterm/xterm` + `@xterm/addon-fit`（独立懒加载 chunk `SshTerminal.js`），关闭弹窗不绑定全局 Escape（避免与 vim `Esc` 冲突）。
+
+### 20.8 已知首版边界
+
+- 仅 Linux x86_64 + glibc（musl/Alpine、ARM 拒绝）；不支持图形桌面 Computer Use、电源关机/休眠/快照、项目目录 Guest Agent 备份恢复。
+- 不支持 AI 插件开发模式（`developmentMode` 拒绝）；用户按项目手动启用的普通 Pi 扩展会在远端 Worker 进程内直接加载执行（与本地 VM 的插件信任模型一致，扩展代码不受 Broker 命令审批约束），文档已明确提示。
+- 子代理共享父会话的工作区短期令牌与任务代际；审批和预算按实际动作统一计入父任务。
+- 出站 SSH 是宿主主动外连，与未实现的“远程 Web / Relay 入站访问”完全无关；`CONTROL_PLANE_HOST` 仍强制回环。
+
+## 21. 参考资料
 
 - Pi 官方仓库：https://github.com/badlogic/pi-mono
 - Pi SDK：https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/sdk.md

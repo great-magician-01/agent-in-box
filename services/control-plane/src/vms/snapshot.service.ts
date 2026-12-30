@@ -269,11 +269,17 @@ export class SnapshotService {
   ): Promise<{ id: string; name: string; power_state: string }> {
     const row = await this.db
       .selectFrom("vm_instances")
-      .select(["id", "name", "power_state"])
+      .select(["id", "name", "power_state", "target_kind"])
       .where("id", "=", vmId)
       .executeTakeFirst();
     if (!row) throw new NotFoundError(`VM 不存在：${vmId}`);
-    return row;
+    if (row.target_kind === "ssh") {
+      throw new PersistenceError(
+        "validation_failed",
+        "SSH 远程主机不支持整机快照（Hypervisor/QEMU 专有功能）",
+      );
+    }
+    return { id: row.id, name: row.name, power_state: row.power_state };
   }
 
   private async get(vmId: string, snapshotId: string): Promise<VmSnapshotRecord> {

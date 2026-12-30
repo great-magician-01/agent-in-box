@@ -7,12 +7,12 @@ import type {
   VmInstanceRecord,
 } from "@agent-in-box/protocol";
 import { api } from "../api";
-import { VM_POWER_STATE_LABELS } from "../format";
+import { executionTargetStatusLabel, executionTargetTypeLabel } from "../format";
 import { ProjectBackupPanel } from "../ProjectBackupPanel";
 import { Select } from "../Select";
 import { EmptyState, LoadingState } from "../ui";
 import { BindingRow } from "./BindingRow";
-import { COMPUTER_ACTION_LABELS, OS_LABELS, POLICY_ACTIONS, cx } from "./projectManagerModel";
+import { COMPUTER_ACTION_LABELS, POLICY_ACTIONS, cx } from "./projectManagerModel";
 
 export function SettingsPanel({
   detail,
@@ -81,14 +81,15 @@ export function SettingsPanel({
   restoreProject(): Promise<void>;
   requestProjectConfirm(kind: "archive" | "delete"): void;
 }): React.JSX.Element {
+  const selectedIsSsh = availableVms.find((vm) => vm.id === selectedBindVm)?.targetKind === "ssh";
   return (
     <>
       <section className="card">
         <div className="card-h">
           <Link2 aria-hidden="true" />
-          <h2>虚拟机绑定</h2>
+          <h2>执行目标绑定</h2>
           <span className="spacer" />
-          <span className="muted small">同一台虚拟机可以被多个项目共享</span>
+          <span className="muted small">同一执行环境可以被多个项目共享</span>
         </div>
         <div className="card-b stack">
           {detail.bindings.length === 0 && vms.length > 0 ? (
@@ -152,7 +153,7 @@ export function SettingsPanel({
           {!archived && vms.length > 0 ? (
             <form className="binding-form" onSubmit={(event) => void addBinding(event)}>
               <label className="field">
-                <span>添加虚拟机</span>
+                <span>添加执行目标</span>
                 <Select
                   value={selectedBindVm}
                   onChange={(event) => selectBindingVm(event.target.value)}
@@ -160,22 +161,25 @@ export function SettingsPanel({
                 >
                   {!selectedBindVm ? (
                     <option value="">
-                      {vms.length === 0 ? "暂无可用虚拟机" : "所有虚拟机均已绑定"}
+                      {vms.length === 0 ? "暂无可用目标" : "所有可用目标均已绑定"}
                     </option>
                   ) : null}
                   {availableVms.map((vm) => (
                     <option key={vm.id} value={vm.id}>
-                      {OS_LABELS[vm.osFamily]} · {vm.name} · {VM_POWER_STATE_LABELS[vm.powerState]}
+                      {executionTargetTypeLabel(vm)} · {vm.name} · {executionTargetStatusLabel(vm)}
                     </option>
                   ))}
                 </Select>
               </label>
               <label className="field">
-                <span>Guest 工作目录</span>
+                <span>{selectedIsSsh ? "远端工作目录" : "Guest 工作目录"}</span>
                 <input
                   value={bindPath}
                   required
                   spellCheck={false}
+                  placeholder={
+                    selectedIsSsh ? "例如 /home/dev/project（POSIX 绝对路径）" : undefined
+                  }
                   onChange={(event) => setBindPath(event.target.value)}
                 />
               </label>

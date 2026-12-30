@@ -11,6 +11,7 @@ import { EventsService } from "./events/events.service";
 import { attachUpgradeFallback } from "./http/upgrade-fallback";
 import { ShutdownController } from "./shutdown.controller";
 import { DataRetentionService } from "./persistence/services/data-retention.service";
+import { SshTerminalService } from "./ssh/ssh-terminal.service";
 
 const ALLOWED_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
@@ -106,6 +107,8 @@ async function bootstrap(): Promise<void> {
   httpServer.once("close", detachConsole);
   const detachEvents = app.get(EventsService).attach(httpServer);
   httpServer.once("close", detachEvents);
+  const detachSshTerminal = app.get(SshTerminalService).attach(httpServer);
+  httpServer.once("close", detachSshTerminal);
   const detachUpgradeFallback = attachUpgradeFallback(httpServer);
   httpServer.once("close", detachUpgradeFallback);
   console.log(`control-plane listening on http://${config.host}:${config.port}`);

@@ -9,11 +9,12 @@ import { migrations014to016 } from "./migrations/hardening";
 import { migrations017to020 } from "./migrations/repairs-and-indexes";
 import { migrations021to024 } from "./migrations/task-file-exchange";
 import { migrations025 } from "./migrations/task-rules";
+import { migrations026 } from "./migrations/ssh-remote-hosts";
 import type { MigrationDefinition } from "./migrations/shared";
 
 export type { MigrationDefinition } from "./migrations/shared";
 
-const migrations: Record<string, MigrationDefinition> = {
+export const MIGRATION_DEFINITIONS: Record<string, MigrationDefinition> = {
   ...migrations001to003,
   ...migrations004to005,
   ...migrations006to007,
@@ -23,7 +24,10 @@ const migrations: Record<string, MigrationDefinition> = {
   ...migrations017to020,
   ...migrations021to024,
   ...migrations025,
+  ...migrations026,
 };
+
+const migrations = MIGRATION_DEFINITIONS;
 
 /** Migration ids in the order the runner applies them. */
 export function migrationIds(): string[] {
@@ -71,6 +75,46 @@ export async function migrateToLatest(db: Kysely<DatabaseSchema>): Promise<strin
 
   for (const [id, migration] of Object.entries(migrations)) {
     if (applied.has(id)) {
+      continue;
+    }
+
+    if (migration.foreignKeysOff) {
+      // SQLite ignores PRAGMA foreign_keys inside a transaction. Follow the
+      // official table-rebuild sequence: foreign_keys=OFF -> BEGIN IMMEDIATE ->
+      // schema/data changes -> PRAGMA foreign_key_check -> COMMIT -> foreign_keys=ON.
+      const previous = await sql<{ foreign_keys: number }>`pragma foreign_keys`.execute(db);
+      const wasEnabled = Number(previous.rows[0]?.foreign_keys ?? 1) === 1;
+      if (wasEnabled) await sql`pragma foreign_keys = off`.execute(db);
+      let inTransaction = false;
+      try {
+        await sql`begin immediate`.execute(db);
+        inTransaction = true;
+        await migration.up(db);
+        await db
+          .insertInto("schema_migrations")
+          .values({ id, applied_at: new Date().toISOString() })
+          .execute();
+        const violations = await sql<Record<string, unknown>>`pragma foreign_key_check`.execute(db);
+        if (violations.rows.length > 0) {
+          throw new Error(
+            `Migration ${id} foreign_key_check failed (${violations.rows.length} violation(s))`,
+          );
+        }
+        await sql`commit`.execute(db);
+        inTransaction = false;
+        newlyApplied.push(id);
+      } catch (error) {
+        if (inTransaction) {
+          try {
+            await sql`rollback`.execute(db);
+          } catch {
+            // Preserve the original migration failure.
+          }
+        }
+        throw error;
+      } finally {
+        if (wasEnabled) await sql`pragma foreign_keys = on`.execute(db);
+      }
       continue;
     }
 

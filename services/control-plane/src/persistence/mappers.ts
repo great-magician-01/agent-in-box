@@ -104,6 +104,7 @@ export function toVmInstanceRecord(row: Selectable<VmInstancesTable>): VmInstanc
   return {
     id: row.id,
     name: row.name,
+    targetKind: row.target_kind === "ssh" ? "ssh" : "vm",
     imageId: row.image_id,
     osFamily: asOsFamily(row.os_family),
     cpuCount: row.cpu_count,

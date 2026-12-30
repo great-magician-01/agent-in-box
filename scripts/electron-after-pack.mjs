@@ -37,6 +37,7 @@ export default async function restoreControlPlaneNodeModules(context) {
       "vm-supervisor",
       "guest-runtime",
       "router-runtime",
+      "remote-worker-runtime",
       "control-plane",
       "web",
     ]) {

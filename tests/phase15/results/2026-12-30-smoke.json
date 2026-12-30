@@ -1,0 +1,21 @@
+{
+  "ok": true,
+  "mode": "wsl",
+  "remoteHost": "127.0.0.1:2771",
+  "passed": true,
+  "checks": [
+    "临时 OpenSSH 服务已启动并可达（wsl，127.0.0.1:2771）",
+    "TOFU 首次拦截 → 指纹确认 → 私钥认证连接与 Linux x86_64 glibc 预检通过",
+    "SSH 目标拒绝休眠与整机快照（不调用 QEMU Supervisor）",
+    "SFTP 上传自包含运行时包、远端哈希自检、用户态 Supervisor 启动、Worker RPC 正向/反向隧道握手成功",
+    "SSH 目标会话 Worker 启动（运行真实远端 Pi，纯文本模型可用）",
+    "Agent bash/write 审批后执行、read 只读免审、task_complete 远端独立校验、远端产物回收到宿主 Artifacts/Trace 闭环通过",
+    "第二轮远端长命令 sleep 120 审批通过并确认在远端 Linux 进程表真实运行",
+    "人工交互 PTY 终端（输出/resize/ Lease 校验）独占接管，中止运行中 AI 远程命令、终止远端 sleep 进程组并阻塞任务（human_control_active）"
+  ],
+  "approvedActionTypes": [
+    "bash",
+    "write"
+  ],
+  "finishedAt": "2026-12-30T16:20:19.904Z"
+}

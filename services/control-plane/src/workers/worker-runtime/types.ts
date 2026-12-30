@@ -43,6 +43,25 @@ export interface WorkerGuestTarget {
   vmId: string;
   hostPort: number;
   storageRoot: string;
+  /** Defaults to 127.0.0.2 (QEMU host loopback alias); SSH tunnels use 127.0.0.1. */
+  host?: string;
+  /** Optional explicit local RPC token file (used by SSH tunnel targets). */
+  tokenFile?: string;
+}
+
+/** Structural bridge for SSH targets, keeping WorkerRuntime tests dependency-light. */
+export interface WorkerSshBridgeInfo {
+  localWorkerPort: number;
+  storageRoot: string;
+  tokenFile: string;
+  modelBrokerBaseUrl: string;
+  workspaceBrokerBaseUrl: string;
+  shellPath: string | null;
+}
+
+export interface WorkerSshBridge {
+  ensureRunning(targetId: string): Promise<unknown>;
+  getWorkerBridgeInfo(targetId: string): Promise<WorkerSshBridgeInfo>;
 }
 
 export interface WorkerGuestConnection {
@@ -52,6 +71,7 @@ export interface WorkerGuestConnection {
     engineVersion: string;
     sessionVersion: string;
     compatible: boolean;
+    features?: string[];
   }>;
   startSession(spec: WorkerSessionSpec): Promise<WorkerSessionHandle>;
   resume(
@@ -158,6 +178,7 @@ export interface WorkerRuntimeContext {
   development?: PluginDevelopmentService | undefined;
   conversations?: ConversationRepository | undefined;
   taskFiles?: TaskFileService | undefined;
+  sshTargets?: WorkerSshBridge | undefined;
   connectorFactory: (target: WorkerGuestTarget) => WorkerGuestConnection;
   /** Reconcile task; started lazily only while at least one Worker is attached. */
   tickTask: PeriodicTask;

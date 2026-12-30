@@ -17,6 +17,7 @@ import {
   assertImageCapableWorkerModel,
   developmentSystemPrompt,
   modelInputs,
+  remoteWorkspaceSystemPrompt,
   summarySystemPrompt,
   systemPromptForOs,
 } from "../worker-runtime.policy";
@@ -56,8 +57,16 @@ export async function createWorker(
     .executeTakeFirst();
   if (!binding) throw new PersistenceError("validation_failed", "目标 VM 尚未绑定到该项目");
   const vm = await requireVm(ctx, input.vmId);
-  if (vm.powerState !== "running") {
+  const isSsh = vm.targetKind === "ssh";
+  if (isSsh && input.developmentMode === true) {
+    throw new PersistenceError("validation_failed", "SSH 远程目标不支持插件开发 Worker 模式");
+  }
+  if (!isSsh && vm.powerState !== "running") {
     throw new PersistenceError("conflict", "只有运行中的 VM 可以启动 Worker");
+  }
+  if (isSsh) {
+    if (!ctx.sshTargets) throw new PersistenceError("unavailable", "SSH 目标运行桥接未配置");
+    await ctx.sshTargets.ensureRunning(input.vmId);
   }
   const archive = input.restoreArchiveId
     ? await requireArchiveForRestore(ctx, input.restoreArchiveId, input.projectId, input.vmId)
@@ -65,6 +74,22 @@ export async function createWorker(
   const conversationInput =
     archive && !input.conversationId ? { ...input, conversationId: archive.conversationId } : input;
   const conversationId = await resolveConversation(ctx, conversationInput);
+  if (isSsh) {
+    const otherTargetWorker = await ctx.db
+      .selectFrom("workers")
+      .innerJoin("vm_instances", "vm_instances.id", "workers.vm_id")
+      .select(["workers.vm_id as vm_id", "vm_instances.target_kind as target_kind"])
+      .where("workers.conversation_id", "=", conversationId)
+      .where("workers.archived_at", "is", null)
+      .where("workers.vm_id", "!=", input.vmId)
+      .execute();
+    if (otherTargetWorker.some((row) => row.target_kind === "ssh" || isSsh)) {
+      throw new PersistenceError(
+        "conflict",
+        "该项目会话已绑定到其他执行主机（单会话单主机）；请新建会话操作另一台主机",
+      );
+    }
+  }
   if (!archive && input.forceNew !== true) {
     const existing = await ctx.workers.findReusable(input.projectId, input.vmId, conversationId);
     if (existing) {
@@ -78,22 +103,35 @@ export async function createWorker(
     }
   }
   const model = await ctx.providers.resolve(input.providerId, input.model);
-  assertImageCapableWorkerModel(model);
-  const runtime = await ctx.supervisor.get(input.vmId);
-  if (!runtime.workerHostPort) {
-    throw new PersistenceError("unavailable", "该 VM 没有分配 Guest Worker RPC 回环端口");
+  if (!isSsh) assertImageCapableWorkerModel(model);
+  const bridge = isSsh ? await ctx.sshTargets!.getWorkerBridgeInfo(input.vmId) : null;
+  let target: WorkerGuestTarget;
+  if (isSsh && bridge) {
+    target = {
+      workerId: "",
+      vmId: input.vmId,
+      host: "127.0.0.1",
+      hostPort: bridge.localWorkerPort,
+      storageRoot: bridge.storageRoot,
+      tokenFile: bridge.tokenFile,
+    };
+  } else {
+    const runtime = await ctx.supervisor.get(input.vmId);
+    if (!runtime.workerHostPort) {
+      throw new PersistenceError("unavailable", "该 VM 没有分配 Guest Worker RPC 回环端口");
+    }
+    target = {
+      workerId: "",
+      vmId: input.vmId,
+      hostPort: runtime.workerHostPort,
+      storageRoot: vm.storageRoot,
+    };
   }
-  const target: WorkerGuestTarget = {
-    workerId: "",
-    vmId: input.vmId,
-    hostPort: runtime.workerHostPort,
-    storageRoot: vm.storageRoot,
-  };
   const connection = ctx.connectorFactory(target);
   const handshake = await connection.handshake().catch((error: unknown) => {
     throw new PersistenceError(
       "unavailable",
-      `无法连接 Guest Worker RPC：${error instanceof Error ? error.message : String(error)}`,
+      `无法连接${isSsh ? "远程目标隧道内" : " Guest"} Worker RPC：${error instanceof Error ? error.message : String(error)}`,
     );
   });
   if (!handshake.compatible) {
@@ -111,20 +149,36 @@ export async function createWorker(
       `Worker 版本不兼容：要求 Pi ${PI_ENGINE_VERSION} / Session ${PI_SESSION_FORMAT_VERSION}，Guest 为 ${handshake.engineVersion} / ${handshake.sessionVersion}`,
     );
   }
+  if (isSsh && !handshake.features?.includes("workspace_broker")) {
+    throw new PersistenceError(
+      "unavailable",
+      "远端 Worker Runtime 不支持 workspace_broker 特性；请重新部署匹配版本的远端运行时",
+    );
+  }
   const worker = await ctx.workers.createWorker({
     projectId: input.projectId,
     vmId: input.vmId,
     conversationId,
     engineType: "pi-rpc",
     engineVersion: handshake.engineVersion,
-    capabilitySet:
-      input.developmentMode === true ? ["computer_use", "filesystem", "shell"] : ["computer_use"],
-    developmentMode: input.developmentMode === true,
-    developmentAutoEnable: input.developmentMode === true && input.aiPluginAutoEnable === true,
+    capabilitySet: isSsh
+      ? ["remote_workspace"]
+      : input.developmentMode === true
+        ? ["computer_use", "filesystem", "shell"]
+        : ["computer_use"],
+    developmentMode: !isSsh && input.developmentMode === true,
+    developmentAutoEnable:
+      !isSsh && input.developmentMode === true && input.aiPluginAutoEnable === true,
   });
   let issuedTokens: Awaited<ReturnType<typeof issueWorkerTokens>>;
   try {
-    issuedTokens = await issueWorkerTokens(ctx, worker, model.provider.id, model.model.id);
+    issuedTokens = await issueWorkerTokens(
+      ctx,
+      worker,
+      model.provider.id,
+      model.model.id,
+      isSsh ? "workspace" : "cua",
+    );
   } catch (error) {
     await ctx.workers.updateRuntime(worker.id, {
       status: "failed",
@@ -145,6 +199,9 @@ export async function createWorker(
             autoEnable: input.aiPluginAutoEnable === true,
           })
         : null;
+    const basePrompt = isSsh
+      ? remoteWorkspaceSystemPrompt(binding.guest_workspace_path, bridge?.shellPath)
+      : systemPromptForOs(ctx.systemPrompt, vm.osFamily);
     const handle = await connection.startSession({
       workerId: worker.id,
       projectId: worker.projectId,
@@ -154,18 +211,18 @@ export async function createWorker(
       engineVersion: PI_ENGINE_VERSION,
       sessionVersion: PI_SESSION_FORMAT_VERSION,
       systemPrompt: archive
-        ? summarySystemPrompt(systemPromptForOs(ctx.systemPrompt, vm.osFamily), archive.summary)
-        : developmentSystemPrompt(
-            systemPromptForOs(ctx.systemPrompt, vm.osFamily),
-            input.developmentMode === true,
-          ),
-      capabilities:
-        input.developmentMode === true ? ["computer_use", "filesystem", "shell"] : ["computer_use"],
+        ? summarySystemPrompt(basePrompt, archive.summary, isSsh)
+        : developmentSystemPrompt(basePrompt, !isSsh && input.developmentMode === true),
+      capabilities: isSsh
+        ? ["remote_workspace"]
+        : input.developmentMode === true
+          ? ["computer_use", "filesystem", "shell"]
+          : ["computer_use"],
       mcpEnabled,
       provider: model.provider.id,
       model: model.model.id,
       modelBroker: {
-        baseUrl: brokerBaseUrl(ctx),
+        baseUrl: bridge ? bridge.modelBrokerBaseUrl : brokerBaseUrl(ctx),
         token: token.token,
         provider: model.provider.id,
         model: model.model.id,
@@ -173,10 +230,9 @@ export async function createWorker(
         reasoning: model.model.reasoning === true,
         input: [...modelInputs(model)],
       },
-      computerUse: {
-        baseUrl: cuaBrokerBaseUrl(ctx),
-        token: cuaToken.token,
-      },
+      ...(bridge
+        ? { workspaceBroker: { baseUrl: bridge.workspaceBrokerBaseUrl, token: cuaToken.token } }
+        : { computerUse: { baseUrl: cuaBrokerBaseUrl(ctx), token: cuaToken.token } }),
       ...pluginSession,
       ...(development
         ? {
@@ -232,6 +288,7 @@ async function issueWorkerTokens(
   worker: WorkerRecord,
   providerId: string,
   modelId: string,
+  audience: "cua" | "workspace" = "cua",
 ) {
   const token = await ctx.tokens.issue({
     workerId: worker.id,
@@ -247,6 +304,7 @@ async function issueWorkerTokens(
       vmId: worker.vmId,
       sessionId: "pending",
       taskId: null,
+      audience,
     });
     return { token, cuaToken };
   } catch (error) {

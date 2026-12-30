@@ -93,13 +93,21 @@ export class CuaExecutionService {
     };
   }
 
-  async startExecution(input: {
-    taskId: string;
-    workerId: string;
-    vmId: string;
-    executionAttempt: number;
-  }): Promise<TaskExecutionStateView> {
-    return guardOps.startExecution(this.deps, input);
+  /** Shared deps for other host-side brokers (e.g. SSH Workspace Broker) so task locks and approvals are unified. */
+  executionDeps(): CuaExecutionDeps {
+    return this.deps;
+  }
+
+  async startExecution(
+    input: {
+      taskId: string;
+      workerId: string;
+      vmId: string;
+      executionAttempt: number;
+    },
+    options: { maxDurationMs?: number; requiresObservation?: boolean } = {},
+  ): Promise<TaskExecutionStateView> {
+    return guardOps.startExecution(this.deps, input, options);
   }
 
   async finishExecution(

@@ -14,7 +14,11 @@ export function attachUpgradeFallback(server: HttpServer): () => void {
     } catch {
       pathname = "";
     }
-    if (pathname === "/api/v1/events/ws" || /^\/api\/v1\/vms\/[^/]+\/console\/ws$/.test(pathname)) {
+    if (
+      pathname === "/api/v1/events/ws" ||
+      /^\/api\/v1\/vms\/[^/]+\/console\/ws$/.test(pathname) ||
+      /^\/api\/v1\/vms\/[^/]+\/terminal\/ws$/.test(pathname)
+    ) {
       return;
     }
     if (socket.destroyed) return;

@@ -11,6 +11,7 @@ import type {
   WorkerStatus,
 } from "./common";
 import type { ImageRecord, VmInstanceRecord } from "./records";
+import type { SshTargetInfo } from "./ssh";
 import type { AutoStartPolicy } from "./host";
 
 /**
@@ -196,6 +197,8 @@ export interface VmSchedulingView {
 export interface VmInstanceView {
   vm: VmInstanceRecord;
   runtime: SupervisorVmState | null;
+  /** Populated when vm.targetKind === "ssh"; runtime (VNC/QEMU) stays null. */
+  ssh?: SshTargetInfo | null;
   diskUsageBytes: number;
   boundProjects: VmProjectReference[];
   currentTask: VmTaskReference | null;

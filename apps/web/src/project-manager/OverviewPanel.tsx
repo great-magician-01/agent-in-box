@@ -1,6 +1,6 @@
-import { Info, Link2, MessageSquare, Monitor } from "lucide-react";
+import { Info, Link2, MessageSquare, Monitor, Server } from "lucide-react";
 import type { ProjectDetail } from "@agent-in-box/protocol";
-import { formatDate, VM_POWER_STATE_LABELS } from "../format";
+import { executionTargetStatusLabel, formatDate } from "../format";
 import { EmptyState } from "../ui";
 import { activityLabel } from "./projectManagerModel";
 
@@ -61,14 +61,20 @@ export function OverviewPanel({
               {detail.bindings.map((item) => (
                 <li key={item.binding.id}>
                   <span className="vm-ico" aria-hidden="true">
-                    <Monitor />
+                    {item.vm.targetKind === "ssh" ? <Server /> : <Monitor />}
                   </span>
                   <span className="m-main">
                     <strong>{item.vm.name}</strong>
                     <span>
-                      {VM_POWER_STATE_LABELS[item.vm.powerState]} ·{" "}
-                      {item.binding.isPrimary ? "主虚拟机" : "共享虚拟机"} · 工作目录{" "}
-                      <code className="inline">{item.binding.guestWorkspacePath}</code>
+                      {executionTargetStatusLabel(item.vm)} ·{" "}
+                      {item.binding.isPrimary
+                        ? item.vm.targetKind === "ssh"
+                          ? "主目标"
+                          : "主虚拟机"
+                        : item.vm.targetKind === "ssh"
+                          ? "SSH 目标"
+                          : "共享虚拟机"}{" "}
+                      · 工作目录 <code className="inline">{item.binding.guestWorkspacePath}</code>
                     </span>
                   </span>
                   <button
@@ -79,7 +85,7 @@ export function OverviewPanel({
                       else window.location.hash = "#/vms";
                     }}
                   >
-                    打开控制台
+                    {item.vm.targetKind === "ssh" ? "远程终端" : "打开控制台"}
                   </button>
                 </li>
               ))}

@@ -27,7 +27,8 @@ export interface ImagesTable {
 export interface VmInstancesTable {
   id: string;
   name: string;
-  image_id: string;
+  target_kind: Generated<string>;
+  image_id: string | null;
   os_family: string;
   cpu_count: number;
   memory_bytes: number;
@@ -357,6 +358,8 @@ export interface HumanVerificationsTable {
 export interface CuaTokensTable {
   id: string;
   token_hash: string;
+  /** 'cua' for desktop brokers or 'workspace' for SSH workspace brokers. */
+  audience: Generated<string>;
   worker_id: string;
   vm_id: string;
   session_id: string;
@@ -827,6 +830,78 @@ export interface TaskRuleRunsTable {
   dispatched_at: string | null;
 }
 
+export interface SshProfilesTable {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  auth_type: string;
+  password_ciphertext: string | null;
+  private_key_ciphertext: string | null;
+  passphrase_ciphertext: string | null;
+  default_workspace_path: string | null;
+  command_approval: string;
+  read_only: number;
+  connect_timeout_ms: number;
+  exec_timeout_ms: number;
+  last_test_at: string | null;
+  last_test_status: string | null;
+  last_test_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SshTargetConfigsTable {
+  vm_id: string;
+  profile_id: string | null;
+  host: string;
+  port: number;
+  username: string;
+  default_workspace_path: string | null;
+  remote_runtime_root: string | null;
+  additional_allowed_roots_json: string;
+  max_tool_calls: number;
+  max_duration_ms: number;
+  max_transfer_bytes: number;
+  remote_worker_port: number | null;
+  local_worker_port: number | null;
+  remote_model_port: number | null;
+  remote_workspace_port: number | null;
+  installed_bundle_sha256: string | null;
+  desired_state: string;
+  last_connected_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SshKnownHostsTable {
+  id: string;
+  host: string;
+  port: number;
+  key_type: string;
+  fingerprint: string;
+  source: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SshFileTransfersTable {
+  id: string;
+  task_id: string;
+  worker_id: string;
+  direction: string;
+  remote_path: string;
+  host_path: string | null;
+  inbox_file_id: string | null;
+  file_name: string;
+  size_bytes: number;
+  sha256: string;
+  status: string;
+  error_message: string | null;
+  created_at: string;
+}
+
 export interface DatabaseSchema {
   schema_migrations: SchemaMigrationsTable;
   images: ImagesTable;
@@ -890,4 +965,8 @@ export interface DatabaseSchema {
   plugin_development_tokens: PluginDevelopmentTokensTable;
   task_rules: TaskRulesTable;
   task_rule_runs: TaskRuleRunsTable;
+  ssh_profiles: SshProfilesTable;
+  ssh_target_configs: SshTargetConfigsTable;
+  ssh_known_hosts: SshKnownHostsTable;
+  ssh_file_transfers: SshFileTransfersTable;
 }

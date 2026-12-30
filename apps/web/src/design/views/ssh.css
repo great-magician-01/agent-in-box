@@ -1,0 +1,424 @@
+/* SSH 远程连接档案、主机指纹、远程终端与工作区轨迹样式。 */
+
+body .ssh-settings > .card {
+  padding: 0;
+}
+
+body .ssh-settings .card-h > svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.ssh-profile-list {
+  display: grid;
+  gap: 12px;
+}
+
+.ssh-profile-card {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+
+.ssh-profile-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.ssh-profile-card h3 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.ssh-profile-card h3 .pill {
+  margin-left: 0;
+}
+
+.ssh-endpoint {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 13px;
+  font-family: var(--mono);
+}
+
+.ssh-card-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ssh-risk-notice {
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.ssh-profile-facts {
+  font-size: 13px;
+  gap: 6px 18px;
+}
+
+.ssh-profile-facts dt,
+.ssh-profile-facts dd {
+  margin: 0;
+}
+
+.ok-line {
+  color: var(--ok);
+}
+
+.ssh-test-result {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--warn-border);
+  border-radius: var(--r-sm);
+  background: var(--warn-soft);
+  font-size: 13px;
+}
+
+.ssh-test-result.ok {
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
+}
+
+.ssh-test-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ssh-test-summary svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+
+.ssh-test-result p {
+  margin: 0;
+}
+
+.ssh-fingerprint {
+  display: block;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.5;
+  user-select: all;
+  word-break: break-all;
+  white-space: pre-wrap;
+}
+
+.ssh-fingerprint-inline {
+  font-family: var(--mono);
+  font-size: 12px;
+  user-select: all;
+  word-break: break-all;
+}
+
+.ssh-host-key-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.ssh-host-key-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+}
+
+.ssh-host-key-row .row-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ssh-host-key-row .ssh-fingerprint-inline {
+  flex-basis: 100%;
+}
+
+.ssh-link-button {
+  text-decoration: none;
+}
+
+.ssh-danger-button {
+  color: var(--bad);
+}
+
+.ssh-profile-dialog {
+  width: min(760px, 96vw);
+}
+
+.ssh-target-dialog {
+  width: min(780px, 96vw);
+}
+
+.ssh-profile-fields .field .field {
+  margin-top: 0;
+}
+
+.ssh-profile-fields.compact {
+  gap: 10px;
+}
+
+.ssh-key-actions {
+  align-items: center;
+  margin-top: 8px;
+  margin-bottom: 8px;
+}
+
+.ssh-file-button {
+  position: relative;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.ssh-file-button input[type="file"] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.ssh-tofu-dialog {
+  width: min(640px, 96vw);
+}
+
+body .ssh-tofu-backdrop {
+  z-index: 90;
+}
+
+.ssh-mode-tabs {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+.ssh-mode-tabs button {
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  padding: 6px 12px;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+}
+
+.ssh-mode-tabs button[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
+  font-weight: 600;
+}
+
+/* ---------- xterm.js terminal ---------- */
+
+body .ssh-terminal-backdrop {
+  z-index: 70;
+  padding: 0;
+}
+
+.ssh-terminal-modal {
+  width: min(1100px, 94vw);
+  max-height: 94dvh;
+}
+
+.ssh-terminal-modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 14px;
+}
+
+.ssh-terminal-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 20px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.ssh-terminal-error {
+  margin: 8px 20px 0;
+}
+
+.ssh-terminal-modal-body {
+  height: 60vh;
+  min-height: 340px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #0d1117;
+}
+
+.ssh-terminal {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: #0d1117;
+}
+
+.ssh-terminal-statusline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  background: #161b22;
+  color: #8b949e;
+  font-size: 12px;
+  flex: none;
+}
+
+.ssh-terminal-statusline .dot {
+  background: #8b949e;
+}
+
+.ssh-terminal-statusline .dot.ok {
+  background: #3fb950;
+}
+
+.ssh-terminal-statusline .dot.bad {
+  background: #f85149;
+}
+
+.ssh-terminal-host {
+  width: 100%;
+  height: 100%;
+  min-height: 320px;
+  flex: 1 1 auto;
+  padding: 8px 10px;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.ssh-terminal-host .xterm {
+  height: 100%;
+}
+
+.ssh-terminal-disconnected {
+  flex: 1;
+  display: grid;
+  place-content: center;
+  text-align: center;
+  gap: 8px;
+  color: #e6edf3;
+}
+
+.ssh-terminal-loading {
+  padding: 24px;
+  color: var(--muted);
+}
+
+.ssh-terminal-modal-foot {
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+/* Inline terminal panel used in VmManager console tab and ObserverSidebar */
+.ssh-inline-terminal-card {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  overflow: hidden;
+  background: #0d1117;
+}
+
+.ssh-inline-terminal-body {
+  height: 480px;
+  min-height: 360px;
+  display: flex;
+  flex-direction: column;
+}
+
+.ssh-inline-terminal-body .ssh-terminal-host {
+  min-height: 300px;
+}
+
+.observer-ssh-panel .ssh-inline-terminal-body .ssh-terminal-host {
+  min-height: 260px;
+}
+
+/* ---------- Workspace trace / approval details ---------- */
+
+.ssh-workspace-detail {
+  display: grid;
+  gap: 4px;
+  margin: 6px 0;
+  font-size: 12px;
+}
+
+.ssh-workspace-detail dl {
+  margin: 0;
+  gap: 4px 12px;
+  font-size: 12px;
+}
+
+.ssh-workspace-label {
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.ssh-trace-pre {
+  margin: 2px 0;
+  padding: 8px 10px;
+  max-height: 220px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
+.conversation-target-select {
+  min-width: 180px;
+  max-width: 240px;
+  flex: 1 1 180px;
+}
+
+@media (max-width: 760px) {
+  .ssh-terminal-modal-body {
+    height: 54vh;
+  }
+  .ssh-terminal-toolbar .muted.xs {
+    display: none;
+  }
+}

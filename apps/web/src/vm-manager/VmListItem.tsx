@@ -27,9 +27,10 @@ function boundProjectSignature(view: VmInstanceView): string {
  */
 export const VmListItem = memo(
   function VmListItem({ view, selected, supervisorAvailable, onSelect }: VmListItemProps) {
+    const isSsh = view.vm.targetKind === "ssh";
     const power = effectivePower(view);
     const health = guestHealthFor(view, supervisorAvailable);
-    const powerClass = powerPillTone(power, supervisorAvailable);
+    const powerClass = powerPillTone(power, supervisorAvailable, view.vm.targetKind);
     return (
       <button
         type="button"
@@ -44,24 +45,49 @@ export const VmListItem = memo(
         <span className="vm-item-main">
           <span className="vm-item-top">
             <strong className="truncate">{view.vm.name}</strong>
-            {view.runtime?.stale === true ? (
+            {view.runtime?.stale === true && !isSsh ? (
               <span className="pill warn" title="虚拟机服务未能及时刷新该状态">
                 状态可能过期
               </span>
             ) : null}
+            <span className={`pill ${isSsh ? "accent" : ""}`}>
+              {isSsh ? "SSH 主机" : "本地 VM"}
+            </span>
             <span className={`pill vm-power-pill ${powerClass}`}>
               {powerLabelFor(view, supervisorAvailable)}
             </span>
           </span>
-          <span className="vm-item-meta">
-            {view.vm.osFamily === "windows" ? "Windows" : "Linux"} · {view.vm.cpuCount} 核 ·{" "}
-            {formatBytes(view.vm.memoryBytes)} · {formatBytes(view.vm.diskBytes)} 磁盘
-          </span>
-          <span className="vm-item-health">
-            <span className={`dot ${healthDotClass(health)}`} aria-hidden="true" />
-            客户机健康：{GUEST_HEALTH_LABELS[health]}
-            {!supervisorAvailable ? "（服务未连接）" : ""}
-          </span>
+          {isSsh ? (
+            <>
+              <span className="vm-item-meta">
+                {view.ssh
+                  ? `${view.ssh.username}@${view.ssh.host}:${view.ssh.port}`
+                  : "SSH 远程主机"}
+                {view.ssh?.remoteArch ? ` · ${view.ssh.remoteArch}` : ""}
+              </span>
+              <span className="vm-item-health">
+                <span className={`dot ${healthDotClass(health)}`} aria-hidden="true" />
+                {view.ssh?.progressMessage ??
+                  (power === "running"
+                    ? view.ssh?.workerRpcHealthy
+                      ? "远端已连接 · Worker 运行时已就绪"
+                      : "远端 SSH 已连接"
+                    : "通过出站 SSH 执行远端任务")}
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="vm-item-meta">
+                {view.vm.osFamily === "windows" ? "Windows" : "Linux"} · {view.vm.cpuCount} 核 ·{" "}
+                {formatBytes(view.vm.memoryBytes)} · {formatBytes(view.vm.diskBytes)} 磁盘
+              </span>
+              <span className="vm-item-health">
+                <span className={`dot ${healthDotClass(health)}`} aria-hidden="true" />
+                客户机健康：{GUEST_HEALTH_LABELS[health]}
+                {!supervisorAvailable ? "（服务未连接）" : ""}
+              </span>
+            </>
+          )}
           {view.currentTask ? (
             <span className="vm-item-task truncate">当前任务：{view.currentTask.objective}</span>
           ) : view.boundProjects.length > 0 ? (
@@ -87,6 +113,14 @@ export const VmListItem = memo(
     return (
       a.vm.id === b.vm.id &&
       a.vm.name === b.vm.name &&
+      a.vm.targetKind === b.vm.targetKind &&
+      a.ssh?.username === b.ssh?.username &&
+      a.ssh?.host === b.ssh?.host &&
+      a.ssh?.port === b.ssh?.port &&
+      a.ssh?.remoteArch === b.ssh?.remoteArch &&
+      a.ssh?.connectionPhase === b.ssh?.connectionPhase &&
+      a.ssh?.progressMessage === b.ssh?.progressMessage &&
+      a.ssh?.workerRpcHealthy === b.ssh?.workerRpcHealthy &&
       a.runtime?.updatedAt === b.runtime?.updatedAt &&
       a.vm.powerState === b.vm.powerState &&
       a.vm.guestHealth === b.vm.guestHealth &&

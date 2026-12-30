@@ -1,16 +1,8 @@
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import type { VmInstanceView } from "@agent-in-box/protocol";
-import {
-  Camera,
-  Image as ImageIcon,
-  Power,
-  RefreshCw,
-  Sparkles,
-  Trash2,
-  Wrench,
-} from "lucide-react";
-import { effectivePower } from "./vm-manager.policy";
-import { Page, PageBody, PageHead, type MoreMenuItem } from "./ui";
+import { Image as ImageIcon, RefreshCw, Server, Sparkles, Wrench } from "lucide-react";
+import { buildVmMoreMenuItems, effectivePower } from "./vm-manager.policy";
+import { Page, PageBody, PageHead, LoadingState } from "./ui";
 import { VmCreateForm } from "./VmCreateForm";
 import { CreateMenu } from "./vm-manager/CreateMenu";
 import type { VmManagerProps } from "./vm-manager/types";
@@ -30,6 +22,10 @@ import {
 } from "./vm-manager/VmStatusBanners";
 
 export type { ConsoleRequest, VmManagerProps } from "./vm-manager/types";
+
+const SshTargetDialog = lazy(() =>
+  import("./SshTargetDialog").then((module) => ({ default: module.SshTargetDialog })),
+);
 
 export function VmManager({
   host,
@@ -80,6 +76,7 @@ export function VmManager({
   const [forceStopError, setForceStopError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<VmInstanceView | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [sshDialogOpen, setSshDialogOpen] = useState(false);
 
   const items = list.items;
   const selectedView = selection.selectedView;
@@ -118,53 +115,27 @@ export function VmManager({
     if (items.length === 0) {
       return "还没有虚拟机。创建一台后，Worker 会在里面操作桌面。";
     }
-    const parts = [`共 ${items.length} 台`, `运行 ${runningCount} 台`];
+    const parts = [`共 ${items.length} 个执行环境`, `运行/已连接 ${runningCount} 个`];
     if (suspendedCount > 0) parts.push(`休眠 ${suspendedCount} 台`);
     if (pendingTaskCount > 0) parts.push(`${pendingTaskCount} 个任务等待资源`);
     return parts.join(" · ");
   }
 
-  const moreItems: MoreMenuItem[] = selectedView
-    ? [
-        {
-          id: "snapshots",
-          label: "查看快照",
-          description: "创建或恢复整机快照",
-          icon: Camera,
-          onSelect: () => selection.changeTab("snapshots"),
-        },
-        {
-          id: "force-stop",
-          label: "强制停止…",
-          description: "立即终止进程，可能丢失未保存的数据",
-          icon: Power,
-          danger: true,
-          disabled:
-            !supervisorAvailable ||
-            Boolean(selectedBusy) ||
-            (selectedPower !== "running" &&
-              selectedPower !== "suspended" &&
-              selectedPower !== "error"),
-          onSelect: () => {
-            setForceStopError(null);
-            setForceStopTarget(selectedView);
-          },
-        },
-        {
-          id: "delete",
-          label: "删除虚拟机…",
-          description:
-            selectedPower === "stopped" ? "移除记录、覆盖盘和整机快照，不可恢复" : "需先停止虚拟机",
-          icon: Trash2,
-          danger: true,
-          disabled: !supervisorAvailable || Boolean(selectedBusy) || selectedPower !== "stopped",
-          onSelect: () => {
-            setDeleteError(null);
-            setDeleteTarget(selectedView);
-          },
-        },
-      ]
-    : [];
+  const moreItems = buildVmMoreMenuItems({
+    selectedView,
+    selectedPower,
+    selectedBusy: Boolean(selectedBusy),
+    supervisorAvailable,
+    onChangeTab: selection.changeTab,
+    onForceStop: (view) => {
+      setForceStopError(null);
+      setForceStopTarget(view);
+    },
+    onDelete: (view) => {
+      setDeleteError(null);
+      setDeleteTarget(view);
+    },
+  });
 
   return (
     <Page className="vm-page">
@@ -209,6 +180,13 @@ export function VmManager({
                   disabled: !supervisorAvailable,
                   onSelect: () => selection.changeTab("images"),
                 },
+                {
+                  id: "ssh",
+                  label: "添加 SSH 远程主机",
+                  description: "连接远程 Linux 主机作为执行环境（无需本地镜像）",
+                  icon: Server,
+                  onSelect: () => setSshDialogOpen(true),
+                },
               ]}
             />
             <VmPrimaryAction
@@ -221,6 +199,7 @@ export function VmManager({
               showConsole={consoleState.showConsole}
               resumeVm={selection.resumeVm}
               startVm={selection.startVm}
+              stopVm={selection.stopVmFromButton}
             />
           </>
         }
@@ -266,6 +245,7 @@ export function VmManager({
           triggerQuickCreate={creation.triggerQuickCreate}
           quickInProgress={quickInProgress}
           selectVm={selection.selectVm}
+          onAddSsh={() => setSshDialogOpen(true)}
         />
 
         <VmDetailPane
@@ -287,6 +267,20 @@ export function VmManager({
           dialogRef={creation.createDialogRef}
           onClose={creation.closeCreate}
         />
+      )}
+
+      {sshDialogOpen && (
+        <Suspense fallback={<LoadingState label="正在加载 SSH 添加对话框…" />}>
+          <SshTargetDialog
+            onClose={() => setSshDialogOpen(false)}
+            onCreated={(view) => {
+              list.replaceVm(view);
+              selection.setSelectedVmId(view.vm.id);
+              selection.setDetailTab("overview");
+              void list.load(true);
+            }}
+          />
+        </Suspense>
       )}
 
       <VmManagerDialogs

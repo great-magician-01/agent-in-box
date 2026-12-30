@@ -1,6 +1,6 @@
 /* eslint-disable react-hooks/set-state-in-effect -- VM/worker snapshots refresh from server events */
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { X } from "lucide-react";
+import { PlugZap, Terminal as TerminalIcon, X } from "lucide-react";
 import type {
   RouterToolCallRecord,
   RouterToolDefinition,
@@ -11,12 +11,18 @@ import type {
 } from "@agent-in-box/protocol";
 import { api } from "./api";
 import { errorMessage } from "./errorMessage";
+import { executionTargetStatusLabel } from "./format";
 import { Select } from "./Select";
 import { ConfirmDialog, ScrollArea } from "./ui";
 import { useModalFocus } from "./useModalFocus";
+import { useSshTerminalSession } from "./useSshTerminalSession";
+import type { SshTerminalStatus } from "./SshTerminal";
 
 const VmConsole = lazy(() =>
   import("./VmConsole").then((module) => ({ default: module.VmConsole })),
+);
+const SshTerminal = lazy(() =>
+  import("./SshTerminal").then((module) => ({ default: module.SshTerminal })),
 );
 
 export type ObserverTab = "vm" | "activity";
@@ -51,6 +57,12 @@ export function ObserverSidebar({
   const [connectNonce, setConnectNonce] = useState(0);
   const [takeoverMode, setTakeoverMode] = useState(false);
   const [takeoverConfirm, setTakeoverConfirm] = useState(false);
+  const [sshConfirm, setSshConfirm] = useState(false);
+  const [sshBusy, setSshBusy] = useState(false);
+  const [sshError, setSshError] = useState<string | null>(null);
+  const [sshNotice, setSshNotice] = useState<string | null>(null);
+  const [sshStatus, setSshStatus] = useState<SshTerminalStatus>("connecting");
+  const [sshRuntimeBusy, setSshRuntimeBusy] = useState(false);
   const [router, setRouter] = useState<RouterView | null>(null);
   const [worker, setWorker] = useState<WorkerView | null>(null);
   const [tools, setTools] = useState<RouterToolDefinition[]>([]);
@@ -58,6 +70,12 @@ export function ObserverSidebar({
   const sidebarRef = useModalFocus<HTMLElement>(open && modal, onClose);
   const activeSessionRef = useRef<VmConsoleSession | null>(null);
   const takeoverModeRef = useRef(false);
+  const {
+    session: sshSession,
+    openSession: openSshSession,
+    closeSession: closeSshSession,
+    trustDialogs: sshTrustDialogs,
+  } = useSshTerminalSession();
 
   function onTabKeyDown(event: React.KeyboardEvent<HTMLButtonElement>): void {
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
@@ -130,9 +148,20 @@ export function ObserverSidebar({
   }, []);
 
   useEffect(() => {
-    if (!open || tab !== "vm" || !selectedVmId) {
+    closeSshSession();
+    setSshConfirm(false);
+    setSshError(null);
+    setSshNotice(null);
+  }, [open, tab, selectedVmId, closeSshSession]);
+
+  const selectedVmKind = vms.find((item) => item.vm.id === selectedVmId)?.vm.targetKind ?? null;
+
+  useEffect(() => {
+    // SSH targets never auto-open noVNC or preempt an AI lease on selection.
+    if (!open || tab !== "vm" || !selectedVmId || selectedVmKind === "ssh") {
       releaseActiveSession();
       setSession(null);
+      if (selectedVmKind === "ssh" || !selectedVmId) setConnecting(false);
       return;
     }
     let cancelled = false;
@@ -168,7 +197,7 @@ export function ObserverSidebar({
       // TTL; releasing is idempotent, so the console's own cleanup may repeat it.
       releaseActiveSession();
     };
-  }, [open, tab, selectedVmId, connectNonce, releaseActiveSession]);
+  }, [open, tab, selectedVmId, selectedVmKind, connectNonce, releaseActiveSession]);
 
   function takeover(): void {
     if (!selectedVmId) return;
@@ -200,6 +229,38 @@ export function ObserverSidebar({
     setSession(null);
     takeoverModeRef.current = false;
     setTakeoverMode(false);
+  }
+
+  async function confirmSshTakeover(): Promise<void> {
+    if (!selectedVmId || sshBusy) return;
+    setSshConfirm(false);
+    setSshBusy(true);
+    setSshError(null);
+    await openSshSession(selectedVmId, {
+      onSuccess: () => {
+        setSshStatus("connecting");
+        setSshNotice(null);
+      },
+      onError: (message) => {
+        setSshError(message);
+      },
+    });
+    setSshBusy(false);
+  }
+
+  async function connectSshRuntime(): Promise<void> {
+    if (!selectedVmId || sshRuntimeBusy) return;
+    setSshRuntimeBusy(true);
+    setSshError(null);
+    try {
+      await api.startVm(selectedVmId, { timeoutMs: 240_000 });
+      setSshNotice("远程主机连接指令已完成");
+      await loadVms();
+    } catch (cause) {
+      setSshError(errorMessage(cause));
+    } finally {
+      setSshRuntimeBusy(false);
+    }
   }
 
   if (!open) return null;
@@ -344,54 +405,161 @@ export function ObserverSidebar({
             </div>
           )}
           <label className="field">
-            <span>虚拟机</span>
+            <span>执行目标</span>
             <Select value={selectedVmId} onChange={(event) => setSelectedVmId(event.target.value)}>
               <option value="">未选择</option>
               {vms.map((item) => (
                 <option key={item.vm.id} value={item.vm.id}>
-                  {item.vm.name} · {item.vm.powerState === "running" ? "运行中" : "已停止"}
+                  {item.vm.targetKind === "ssh" ? `SSH · ${item.vm.name}` : item.vm.name} ·{" "}
+                  {executionTargetStatusLabel(item.vm)}
                 </option>
               ))}
             </Select>
           </label>
-          {connecting && (
-            <p className="muted small">
-              {takeoverMode ? "正在连接交互控制台…" : "正在连接只读画面…"}
-            </p>
-          )}
-          {session && selected && (
+          {selected?.vm.targetKind === "ssh" ? (
+            <div className="observer-ssh-panel stack" data-testid="observer-ssh-panel">
+              <div className="ssh-profile-card">
+                <div className="flex wrap" style={{ alignItems: "center", gap: 6 }}>
+                  <span className="pill accent">SSH 远程主机</span>
+                  <strong className="truncate">{selected.vm.name}</strong>
+                  <span className="pill">{executionTargetStatusLabel(selected.vm)}</span>
+                </div>
+                <p className="muted small mono" style={{ margin: "6px 0 0" }}>
+                  {selected.ssh
+                    ? `${selected.ssh.username}@${selected.ssh.host}:${selected.ssh.port}`
+                    : selected.vm.name}
+                </p>
+                {selected.ssh?.defaultWorkspacePath ? (
+                  <p className="muted small" style={{ margin: "4px 0 0" }}>
+                    工作目录：<code>{selected.ssh.defaultWorkspacePath}</code>
+                  </p>
+                ) : null}
+              </div>
+              {selected.ssh?.progressMessage ? (
+                <p className="muted small" role="status">
+                  {selected.ssh.progressMessage}
+                </p>
+              ) : null}
+              {selected.ssh?.lastError ? (
+                <div className="notice" role="status">
+                  {selected.ssh.lastError}
+                </div>
+              ) : null}
+              {sshNotice ? (
+                <p className="muted small" role="status">
+                  {sshNotice}
+                </p>
+              ) : null}
+              {sshError ? (
+                <div className="notice" role="alert">
+                  {sshError}
+                </div>
+              ) : null}
+              {sshBusy ? (
+                <p className="muted small" role="status">
+                  正在申请远程终端会话与人工控制租约…
+                </p>
+              ) : null}
+              {sshSession ? (
+                <div className="ssh-inline-terminal-card">
+                  <div className="ssh-terminal-toolbar">
+                    <span className="muted xs">独占控制中</span>
+                    <span className="spacer" />
+                    <button
+                      type="button"
+                      className="secondary sm"
+                      onClick={() => {
+                        closeSshSession();
+                        setSshNotice("已释放终端与人工控制租约");
+                        void loadVms();
+                      }}
+                    >
+                      释放终端
+                    </button>
+                  </div>
+                  <div className="ssh-inline-terminal-body" style={{ height: 420 }}>
+                    <Suspense fallback={<p className="muted small">正在加载终端组件…</p>}>
+                      <SshTerminal
+                        key={sshSession.webSocketUrl}
+                        session={sshSession}
+                        onStatusChange={(next) => setSshStatus(next)}
+                        onError={(message) => setSshError(message)}
+                      />
+                    </Suspense>
+                  </div>
+                  <p className="sr-only" aria-live="polite">
+                    {sshStatus}
+                  </p>
+                </div>
+              ) : (
+                <div className="stack">
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={sshBusy}
+                    onClick={() => setSshConfirm(true)}
+                  >
+                    <TerminalIcon aria-hidden="true" />
+                    接管远程终端
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={sshRuntimeBusy || sshBusy}
+                    onClick={() => void connectSshRuntime()}
+                  >
+                    <PlugZap aria-hidden="true" />
+                    {sshRuntimeBusy ? "正在连接…" : "连接远程主机"}
+                  </button>
+                  <p className="muted xs">
+                    终端通过 SSH 直连，无需本地 QEMU 服务；连接远程主机会同时部署/唤醒 Worker
+                    运行时。
+                  </p>
+                </div>
+              )}
+            </div>
+          ) : (
             <>
-              <Suspense fallback={<p className="muted small">正在加载控制台组件…</p>}>
-                <VmConsole
-                  key={`${selected.vm.id}-${session.viewOnly ? "view" : "takeover"}`}
-                  session={session}
-                  vmName={selected.vm.name}
-                  onClose={closeConsole}
-                  onReconnect={() => setConnectNonce((value) => value + 1)}
-                />
-              </Suspense>
-              {session.viewOnly && (
-                <button type="button" className="secondary" onClick={takeover}>
-                  人工接管
+              {connecting && (
+                <p className="muted small">
+                  {takeoverMode ? "正在连接交互控制台…" : "正在连接只读画面…"}
+                </p>
+              )}
+              {session && selected && (
+                <>
+                  <Suspense fallback={<p className="muted small">正在加载控制台组件…</p>}>
+                    <VmConsole
+                      key={`${selected.vm.id}-${session.viewOnly ? "view" : "takeover"}`}
+                      session={session}
+                      vmName={selected.vm.name}
+                      onClose={closeConsole}
+                      onReconnect={() => setConnectNonce((value) => value + 1)}
+                    />
+                  </Suspense>
+                  {session.viewOnly && (
+                    <button type="button" className="secondary" onClick={takeover}>
+                      人工接管
+                    </button>
+                  )}
+                  {!session.viewOnly && (
+                    <button type="button" className="secondary" onClick={handBackControl}>
+                      交还控制权
+                    </button>
+                  )}
+                </>
+              )}
+              {!connecting && !session && selected && (
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => setConnectNonce((value) => value + 1)}
+                >
+                  重新连接
                 </button>
               )}
-              {!session.viewOnly && (
-                <button type="button" className="secondary" onClick={handBackControl}>
-                  交还控制权
-                </button>
-              )}
+              {!selected && !connecting && <p className="muted small">暂无可用执行环境。</p>}
             </>
           )}
-          {!connecting && !session && selected && (
-            <button
-              type="button"
-              className="primary"
-              onClick={() => setConnectNonce((value) => value + 1)}
-            >
-              重新连接
-            </button>
-          )}
-          {!selected && !connecting && <p className="muted small">暂无可用虚拟机。</p>}
         </ScrollArea>
       )}
       <ConfirmDialog
@@ -403,6 +571,16 @@ export function ObserverSidebar({
         onConfirm={confirmTakeover}
         onCancel={() => setTakeoverConfirm(false)}
       />
+      <ConfirmDialog
+        open={sshConfirm}
+        title="接管远程终端？"
+        description={`接管「${selected?.vm.name ?? ""}」将取得该远程主机的人工独占控制租约，正在此目标上执行的 AI 任务会暂停/阻塞，直到你点击「释放终端」。`}
+        confirmLabel="确认接管并打开终端"
+        danger
+        onConfirm={() => void confirmSshTakeover()}
+        onCancel={() => setSshConfirm(false)}
+      />
+      {sshTrustDialogs}
     </aside>
   );
 }

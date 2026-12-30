@@ -1,14 +1,13 @@
-import type {
-  ComputerActionType,
-  CuaApprovalRecord,
-  CuaCompleteRequest,
-  CuaCompleteResult,
-  CuaEvidenceResult,
-  GuestVerifyCheck,
-  TaskArtifactInput,
-  TaskTraceView,
+import {
+  type CuaCompleteRequest,
+  type CuaCompleteResult,
+  type CuaEvidenceResult,
+  type GuestVerifyCheck,
+  type TaskArtifactInput,
+  type TaskTraceView,
 } from "@agent-in-box/protocol";
 import { toHumanVerificationRecord } from "../../persistence/mappers";
+import { toApprovalRecord } from "../approval.service";
 import { PersistenceError } from "../../persistence/errors";
 import { nowIso } from "../../persistence/time";
 import type { StagedTaskArtifact } from "../../tasks/task-file.service";
@@ -47,6 +46,17 @@ export async function complete(
     }
   }
   const initialBinding = await guards.requireBinding(deps, token, ["running"]);
+  const targetMeta = await deps.db
+    .selectFrom("vm_instances")
+    .select("target_kind")
+    .where("id", "=", initialBinding.vmId)
+    .executeTakeFirst();
+  if (targetMeta?.target_kind === "ssh") {
+    throw new PersistenceError(
+      "validation_failed",
+      "SSH 远程目标请使用 task_complete 工具提交远端文件/进程证据",
+    );
+  }
   return guards.withTaskLock(deps, initialBinding.task.id, async () => {
     const binding = await guards.requireBinding(deps, token, ["running"]);
     const policy = await deps.policies.effective(binding.projectId);
@@ -335,21 +345,7 @@ export async function trace(
     execution: execution ?? null,
     actions: pageOf(actions).map(toActionRecord),
     screenshots: pageOf(screenshots).map(toScreenshotRecord),
-    approvals: pageOf(approvals).map((row) => ({
-      id: row.id,
-      taskId: row.task_id,
-      workerId: row.worker_id,
-      actionId: row.action_id,
-      executionAttempt: row.execution_attempt,
-      actionType: row.action_type as ComputerActionType,
-      contextSummary: row.context_summary,
-      status: row.status as CuaApprovalRecord["status"],
-      requestedAt: row.requested_at,
-      expiresAt: row.expires_at,
-      resolvedAt: row.resolved_at,
-      resolvedBy: row.resolved_by,
-      resolutionNote: row.resolution_note,
-    })),
+    approvals: pageOf(approvals).map(toApprovalRecord),
     humanVerifications: pageOf(humanVerifications).map(toHumanVerificationRecord),
   };
 }

@@ -530,6 +530,7 @@ export const ROLLBACK_RESOURCE_ENTRIES = [
   "vm-supervisor",
   "guest-runtime",
   "router-runtime",
+  "remote-worker-runtime",
   "update-public-key.pem",
   "runtime-public-key.pem",
 ] as const;

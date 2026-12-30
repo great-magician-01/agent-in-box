@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { VmConsoleSession, VmInstanceView, VmListResponse } from "@agent-in-box/protocol";
 import { api } from "../api";
-import { VM_POWER_STATE_LABELS } from "../format";
+import { executionTargetStatusLabel } from "../format";
 import { effectivePower, guestHealthFor, withoutKey } from "../vm-manager.policy";
 import { useMountedRef } from "../useMountedRef";
 import { scrollIntoViewOnNarrow } from "../viewport";
@@ -42,6 +42,12 @@ export function useVmManagerSelection({ vms, load, replaceVm }: UseVmManagerSele
     setDetailTab("overview");
   }, [vms, selectedVmId]);
 
+  useEffect(() => {
+    if (detailTab !== "snapshots" && detailTab !== "images") return;
+    const view = vms?.items.find((item) => item.vm.id === selectedVmId);
+    if (view?.vm.targetKind === "ssh") setDetailTab("overview");
+  }, [detailTab, selectedVmId, vms]);
+
   async function performVmAction(
     view: VmInstanceView,
     action: VmAction,
@@ -61,9 +67,7 @@ export function useVmManagerSelection({ vms, load, replaceVm }: UseVmManagerSele
       }
       replaceVm(next);
       toast.success(`${next.vm.name}：${doneText}`, {
-        description: `当前状态：${
-          VM_POWER_STATE_LABELS[next.runtime?.powerState ?? next.vm.powerState]
-        }。`,
+        description: `当前状态：${executionTargetStatusLabel(next.vm)}。`,
       });
       return { ok: true };
     } catch (error) {
@@ -80,14 +84,19 @@ export function useVmManagerSelection({ vms, load, replaceVm }: UseVmManagerSele
   }
 
   function startVm(view: VmInstanceView): void {
-    void performVmAction(view, "start", () => api.startVm(view.vm.id), "启动指令已发送").then(
-      (result) => {
-        if (!result.ok) toast.error(`启动失败：${result.message}`);
-      },
-    );
+    const isSsh = view.vm.targetKind === "ssh";
+    void performVmAction(
+      view,
+      "start",
+      () => api.startVm(view.vm.id, isSsh ? { timeoutMs: 240_000 } : {}),
+      isSsh ? "已连接" : "启动指令已发送",
+    ).then((result) => {
+      if (!result.ok) toast.error(`${isSsh ? "连接" : "启动"}失败：${result.message}`);
+    });
   }
 
   function suspendVm(view: VmInstanceView): void {
+    if (view.vm.targetKind === "ssh") return;
     void performVmAction(view, "suspend", () => api.suspendVm(view.vm.id), "已休眠").then(
       (result) => {
         if (!result.ok) toast.error(`休眠失败：${result.message}`);
@@ -96,6 +105,7 @@ export function useVmManagerSelection({ vms, load, replaceVm }: UseVmManagerSele
   }
 
   function resumeVm(view: VmInstanceView): void {
+    if (view.vm.targetKind === "ssh") return;
     void performVmAction(view, "resume", () => api.resumeVm(view.vm.id), "已恢复").then(
       (result) => {
         if (!result.ok) toast.error(`恢复运行失败：${result.message}`);
@@ -104,17 +114,21 @@ export function useVmManagerSelection({ vms, load, replaceVm }: UseVmManagerSele
   }
 
   async function stopVm(view: VmInstanceView, mode: "graceful" | "force"): Promise<VmActionResult> {
+    const isSsh = view.vm.targetKind === "ssh";
     return performVmAction(
       view,
       "stop",
-      () => api.stopVm(view.vm.id, mode),
-      mode === "force" ? "已强制停止" : "已优雅停止",
+      () =>
+        isSsh ? api.stopVm(view.vm.id, mode, { timeoutMs: 240_000 }) : api.stopVm(view.vm.id, mode),
+      isSsh ? "已断开连接" : mode === "force" ? "已强制停止" : "已优雅停止",
     );
   }
 
   function stopVmFromButton(view: VmInstanceView): void {
     void stopVm(view, "graceful").then((result) => {
-      if (!result.ok) toast.error(`停止失败：${result.message}`);
+      if (!result.ok) {
+        toast.error(`${view.vm.targetKind === "ssh" ? "断开" : "停止"}失败：${result.message}`);
+      }
     });
   }
 
@@ -138,7 +152,11 @@ export function useVmManagerSelection({ vms, load, replaceVm }: UseVmManagerSele
           setDetailTab("overview");
         }
       }
-      toast.success(`已删除虚拟机「${view.vm.name}」`);
+      toast.success(
+        view.vm.targetKind === "ssh"
+          ? `已删除执行目标「${view.vm.name}」`
+          : `已删除虚拟机「${view.vm.name}」`,
+      );
       await load(true);
       return { ok: true };
     } catch (error) {
@@ -187,16 +205,21 @@ export function useVmManagerSelection({ vms, load, replaceVm }: UseVmManagerSele
   function onTabKeyDown(event: React.KeyboardEvent<HTMLButtonElement>): void {
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
-    const currentIndex = VM_TABS.findIndex((tab) => tab.id === detailTab);
+    const selectedIsSsh =
+      items.find((item) => item.vm.id === selectedVmId)?.vm.targetKind === "ssh";
+    const visibleTabs = selectedIsSsh
+      ? VM_TABS.filter((tab) => tab.id === "overview" || tab.id === "console")
+      : VM_TABS;
+    const currentIndex = visibleTabs.findIndex((tab) => tab.id === detailTab);
     const nextIndex =
       event.key === "Home"
         ? 0
         : event.key === "End"
-          ? VM_TABS.length - 1
+          ? visibleTabs.length - 1
           : event.key === "ArrowRight"
-            ? (currentIndex + 1) % VM_TABS.length
-            : (currentIndex - 1 + VM_TABS.length) % VM_TABS.length;
-    const next = VM_TABS[nextIndex]?.id;
+            ? (currentIndex + 1) % visibleTabs.length
+            : (currentIndex - 1 + visibleTabs.length) % visibleTabs.length;
+    const next = visibleTabs[nextIndex]?.id;
     if (!next) return;
     changeTab(next);
     requestAnimationFrame(() => {

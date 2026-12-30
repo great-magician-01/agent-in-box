@@ -90,13 +90,15 @@ export function VmManagerDialogs({
 
       <ConfirmDialog
         open={Boolean(deleteTarget)}
-        title="删除虚拟机？"
+        title={deleteTarget?.vm.targetKind === "ssh" ? "删除 SSH 执行目标？" : "删除虚拟机？"}
         description={
           deleteTarget
-            ? `「${deleteTarget.vm.name}」的记录、覆盖盘和整机快照都会被移除，且不可恢复。仅当虚拟机已停止、没有项目绑定、任务或 Worker 历史时允许删除。`
+            ? deleteTarget.vm.targetKind === "ssh"
+              ? `将移除「${deleteTarget.vm.name}」这条执行目标记录。SSH 连接档案与历史任务记录保留；仅当目标已断开且没有项目绑定、任务或 Worker 历史时允许删除。`
+              : `「${deleteTarget.vm.name}」的记录、覆盖盘和整机快照都会被移除，且不可恢复。仅当虚拟机已停止、没有项目绑定、任务或 Worker 历史时允许删除。`
             : ""
         }
-        confirmLabel="删除虚拟机"
+        confirmLabel={deleteTarget?.vm.targetKind === "ssh" ? "删除目标" : "删除虚拟机"}
         danger
         busy={Boolean(deleteTarget && vmBusy[deleteTarget.vm.id])}
         busyLabel="正在删除…"

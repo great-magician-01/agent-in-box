@@ -131,6 +131,7 @@ export class ProjectBackupService implements OnModuleInit {
     if (bindings.length === 0) {
       throw new PersistenceError("conflict", "项目没有绑定 VM，无法备份工作目录");
     }
+    await this.assertBindingsSupportProjectBackup(bindings.map((binding) => binding.vm_id));
     const vmRows = await this.loadVms(bindings.map((binding) => binding.vm_id));
     const artifacts = await this.projectArtifacts(projectId);
     const backupId = randomUUID();
@@ -297,6 +298,7 @@ export class ProjectBackupService implements OnModuleInit {
     if (bindings.length === 0) {
       throw new PersistenceError("conflict", "备份不包含任何工作目录");
     }
+    await this.assertBindingsSupportProjectBackup(bindings.map((binding) => binding.vm_id));
     const conflicts: ProjectBackupConflict[] = [];
     for (const binding of bindings) {
       const current = await this.db
@@ -753,6 +755,22 @@ export class ProjectBackupService implements OnModuleInit {
       .where("project_id", "=", projectId)
       .orderBy("created_at", "asc")
       .execute();
+  }
+
+  private async assertBindingsSupportProjectBackup(vmIds: string[]): Promise<void> {
+    if (vmIds.length === 0) return;
+    const rows = await this.db
+      .selectFrom("vm_instances")
+      .select("name")
+      .where("id", "in", [...new Set(vmIds)])
+      .where("target_kind", "=", "ssh")
+      .execute();
+    if (rows.length > 0) {
+      throw new PersistenceError(
+        "validation_failed",
+        `SSH 远程主机暂不支持项目整机目录备份/恢复（涉及：${rows.map((row) => row.name).join("、")}）；请使用任务产物回收、pull_file 或文件工具`,
+      );
+    }
   }
 
   private async loadVms(

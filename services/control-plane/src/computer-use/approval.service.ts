@@ -1,11 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { Inject, Injectable, Optional } from "@nestjs/common";
 import type { Kysely } from "kysely";
-import type {
-  ComputerActionType,
-  CuaApprovalRecord,
-  CuaApprovalStatus,
-} from "@agent-in-box/protocol";
+import type { CuaApprovalRecord, CuaApprovalStatus, TraceActionType } from "@agent-in-box/protocol";
+import { isWorkspaceTraceActionType } from "@agent-in-box/protocol";
+import { workspaceApprovalDetail } from "../ssh/workspace-action-detail";
 import { NotFoundError, PersistenceError } from "../persistence/errors";
 import type { DatabaseSchema } from "../persistence/schema";
 import { KYSELY } from "../persistence/tokens";
@@ -25,7 +23,7 @@ export interface ApprovalRequestInput {
   taskId: string;
   workerId: string;
   actionId: string;
-  actionType: ComputerActionType;
+  actionType: TraceActionType;
   executionAttempt: number;
   action: unknown;
   contextSummary: string;
@@ -301,13 +299,14 @@ export class ApprovalService {
   }
 }
 
-function toRecord(row: {
+export function toApprovalRecord(row: {
   id: string;
   task_id: string;
   worker_id: string;
   action_id: string;
   execution_attempt: number | null;
   action_type: string;
+  action_json: string;
   context_summary: string;
   status: string;
   requested_at: string;
@@ -322,7 +321,10 @@ function toRecord(row: {
     workerId: row.worker_id,
     actionId: row.action_id,
     executionAttempt: row.execution_attempt,
-    actionType: row.action_type as ComputerActionType,
+    actionType: row.action_type as TraceActionType,
+    ...(isWorkspaceTraceActionType(row.action_type)
+      ? { action: workspaceApprovalDetail(row.action_type, row.action_json) }
+      : {}),
     contextSummary: row.context_summary,
     status: row.status as CuaApprovalStatus,
     requestedAt: row.requested_at,
@@ -332,3 +334,5 @@ function toRecord(row: {
     resolutionNote: row.resolution_note,
   };
 }
+
+const toRecord = toApprovalRecord;

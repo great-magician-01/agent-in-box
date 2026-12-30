@@ -1,9 +1,8 @@
-import { Monitor, Unlink } from "lucide-react";
+import { Monitor, Server, Unlink } from "lucide-react";
 import type { ProjectBindingView } from "@agent-in-box/protocol";
 import { api } from "../api";
-import { VM_POWER_STATE_LABELS } from "../format";
+import { executionTargetStatusLabel, executionTargetTypeLabel } from "../format";
 import { MoreMenu } from "../ui";
-import { OS_LABELS } from "./projectManagerModel";
 import { useBindingRowEdit } from "./useBindingRowEdit";
 
 export function BindingRow({
@@ -30,26 +29,29 @@ export function BindingRow({
     onError,
   });
 
+  const isSsh = item.vm.targetKind === "ssh";
   return (
     <article className="binding-card">
       <div className="binding-head">
         <span className="vm-ico" aria-hidden="true">
-          <Monitor />
+          {isSsh ? <Server /> : <Monitor />}
         </span>
         <div className="row-main">
           <strong>{item.vm.name}</strong>
           <span>
-            {VM_POWER_STATE_LABELS[item.vm.powerState]} · {OS_LABELS[item.vm.osFamily]} 虚拟机
+            {executionTargetStatusLabel(item.vm)} · {executionTargetTypeLabel(item.vm)}
           </span>
         </div>
-        {item.binding.isPrimary ? <span className="pill ok">主虚拟机</span> : null}
+        {item.binding.isPrimary ? (
+          <span className="pill ok">{isSsh ? "主目标" : "主虚拟机"}</span>
+        ) : null}
         <MoreMenu
           label={item.vm.name + " 的绑定操作"}
           items={[
             {
               id: "unbind",
-              label: "解绑虚拟机…",
-              description: "不会删除虚拟机或磁盘",
+              label: isSsh ? "解绑目标…" : "解绑虚拟机…",
+              description: isSsh ? "不会删除 SSH 连接档案" : "不会删除虚拟机或磁盘",
               icon: Unlink,
               danger: true,
               disabled: archived || busy || rowBusy,
@@ -59,7 +61,7 @@ export function BindingRow({
         />
       </div>
       <label className="field">
-        <span>项目工作目录</span>
+        <span>{isSsh ? "远端工作目录" : "项目工作目录"}</span>
         <input
           value={workspace}
           disabled={archived || busy || rowBusy}

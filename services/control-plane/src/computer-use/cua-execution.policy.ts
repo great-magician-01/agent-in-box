@@ -1,6 +1,7 @@
 import { convertComputerActionCoordinates, type ComputerAction } from "@agent-in-box/computer-use";
 import type {
   ComputerActionType,
+  TraceActionType,
   CuaActionRecord,
   CuaActionStatus,
   CuaCompleteRequest,
@@ -234,7 +235,7 @@ export function toActionRecord(row: {
     vmId: row.vm_id,
     leaseId: row.lease_id,
     executionAttempt: row.execution_attempt,
-    type: row.action_type as ComputerActionType,
+    type: row.action_type as TraceActionType,
     action: safeJson(row.action_json),
     sourceScreenshotId: row.source_screenshot_id,
     beforeScreenshotId: row.before_screenshot_id,

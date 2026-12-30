@@ -173,6 +173,66 @@ describe("Worker RPC", () => {
       expect.objectContaining<Partial<WorkerRpcError>>({ status: 401 }),
     );
   });
+
+  it("advertises workspace_broker feature and accepts remote_workspace specs", async () => {
+    await expect(client.handshake()).resolves.toMatchObject({
+      compatible: true,
+      features: ["workspace_broker"],
+    });
+    const raw = await fetch(
+      `${baseUrl}/v1/version?protocolVersion=${encodeURIComponent("0.2.0")}`,
+      { headers: { authorization: "Bearer rpc-token-one" } },
+    );
+    expect(raw.status).toBe(200);
+    await expect(raw.json()).resolves.toMatchObject({ features: ["workspace_broker"] });
+
+    for (const brokerBaseUrl of [
+      "http://127.0.0.1:17612",
+      "http://127.0.0.1:17612/",
+      "http://localhost:17612/broker",
+      "http://[::1]:17612",
+    ]) {
+      const session = await client.startSession({
+        ...spec(root),
+        capabilities: ["remote_workspace"],
+        workspaceBroker: { baseUrl: brokerBaseUrl, token: "ws-token-valid" },
+      });
+      expect(session.status).toBe("active");
+      await client.close(session.sessionId);
+    }
+  });
+
+  it("rejects invalid workspaceBroker specs with 400 bad_request", async () => {
+    const invalidBrokers: unknown[] = [
+      null,
+      "broker",
+      [],
+      {},
+      { baseUrl: "http://127.0.0.1:17612" },
+      { token: "tok" },
+      { baseUrl: "http://127.0.0.1:17612", token: "" },
+      { baseUrl: "http://127.0.0.1:17612", token: "x".repeat(4097) },
+      { baseUrl: "not-a-url", token: "tok" },
+      { baseUrl: "https://127.0.0.1:17612", token: "tok" },
+      { baseUrl: "http://example.com:17612", token: "tok" },
+      { baseUrl: "http://192.168.1.10:17612", token: "tok" },
+      { baseUrl: "http://10.0.0.2:17612", token: "tok" },
+      { baseUrl: "http://[::2]:17612", token: "tok" },
+      { baseUrl: "http://user:pass@127.0.0.1:17612", token: "tok" },
+      { baseUrl: "http://user@127.0.0.1:17612", token: "tok" },
+      { baseUrl: "ftp://127.0.0.1:17612", token: "tok" },
+    ];
+    for (const workspaceBroker of invalidBrokers) {
+      await expect(
+        client.startSession({
+          ...spec(root),
+          capabilities: ["remote_workspace"],
+          workspaceBroker,
+        } as unknown as WorkerSessionSpec),
+      ).rejects.toMatchObject({ status: 400, code: "bad_request" });
+    }
+    await expect(client.session("fake-session")).rejects.toMatchObject({ status: 404 });
+  });
 });
 
 describe("Worker RPC archive generations", () => {

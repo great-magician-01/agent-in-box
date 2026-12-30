@@ -13,6 +13,7 @@ export function VmPrimaryAction({
   showConsole,
   resumeVm,
   startVm,
+  stopVm,
 }: {
   selectedView: VmInstanceView | null;
   selectedPower: VmPowerState | null;
@@ -23,6 +24,7 @@ export function VmPrimaryAction({
   showConsole(view: VmInstanceView): void;
   resumeVm(view: VmInstanceView): void;
   startVm(view: VmInstanceView): void;
+  stopVm?(view: VmInstanceView): void;
 }): React.JSX.Element {
   if (!selectedView) {
     return (
@@ -35,6 +37,49 @@ export function VmPrimaryAction({
       >
         <Plus aria-hidden="true" />
         新建虚拟机
+      </button>
+    );
+  }
+  // SSH targets connect over outbound SSH and do not depend on the local QEMU supervisor.
+  if (selectedView.vm.targetKind === "ssh") {
+    const phase = selectedView.ssh?.connectionPhase;
+    if (
+      selectedPower === "starting" ||
+      selectedPower === "stopping" ||
+      phase === "connecting" ||
+      phase === "stopping"
+    ) {
+      return (
+        <button type="button" className="primary" disabled aria-busy="true">
+          <Power aria-hidden="true" />
+          {selectedPower === "stopping" || phase === "stopping" ? "断开中…" : "连接中…"}
+        </button>
+      );
+    }
+    if (selectedPower === "running") {
+      return (
+        <button
+          type="button"
+          className="primary"
+          disabled={Boolean(selectedBusy)}
+          aria-busy={selectedBusy === "stop"}
+          onClick={() => stopVm?.(selectedView)}
+        >
+          <Power aria-hidden="true" />
+          {selectedBusy === "stop" ? "断开中…" : "断开连接"}
+        </button>
+      );
+    }
+    return (
+      <button
+        type="button"
+        className="primary"
+        disabled={Boolean(selectedBusy)}
+        aria-busy={selectedBusy === "start"}
+        onClick={() => startVm(selectedView)}
+      >
+        <Play aria-hidden="true" />
+        {selectedBusy === "start" ? "连接中…" : "连接"}
       </button>
     );
   }

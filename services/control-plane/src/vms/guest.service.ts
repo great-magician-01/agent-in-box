@@ -1,4 +1,4 @@
-import { Injectable } from "@nestjs/common";
+import { Injectable, Optional } from "@nestjs/common";
 import type {
   GuestActionRequest,
   GuestActionResult,
@@ -15,6 +15,7 @@ import { LeaseService } from "../persistence/services/lease-service";
 import { GuestClient, type GuestTarget } from "./guest.client";
 import { SupervisorClient } from "./supervisor.client";
 import { VmService } from "./vm.service";
+import { SshFileTransferService } from "../ssh/ssh-file-transfer.service";
 
 @Injectable()
 export class GuestService {
@@ -23,6 +24,7 @@ export class GuestService {
     private readonly supervisor: SupervisorClient,
     private readonly leases: LeaseService,
     private readonly guest: GuestClient,
+    @Optional() private readonly sshFiles?: SshFileTransferService,
   ) {}
 
   async heartbeat(id: string): Promise<GuestHeartbeat> {
@@ -112,6 +114,19 @@ export class GuestService {
       maxBytes?: number;
     },
   ): Promise<{ path: string; sizeBytes: number; sha256: string }> {
+    if ((await this.vms.getRecord(id)).targetKind === "ssh") {
+      if (!this.sshFiles) throw new PersistenceError("unavailable", "SSH 文件传输服务未配置");
+      const ctx = await this.sshFiles.contextForFileTransfer(id);
+      return this.sshFiles.uploadLocalFile(id, {
+        sourcePath: input.sourcePath,
+        guestPath: input.guestPath,
+        workspaceRoot: ctx.workspaceRoot,
+        allowedRoots: ctx.allowedRoots,
+        sha256: input.sha256,
+        sizeBytes: input.sizeBytes,
+        ...(input.maxBytes !== undefined ? { maxBytes: input.maxBytes } : {}),
+      });
+    }
     const target = await this.target(id);
     await this.requireFileTransfer(target);
     return this.guest.uploadFile(target, input);
@@ -127,6 +142,19 @@ export class GuestService {
       maxBytes: number;
     },
   ): Promise<{ sizeBytes: number; sha256: string }> {
+    if ((await this.vms.getRecord(id)).targetKind === "ssh") {
+      if (!this.sshFiles) throw new PersistenceError("unavailable", "SSH 文件传输服务未配置");
+      const ctx = await this.sshFiles.contextForFileTransfer(id);
+      return this.sshFiles.downloadRemoteFile(id, {
+        guestPath: input.guestPath,
+        destination: input.destination,
+        workspaceRoot: ctx.workspaceRoot,
+        allowedRoots: ctx.allowedRoots,
+        sha256: input.sha256,
+        sizeBytes: input.sizeBytes,
+        maxBytes: input.maxBytes,
+      });
+    }
     const target = await this.target(id);
     await this.requireFileTransfer(target);
     return this.guest.downloadFile(target, input);
@@ -155,6 +183,12 @@ export class GuestService {
 
   private async target(id: string): Promise<GuestTarget> {
     const vm = await this.vms.getRecord(id);
+    if (vm.targetKind === "ssh") {
+      throw new PersistenceError(
+        "validation_failed",
+        "SSH 远程主机不使用 Guest Agent 或图形桌面通道，请使用远程工作区或终端",
+      );
+    }
     const runtime = await this.supervisor.get(id);
     if (runtime.powerState !== "running") {
       throw new PersistenceError("conflict", "只有运行中的 VM 可以使用 Guest Agent");

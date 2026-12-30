@@ -46,7 +46,10 @@ export interface VmProvisioningRecord {
 export interface VmInstanceRecord {
   id: Id;
   name: string;
-  imageId: Id;
+  /** Execution environment kind: local QEMU VM (default/omitted) or outbound SSH Linux host. */
+  targetKind?: "vm" | "ssh";
+  /** Null for SSH execution targets that are not created from a local VM image. */
+  imageId: Id | null;
   osFamily: OsFamily;
   cpuCount: number;
   memoryBytes: number;

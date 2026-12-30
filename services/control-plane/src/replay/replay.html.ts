@@ -1,5 +1,5 @@
 import type {
-  ComputerActionType,
+  TraceActionType,
   CuaActionStatus,
   CuaApprovalStatus,
   CuaScreenshotKind,
@@ -9,7 +9,7 @@ import type {
   TaskReplayView,
 } from "@agent-in-box/protocol";
 
-const ACTION_TYPE_LABELS: Record<ComputerActionType, string> = {
+const ACTION_TYPE_LABELS: Record<TraceActionType, string> = {
   screenshot: "截图",
   click: "点击",
   move: "移动",
@@ -18,6 +18,10 @@ const ACTION_TYPE_LABELS: Record<ComputerActionType, string> = {
   keypress: "按键",
   drag: "拖拽",
   wait: "等待",
+  bash: "远程命令",
+  write: "写入远程文件",
+  edit: "编辑远程文件",
+  push_file: "上传远程文件",
 };
 
 const ACTION_STATUS_LABELS: Record<CuaActionStatus, string> = {

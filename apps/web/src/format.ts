@@ -4,8 +4,10 @@ import type {
   GuestHealthState,
   HostCheckStatus,
   ImageStatus,
+  OsFamily,
   StorageCategory,
   TaskStatus,
+  VmInstanceRecord,
   VmPowerState,
 } from "@agent-in-box/protocol";
 
@@ -97,6 +99,41 @@ export const VM_POWER_STATE_LABELS: Record<VmPowerState, string> = {
   suspended: "已休眠",
   error: "异常",
 };
+
+export const SSH_POWER_STATUS_LABELS: Record<VmPowerState, string> = {
+  stopped: "未连接",
+  starting: "连接中",
+  running: "已连接",
+  stopping: "断开中",
+  suspended: "未连接",
+  error: "连接异常",
+};
+
+type TargetStatusSource =
+  | (Pick<VmInstanceRecord, "powerState"> & { targetKind?: "vm" | "ssh" })
+  | { vm: Pick<VmInstanceRecord, "powerState"> & { targetKind?: "vm" | "ssh" } };
+
+/** Status label using connection semantics for SSH targets and power semantics for local VMs. */
+export function executionTargetStatusLabel(target: TargetStatusSource): string {
+  const vm = "vm" in target ? target.vm : target;
+  // Legacy fixtures may omit targetKind; only explicit "ssh" selects SSH labels.
+  if (vm.targetKind === "ssh") {
+    return SSH_POWER_STATUS_LABELS[vm.powerState];
+  }
+  return VM_POWER_STATE_LABELS[vm.powerState];
+}
+
+export function targetStatusLabel(target: TargetStatusSource): string {
+  return executionTargetStatusLabel(target);
+}
+
+export function executionTargetTypeLabel(vm: {
+  targetKind?: "vm" | "ssh";
+  osFamily: OsFamily;
+}): string {
+  if (vm.targetKind === "ssh") return "SSH 远程主机";
+  return vm.osFamily === "windows" ? "Windows 虚拟机" : "Linux 虚拟机";
+}
 
 export const GUEST_HEALTH_LABELS: Record<GuestHealthState, string> = {
   unknown: "未知",

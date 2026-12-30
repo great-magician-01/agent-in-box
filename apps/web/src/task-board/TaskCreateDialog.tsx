@@ -1,5 +1,5 @@
 import type { InboxFileRecord, ProjectDetail, TaskBoardSnapshot } from "@agent-in-box/protocol";
-import { formatBytes, TASK_STATUS_LABELS, VM_POWER_STATE_LABELS } from "../format";
+import { formatBytes, TASK_STATUS_LABELS, executionTargetStatusLabel } from "../format";
 import { Select } from "../Select";
 import { ErrorState } from "../ui";
 
@@ -52,6 +52,8 @@ export function TaskCreateDialog({
   closeCreate(): void;
   createTask(event: React.FormEvent): Promise<void>;
 }): React.JSX.Element {
+  const selectedBinding =
+    selectedProject?.bindings.find((item) => item.vm.id === selectedVmId) ?? null;
   return (
     <div
       className="dlg-backdrop"
@@ -100,10 +102,18 @@ export function TaskCreateDialog({
               >
                 {(selectedProject?.bindings ?? []).map((item) => (
                   <option key={item.vm.id} value={item.vm.id}>
-                    {item.vm.name} · {VM_POWER_STATE_LABELS[item.vm.powerState]}
+                    {item.vm.name} · {item.vm.targetKind === "ssh" ? "SSH 远程主机 · " : ""}
+                    {executionTargetStatusLabel(item.vm)}
+                    {item.vm.targetKind === "ssh" && item.vm.powerState !== "running"
+                      ? "（启动时自动连接）"
+                      : ""}
                   </option>
                 ))}
               </Select>
+              {selectedBinding?.vm.targetKind === "ssh" &&
+              selectedBinding.vm.powerState !== "running" ? (
+                <span className="field-help">SSH 主机 · 未连接（启动时自动连接）</span>
+              ) : null}
             </label>
             <label className="field">
               <span>来源会话</span>

@@ -1,7 +1,6 @@
 import {
   ACTIVE_TASK_STATUSES,
   TASK_STATUSES,
-  type ComputerActionType,
   type CuaActionStatus,
   type CuaApprovalStatus,
   type CuaScreenshotKind,
@@ -11,6 +10,7 @@ import {
   type TaskEventRecord,
   type TaskStatus,
   type TaskTraceView,
+  type TraceActionType,
 } from "@agent-in-box/protocol";
 import { formatDate, TASK_STATUS_LABELS } from "../format";
 
@@ -71,7 +71,7 @@ export const STATUS_TONES: Record<TaskStatus, string> = {
   cancelled: "",
 };
 
-export const ACTION_TYPE_LABELS: Record<ComputerActionType, string> = {
+export const ACTION_TYPE_LABELS: Record<TraceActionType, string> = {
   screenshot: "截图",
   click: "点击",
   move: "移动",
@@ -80,6 +80,10 @@ export const ACTION_TYPE_LABELS: Record<ComputerActionType, string> = {
   keypress: "按键",
   drag: "拖拽",
   wait: "等待",
+  bash: "远程命令",
+  write: "写入远程文件",
+  edit: "编辑远程文件",
+  push_file: "上传远程文件",
 };
 
 export const ACTION_STATUS_LABELS: Record<CuaActionStatus, string> = {

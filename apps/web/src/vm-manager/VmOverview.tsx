@@ -1,5 +1,5 @@
 import type { ResourceReport, VmInstanceView } from "@agent-in-box/protocol";
-import { GUEST_HEALTH_LABELS, TASK_STATUS_LABELS, formatBytes } from "../format";
+import { GUEST_HEALTH_LABELS, TASK_STATUS_LABELS, formatBytes, formatDate } from "../format";
 import {
   diskPercentFor,
   guestHealthFor,
@@ -17,6 +17,9 @@ export function VmOverview({
   supervisorAvailable: boolean;
   resources: ResourceReport | null;
 }): React.JSX.Element {
+  if (view.vm.targetKind === "ssh") {
+    return <SshTargetOverview view={view} supervisorAvailable={supervisorAvailable} />;
+  }
   const runtime = view.runtime;
   const health = guestHealthFor(view, supervisorAvailable);
   const diskPercent = diskPercentFor(view);
@@ -181,6 +184,118 @@ export function VmOverview({
         ) : (
           <p className="muted small">当前没有排队或运行中的任务。</p>
         )}
+        <h4 className="vm-subhead">活跃 Worker</h4>
+        {view.activeWorkers.length > 0 ? (
+          <ul className="vm-workers">
+            {view.activeWorkers.map((worker) => (
+              <li key={worker.workerId}>
+                <div>
+                  <strong>{worker.projectName}</strong>
+                  <p className="muted small">
+                    {WORKER_STATUS_LABELS[worker.status]}
+                    {worker.currentTaskId ? " · 正在执行任务" : " · 空闲"}
+                  </p>
+                </div>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="muted small">当前没有活跃 Worker。</p>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function SshTargetOverview({
+  view,
+  supervisorAvailable,
+}: {
+  view: VmInstanceView;
+  supervisorAvailable: boolean;
+}): React.JSX.Element {
+  const ssh = view.ssh;
+  return (
+    <div className="vm-stack">
+      <section className="vm-section" aria-labelledby="ssh-overview-facts">
+        <h3 className="vm-section-title" id="ssh-overview-facts">
+          SSH 远程主机信息
+        </h3>
+        <dl className="kv vm-facts">
+          <dt>目标类型</dt>
+          <dd>
+            <span className="pill accent">SSH 主机</span>
+          </dd>
+          <dt>连接状态</dt>
+          <dd>{powerLabelFor(view, supervisorAvailable)}</dd>
+          <dt>连接地址</dt>
+          <dd>
+            <code className="inline">
+              {ssh ? `${ssh.username}@${ssh.host}:${ssh.port}` : view.vm.name}
+            </code>
+          </dd>
+          <dt>连接档案</dt>
+          <dd>{ssh?.profileName ?? "未绑定连接档案"}</dd>
+          <dt>连接阶段</dt>
+          <dd>{ssh?.connectionPhase ?? "—"}</dd>
+          <dt>Worker RPC</dt>
+          <dd>{ssh ? (ssh.workerRpcHealthy ? "已连接（健康）" : "未连接") : "—"}</dd>
+          <dt>远端架构 / libc</dt>
+          <dd>
+            {ssh ? `${ssh.remoteArch ?? "未知架构"} / ${ssh.libc ?? "未知 libc"}` : "连接后显示"}
+          </dd>
+          <dt>远端 Shell</dt>
+          <dd>{ssh?.shellPath ?? "—"}</dd>
+          <dt>默认工作目录</dt>
+          <dd>
+            <code className="inline">{ssh?.defaultWorkspacePath ?? "远端默认目录"}</code>
+          </dd>
+          <dt>远端运行时目录</dt>
+          <dd>
+            <code className="inline">{ssh?.remoteRuntimeRoot ?? "尚未部署运行时"}</code>
+          </dd>
+          <dt>最近连接时间</dt>
+          <dd>{ssh?.lastConnectedAt ? formatDate(ssh.lastConnectedAt) : "—"}</dd>
+          <dt>绑定项目</dt>
+          <dd>
+            {view.boundProjects.length > 0 ? (
+              <span className="vm-tags">
+                {view.boundProjects.map((project) => (
+                  <span className="vm-tag" key={project.id}>
+                    {project.name}
+                    {project.isPrimary ? " · 主" : ""}
+                    {project.archivedAt ? " · 已归档" : ""}
+                  </span>
+                ))}
+              </span>
+            ) : (
+              "未绑定项目"
+            )}
+          </dd>
+          <dt>当前任务</dt>
+          <dd>
+            {view.currentTask
+              ? `${view.currentTask.objective}（${TASK_STATUS_LABELS[view.currentTask.status]}）`
+              : "无"}
+          </dd>
+          <dt>最后错误</dt>
+          <dd className={ssh?.lastError ? "error-line" : undefined}>{ssh?.lastError ?? "无"}</dd>
+        </dl>
+        {view.sharing.warning && (
+          <div className="notice warn" role="status">
+            {view.sharing.warning}
+          </div>
+        )}
+      </section>
+
+      <section className="vm-section" aria-labelledby="ssh-overview-schedule">
+        <h3 className="vm-section-title" id="ssh-overview-schedule">
+          能力与队列
+        </h3>
+        <p className="muted small">
+          SSH 主机通过出站 SSH 连接执行远端命令与文件操作；不占用本机虚拟机内存预算，也不支持桌面
+          CUA、休眠、整机快照或本地镜像回滚。交互终端需手动接管。
+        </p>
         <h4 className="vm-subhead">活跃 Worker</h4>
         {view.activeWorkers.length > 0 ? (
           <ul className="vm-workers">

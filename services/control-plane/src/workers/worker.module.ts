@@ -10,6 +10,7 @@ import { WorkerController } from "./worker.controller";
 import { WorkerRegistryController } from "./worker-registry.controller";
 import { WorkerRegistryService } from "./worker-registry.service";
 import { WorkerRuntimeService } from "./worker-runtime.service";
+import { SshCoreModule } from "../ssh/ssh-core.module";
 
 @Module({
   imports: [
@@ -20,6 +21,7 @@ import { WorkerRuntimeService } from "./worker-runtime.service";
     TaskFileModule,
     SettingsModule,
     PluginModule,
+    SshCoreModule,
   ],
   controllers: [WorkerController, WorkerRegistryController],
   providers: [WorkerRuntimeService, WorkerRegistryService],

@@ -645,7 +645,13 @@ describe("update rollback files", () => {
   it("covers every installed runtime component and rejects a tampered snapshot", async () => {
     const root = temporaryDirectory();
     const resources = path.join(root, "resources");
-    for (const directory of ["control-plane", "vm-supervisor", "guest-runtime", "router-runtime"]) {
+    for (const directory of [
+      "control-plane",
+      "vm-supervisor",
+      "guest-runtime",
+      "router-runtime",
+      "remote-worker-runtime",
+    ]) {
       fs.mkdirSync(path.join(resources, directory), { recursive: true });
       fs.writeFileSync(path.join(resources, directory, "component"), "v1");
     }
@@ -655,7 +661,12 @@ describe("update rollback files", () => {
     expect(await createRollbackSnapshot({ resourcesPath: resources, destination: snapshot })).toBe(
       true,
     );
-    for (const entry of ["vm-supervisor", "guest-runtime", "router-runtime"]) {
+    for (const entry of [
+      "vm-supervisor",
+      "guest-runtime",
+      "router-runtime",
+      "remote-worker-runtime",
+    ]) {
       expect(fs.existsSync(path.join(snapshot, entry, "component"))).toBe(true);
     }
 

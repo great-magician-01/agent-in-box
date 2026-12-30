@@ -178,7 +178,9 @@ async function reconcileActive(
       worker.id,
       active,
       "worker_vm_stopped",
-      "目标 VM 已停止；任务已 Blocked，启动 VM 后可重新排队并重新观察",
+      worker.capabilitySet.includes("remote_workspace")
+        ? "SSH 远程目标连接已断开；任务已 Blocked 且不会自动重放，重新连接后可重试或恢复 Worker"
+        : "目标 VM 已停止；任务已 Blocked，启动 VM 后可重新排队并重新观察",
       "block",
     );
     return;
@@ -303,12 +305,25 @@ async function claimAndRun(
       ctx.tokens.bindTask(active.tokenId, claimed.id, executionAttempt),
       ctx.cuaTokens.bindTask(active.cuaTokenId, claimed.id, executionAttempt),
     ]);
-    await ctx.cua.startExecution({
-      taskId: claimed.id,
-      workerId: worker.id,
-      vmId: worker.vmId,
-      executionAttempt,
-    });
+    const isRemoteWorker = worker.capabilitySet.includes("remote_workspace");
+    const remoteCfg = isRemoteWorker
+      ? await ctx.db
+          .selectFrom("ssh_target_configs")
+          .select("max_duration_ms")
+          .where("vm_id", "=", worker.vmId)
+          .executeTakeFirst()
+      : undefined;
+    await ctx.cua.startExecution(
+      {
+        taskId: claimed.id,
+        workerId: worker.id,
+        vmId: worker.vmId,
+        executionAttempt,
+      },
+      isRemoteWorker
+        ? { maxDurationMs: remoteCfg?.max_duration_ms ?? 1_800_000, requiresObservation: false }
+        : {},
+    );
     await ctx.workers.updateRuntime(worker.id, {
       status: "running",
       currentTaskId: claimed.id,
@@ -343,9 +358,19 @@ async function claimAndRun(
       )
       .map((file) => file.guestPath)
       .filter((value): value is string => value !== null);
+    let allowImageInputs = !isRemoteWorker;
+    if (isRemoteWorker && worker.providerId && worker.modelId) {
+      try {
+        const resolvedModel = await ctx.providers.resolve(worker.providerId, worker.modelId);
+        allowImageInputs = (resolvedModel.model.input ?? []).includes("image");
+      } catch {
+        allowImageInputs = false;
+      }
+    }
+    const promptImages = allowImageInputs ? imageAttachments : [];
     await active.connection.prompt(active.sessionId, {
-      text: await claimPrompt(ctx, claimed, staged),
-      ...(imageAttachments.length > 0 ? { attachments: imageAttachments } : {}),
+      text: await claimPrompt(ctx, claimed, staged, isRemoteWorker),
+      ...(promptImages.length > 0 ? { attachments: promptImages } : {}),
       turn: { turnId, taskId: claimed.id, executionAttempt },
     });
   } catch (error) {
@@ -400,6 +425,7 @@ async function claimPrompt(
   ctx: WorkerRuntimeContext,
   task: TaskRecord,
   staged?: StagedTaskAttachments | null,
+  isRemoteWorkspace = false,
 ): Promise<string> {
   const resolved = await ctx.db
     .selectFrom("task_events")
@@ -411,13 +437,42 @@ async function claimPrompt(
     .executeTakeFirst();
   let prompt = task.objective;
   if (resolved) {
-    prompt = [
-      "[Host] 人工已完成此前的扫码/验证码处理，任务已恢复。",
-      "请先调用 vm_screenshot 重新观察当前 VM 屏幕，确认人工处理后的状态，再继续原任务。",
-      "不要重放人工处理前的桌面动作。",
+    prompt = isRemoteWorkspace
+      ? [
+          "[Host] 任务已恢复。",
+          "远端状态在人工处理期间可能已经变化。请先使用 ls / bash 等远程工作区工具检查当前状态，不要假设旧状态未变或盲目重放旧命令。",
+          "",
+          task.objective,
+        ].join("\n")
+      : [
+          "[Host] 人工已完成此前的扫码/验证码处理，任务已恢复。",
+          "请先调用 vm_screenshot 重新观察当前 VM 屏幕，确认人工处理后的状态，再继续原任务。",
+          "不要重放人工处理前的桌面动作。",
+          "",
+          task.objective,
+        ].join("\n");
+  }
+  if (isRemoteWorkspace) {
+    const lines = [
+      prompt,
       "",
-      task.objective,
-    ].join("\n");
+      "[Host] 你正在操作绑定的远程 Linux 目标主机，工具执行的工作目录即远端工作区。",
+      "完成本任务前必须调用 task_complete 工具并给出远端 file（sizeBytes/sha256）或 process 证据；否则回合结束时任务会因缺少独立校验而进入 Blocked。",
+    ];
+    if (staged) {
+      lines.push(`远端任务输出目录：${staged.outputDirectory}`);
+      if (staged.attachments.length > 0) {
+        lines.push("已上传到远端主机的输入附件（原始文件名 => 远端绝对路径）：");
+        for (const file of staged.attachments) {
+          lines.push(`- ${file.name} => ${file.guestPath ?? "上传失败"}`);
+        }
+        lines.push("这些路径就在你所在的远端主机文件系统上，可直接使用 read/bash 工具读取。");
+      }
+    }
+    lines.push(
+      "需要回传给用户的远端文件可在 task_complete 的 artifacts 中声明（绝对路径、实际 SHA-256 和字节大小），校验通过后会自动出现在任务 Artifacts 页。",
+    );
+    return lines.join("\n");
   }
   if (!staged) return prompt;
   const lines = [

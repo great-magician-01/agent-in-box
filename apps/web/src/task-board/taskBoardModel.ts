@@ -20,6 +20,7 @@ export type TaskScope = "all" | "active" | "approval" | "queued" | "done" | "fai
 export const DETAIL_TABS = [
   { id: "overview", label: "概览" },
   { id: "trace", label: "轨迹" },
+  { id: "replay", label: "回放" },
   { id: "shots", label: "截图" },
   { id: "artifacts", label: "产物" },
   { id: "events", label: "事件" },

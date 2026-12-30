@@ -66,6 +66,9 @@ import type {
   TaskRecord,
   TaskStreamState,
   TaskTraceView,
+  TaskReplayView,
+  ReplayExportRequest,
+  ReplaySensitiveScan,
   CuaApprovalRecord,
   CuaPolicyUpdateRequest,
   CuaPolicyView,
@@ -143,13 +146,31 @@ export function setCsrfToken(value: string | null): void {
   csrfToken = value;
 }
 
-async function apiFetch<T>(
-  path: string,
-  init: RequestInit = {},
-  options: ApiFetchOptions = {},
-): Promise<T> {
+async function parseApiError(response: Response): Promise<ApiRequestError> {
+  let parsed: unknown = null;
+  try {
+    parsed = await response.json();
+  } catch {
+    parsed = null;
+  }
+  const error =
+    parsed !== null &&
+    typeof parsed === "object" &&
+    "error" in parsed &&
+    typeof (parsed as { error?: unknown }).error === "object"
+      ? (parsed as { error: { code?: string; message?: string; details?: unknown } }).error
+      : null;
+  return new ApiRequestError(
+    error?.code ?? `http_${response.status}`,
+    error?.message ?? `请求失败（HTTP ${response.status}）`,
+    response.status,
+    error?.details,
+  );
+}
+
+function prepareApiInit(init: RequestInit, accept: string): RequestInit {
   const headers = new Headers(init.headers);
-  headers.set("accept", "application/json");
+  headers.set("accept", accept);
   if (init.body !== undefined && !headers.has("content-type") && !(init.body instanceof Blob)) {
     headers.set("content-type", "application/json");
   }
@@ -157,13 +178,18 @@ async function apiFetch<T>(
   if (UNSAFE_METHODS.has(method) && csrfToken && !headers.has(CSRF_HEADER)) {
     headers.set(CSRF_HEADER, csrfToken);
   }
+  return { ...init, headers, credentials: "same-origin" };
+}
 
+async function apiFetch<T>(
+  path: string,
+  init: RequestInit = {},
+  options: ApiFetchOptions = {},
+): Promise<T> {
   const timeoutMs = options.timeoutMs === undefined ? DEFAULT_API_TIMEOUT_MS : options.timeoutMs;
   const signal = init.signal ?? (timeoutMs === null ? undefined : AbortSignal.timeout(timeoutMs));
   const response = await fetch(path, {
-    ...init,
-    headers,
-    credentials: "same-origin",
+    ...prepareApiInit(init, "application/json"),
     // An explicit caller signal always wins, including when a timeout is configured.
     ...(signal ? { signal } : {}),
   });
@@ -173,30 +199,37 @@ async function apiFetch<T>(
     window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
   }
   if (!response.ok) {
-    let parsed: unknown = null;
-    try {
-      parsed = await response.json();
-    } catch {
-      parsed = null;
-    }
-    const error =
-      parsed !== null &&
-      typeof parsed === "object" &&
-      "error" in parsed &&
-      typeof (parsed as { error?: unknown }).error === "object"
-        ? (parsed as { error: { code?: string; message?: string; details?: unknown } }).error
-        : null;
-    throw new ApiRequestError(
-      error?.code ?? `http_${response.status}`,
-      error?.message ?? `请求失败（HTTP ${response.status}）`,
-      response.status,
-      error?.details,
-    );
+    throw await parseApiError(response);
   }
   if (response.status === 204) {
     return undefined as T;
   }
   return (await response.json()) as T;
+}
+
+async function apiDownload(
+  path: string,
+  init: RequestInit = {},
+  options: ApiFetchOptions = {},
+): Promise<{ blob: Blob; filename: string }> {
+  const timeoutMs = options.timeoutMs === undefined ? DEFAULT_API_TIMEOUT_MS : options.timeoutMs;
+  const signal = init.signal ?? (timeoutMs === null ? undefined : AbortSignal.timeout(timeoutMs));
+  const response = await fetch(path, {
+    ...prepareApiInit(init, "application/zip, application/json"),
+    ...(signal ? { signal } : {}),
+  });
+  if (response.status === 401) {
+    window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+  }
+  if (!response.ok) {
+    throw await parseApiError(response);
+  }
+  const disposition = response.headers.get("content-disposition") ?? "";
+  const match = /filename="?([^";]+)"?/i.exec(disposition);
+  return {
+    blob: await response.blob(),
+    filename: match?.[1]?.trim() || "agent-in-box-replay.zip",
+  };
 }
 
 export async function fetchHealth(timeoutMs = 5000): Promise<HealthResponse> {
@@ -845,6 +878,21 @@ export const api = {
       input.signal ? { signal: input.signal } : {},
     );
   },
+  taskReplay: (taskId: string, input: { signal?: AbortSignal } = {}) =>
+    apiFetch<TaskReplayView>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/replay`,
+      input.signal ? { signal: input.signal } : {},
+    ),
+  taskReplayExportPreflight: (taskId: string) =>
+    apiFetch<ReplaySensitiveScan>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/replay/export/preflight`,
+    ),
+  exportTaskReplay: (taskId: string, body: ReplayExportRequest = {}) =>
+    apiDownload(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/replay/export`,
+      { method: "POST", body: JSON.stringify(body) },
+      { timeoutMs: null },
+    ),
   approvals: (taskId?: string) =>
     apiFetch<CuaApprovalRecord[]>(
       `/api/v1/approvals${taskId ? `?taskId=${encodeURIComponent(taskId)}` : ""}`,

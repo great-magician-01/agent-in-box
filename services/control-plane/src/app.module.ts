@@ -24,6 +24,7 @@ import { InboxModule } from "./inbox/inbox.module";
 import { DiagnosticsModule } from "./diagnostics/diagnostics.module";
 import { BootstrapModule } from "./bootstrap/bootstrap.module";
 import { PluginModule } from "./plugins/plugin.module";
+import { ReplayModule } from "./replay/replay.module";
 
 @Module({
   imports: [
@@ -49,6 +50,7 @@ import { PluginModule } from "./plugins/plugin.module";
     DiagnosticsModule,
     BootstrapModule,
     PluginModule,
+    ReplayModule,
   ],
   controllers: [HealthController, RuntimeController, ShutdownController],
 })

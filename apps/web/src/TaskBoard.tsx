@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import {
   Ban,
   ListRestart,
@@ -44,6 +45,10 @@ import { useTaskBoardActions } from "./task-board/useTaskBoardActions";
 import { useTaskBoardData } from "./task-board/useTaskBoardData";
 import { useTaskBoardDetail } from "./task-board/useTaskBoardDetail";
 import { useTaskBoardFilters } from "./task-board/useTaskBoardFilters";
+
+const TaskReplay = lazy(() =>
+  import("./TaskReplay").then((module) => ({ default: module.TaskReplay })),
+);
 
 export { mergeRecords, mergeTracePages } from "./task-board/taskBoardModel";
 
@@ -615,6 +620,19 @@ export function TaskBoard({
                     loadingOlder={traceLoadingOlder}
                     onLoadOlder={() => void loadOlderTrace()}
                   />
+                </ScrollArea>
+              ) : null}
+
+              {detailTab === "replay" ? (
+                <ScrollArea
+                  className="detail-body"
+                  role="tabpanel"
+                  aria-labelledby={tabsId + "-tab-replay"}
+                  tabIndex={0}
+                >
+                  <Suspense fallback={<LoadingState label="正在加载只读回放…" />}>
+                    <TaskReplay key={detail.task.id} taskId={detail.task.id} />
+                  </Suspense>
                 </ScrollArea>
               ) : null}
 

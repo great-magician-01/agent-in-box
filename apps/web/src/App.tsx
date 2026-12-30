@@ -52,6 +52,7 @@ const NAV_ITEMS: Array<{ id: AppView; label: string; hint: string }> = [
   { id: "session", label: "主会话", hint: "Router 主会话与结构化工具" },
   { id: "projects", label: "项目", hint: "项目、绑定、Worker 与文件投递" },
   { id: "tasks", label: "任务", hint: "持久任务看板与 Trace" },
+  { id: "schedules", label: "定时任务", hint: "一次性与周期任务、暂停恢复与执行历史" },
   { id: "vms", label: "虚拟机", hint: "VM 生命周期、控制台与快照" },
   { id: "archive", label: "归档", hint: "Worker 归档注册表与搜索" },
   { id: "notifications", label: "通知", hint: "统一通知中心" },

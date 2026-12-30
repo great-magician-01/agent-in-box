@@ -32,4 +32,5 @@ export * from "./bots";
 export * from "./models";
 export * from "./local-auth";
 export * from "./notifications";
+export * from "./task-rules";
 export * from "./replay";

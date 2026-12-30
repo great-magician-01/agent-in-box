@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.5.0](https://github.com/great-magician-01/agent-in-box/compare/v0.4.0...v0.5.0) (2026-12-30)
+
+
+### Features
+
+* **replay:** add read-only task replay timeline and offline export ([152e6fc](https://github.com/great-magician-01/agent-in-box/commit/152e6fcba030a633ff908ac18f9150833d0db9b8))
+* **scheduling:** 定时任务规则、时区、错过策略与执行历史 ([921eb49](https://github.com/great-magician-01/agent-in-box/commit/921eb494d0ec8dbf86cb61b5b8b0e228e2583bef))
+
+
+### Bug Fixes
+
+* **protocol:** remove duplicate replay export ([7ce3e1d](https://github.com/great-magician-01/agent-in-box/commit/7ce3e1d61264b6dcb92863d7ad060b2d32166ded))
+
 ## [0.4.0](https://github.com/great-magician-01/agent-in-box/compare/v0.3.2...v0.4.0) (2026-12-29)
 
 

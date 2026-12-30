@@ -24,6 +24,7 @@ import { InboxModule } from "./inbox/inbox.module";
 import { DiagnosticsModule } from "./diagnostics/diagnostics.module";
 import { BootstrapModule } from "./bootstrap/bootstrap.module";
 import { PluginModule } from "./plugins/plugin.module";
+import { TaskRuleModule } from "./rules/task-rule.module";
 import { ReplayModule } from "./replay/replay.module";
 
 @Module({
@@ -50,6 +51,7 @@ import { ReplayModule } from "./replay/replay.module";
     DiagnosticsModule,
     BootstrapModule,
     PluginModule,
+    TaskRuleModule,
     ReplayModule,
   ],
   controllers: [HealthController, RuntimeController, ShutdownController],

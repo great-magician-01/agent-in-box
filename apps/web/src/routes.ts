@@ -4,6 +4,7 @@ export type AppView =
   | "session"
   | "projects"
   | "tasks"
+  | "schedules"
   | "vms"
   | "archive"
   | "notifications"
@@ -26,6 +27,7 @@ const VIEWS = new Set<AppView>([
   "session",
   "projects",
   "tasks",
+  "schedules",
   "vms",
   "archive",
   "notifications",

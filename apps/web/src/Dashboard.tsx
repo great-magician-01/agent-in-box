@@ -59,6 +59,9 @@ const ModelSettings = lazy(() =>
 const PluginManager = lazy(() =>
   import("./PluginManager").then((module) => ({ default: module.PluginManager })),
 );
+const SchedulePanel = lazy(() =>
+  import("./SchedulePanel").then((module) => ({ default: module.SchedulePanel })),
+);
 const ModelAnalytics = lazy(() =>
   import("./ModelAnalytics").then((module) => ({ default: module.ModelAnalytics })),
 );
@@ -434,6 +437,12 @@ export function Dashboard({
             onNavigate("vms");
           }}
         />
+      )}
+
+      {view === "schedules" && (
+        <Suspense fallback={<LoadingState label="正在加载定时任务…" />}>
+          <SchedulePanel onOpenTask={(taskId) => onNavigate("tasks", taskId)} />
+        </Suspense>
       )}
 
       {view === "analytics" && (

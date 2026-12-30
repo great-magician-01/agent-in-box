@@ -3,6 +3,7 @@ import {
   Archive,
   BarChart3,
   Bell,
+  CalendarClock,
   ChevronDown,
   ChevronRight,
   Folder,
@@ -53,6 +54,7 @@ const WORKSPACE_VIEWS: Array<{ id: AppView; label: string; icon: LucideIcon }> =
   { id: "projects", label: "项目", icon: Folder },
   { id: "tasks", label: "任务", icon: ListChecks },
   { id: "analytics", label: "用量分析", icon: BarChart3 },
+  { id: "schedules", label: "定时任务", icon: CalendarClock },
   { id: "vms", label: "虚拟机", icon: Monitor },
   { id: "archive", label: "归档", icon: Archive },
 ];

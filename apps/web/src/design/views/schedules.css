@@ -1,0 +1,249 @@
+/* 定时任务视图：规则列表 + 详情/表单。只作用在 .schedules-page 内。 */
+
+body .schedules-page .page-body.split.wide {
+  grid-template-columns: 340px minmax(0, 1fr);
+  align-items: start;
+}
+
+body .schedules-page .rules-col {
+  display: grid;
+  gap: 10px;
+  align-content: start;
+  min-width: 0;
+}
+
+body .schedules-page .rule-list {
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+}
+
+body .schedules-page .rule-item {
+  display: grid;
+  gap: 5px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+body .schedules-page .rule-item:hover {
+  background: var(--surface-2);
+}
+
+body .schedules-page .rule-item.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+body .schedules-page .rule-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+body .schedules-page .rule-item-head strong {
+  min-width: 0;
+  font-weight: 600;
+}
+
+body .schedules-page .rule-item-meta {
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+body .schedules-page .rule-item-next {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+body .schedules-page .rule-detail {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+body .schedules-page .rule-card .card-h {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+body .schedules-page .rule-card .card-h h2 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+body .schedules-page .rule-objective {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+}
+
+body .schedules-page .rule-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 18px;
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+body .schedules-page .rule-facts div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+body .schedules-page .rule-facts dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+body .schedules-page .rule-facts dd {
+  margin: 0;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+body .schedules-page .history {
+  display: grid;
+  gap: 8px;
+}
+
+body .schedules-page .history-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+body .schedules-page .history-head h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+body .schedules-page .history-note,
+body .schedules-page .history-empty {
+  margin: 0;
+}
+
+body .schedules-page .history-list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+body .schedules-page .history-list li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+
+body .schedules-page .history-main {
+  display: grid;
+  flex: 1;
+  gap: 2px;
+  min-width: 160px;
+}
+
+body .schedules-page .history-main strong {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+body .schedules-page .run-error {
+  flex-basis: 100%;
+  color: var(--bad, #c0392b);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+body .schedules-page .history-task-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+body .schedules-page .form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 14px;
+}
+
+body .schedules-page .form-grid .span-2 {
+  grid-column: 1 / -1;
+}
+
+body .schedules-page .mode-toggle {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+body .schedules-page .mode-toggle .active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+body .schedules-page .mode-note {
+  margin-left: 4px;
+}
+
+body .schedules-page .form-error {
+  margin: 0;
+}
+
+body .schedules-page .form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+body .schedules-page .danger-text {
+  color: var(--bad, #c0392b);
+}
+
+@media (max-width: 900px) {
+  body .schedules-page .page-body.split.wide {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  body .schedules-page .rule-facts,
+  body .schedules-page .form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  body .schedules-page .form-grid .span-2 {
+    grid-column: auto;
+  }
+}

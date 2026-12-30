@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.4.0](https://github.com/great-magician-01/agent-in-box/compare/v0.3.2...v0.4.0) (2026-12-29)
+
+
+### Features
+
+* **analytics:** add model usage analytics across dimensions ([e616398](https://github.com/great-magician-01/agent-in-box/commit/e616398ca0bb8b4cf10129d5ffdfcb851e88b0ba))
+* **analytics:** add model usage analytics across dimensions ([7393eca](https://github.com/great-magician-01/agent-in-box/commit/7393eca1d24867b751831a9ce1b0cf9797d7311c))
+* complete task attachment and artifact exchange ([797a0e0](https://github.com/great-magician-01/agent-in-box/commit/797a0e01403ff3ccbc26521c2f5bb728b2064e02))
+* complete task attachment and artifact exchange ([42bf1c6](https://github.com/great-magician-01/agent-in-box/commit/42bf1c620b23237bf357ab0096b26f183c7b8a2f))
+* **persistence:** unify data retention with configurable windows and space reclamation ([3755ba1](https://github.com/great-magician-01/agent-in-box/commit/3755ba1b8e3e92abd1040096e97d102c4745f86c))
+
+
+### Bug Fixes
+
+* address review feedback on cache freshness and notification retries ([5bf4948](https://github.com/great-magician-01/agent-in-box/commit/5bf4948b6941cf78a68da15d2e20d97aa1a059f4))
+* harden task file exchange permissions and delivery ([6ee9b9d](https://github.com/great-magician-01/agent-in-box/commit/6ee9b9d4e1b9c1fbbae7f13c177c45deafcfefe5))
+* harden task file exchange retries and storage cleanup ([da4ca84](https://github.com/great-magician-01/agent-in-box/commit/da4ca843f6bbc01469b7e1e653d4cebb6958c908))
+* **inbox:** wait for write stream close before deleting partial uploads ([041b249](https://github.com/great-magician-01/agent-in-box/commit/041b24992098d498fad412ee748229306dfdb340))
+* **retention:** move heavy maintenance after listen and harden pruning ([f273412](https://github.com/great-magician-01/agent-in-box/commit/f273412a90a3b93bb4e73431c701f32b70674b58))
+* **web:** bypass host cache on explicit runtime refresh ([41fe41e](https://github.com/great-magician-01/agent-in-box/commit/41fe41e9b425b6a73b04afec0871259559dc5fb6))
+
+
+### Performance Improvements
+
+* **guest-agent:** encode screenshots with BestSpeed by default ([913c972](https://github.com/great-magician-01/agent-in-box/commit/913c972b690f30cbb9bcff8efa22eeb9cf0b7053))
+* **runtime:** reduce idle work and stabilize background loops ([d228cea](https://github.com/great-magician-01/agent-in-box/commit/d228cea411e79b4c7cc1340fec133b46d217b6e2))
+* **runtime:** reduce idle work and stabilize background loops ([03e5dcf](https://github.com/great-magician-01/agent-in-box/commit/03e5dcfd2af0377271b93369b70719ffa1d9d6f8))
+* 统一数据保留与空间回收，拆分 8 个巨型文件 ([e80e29f](https://github.com/great-magician-01/agent-in-box/commit/e80e29fe9d62723ab55032ff37f708e01795ef53))
+
 ## [0.3.2](https://github.com/great-magician-01/agent-in-box/compare/v0.3.1...v0.3.2) (2026-12-28)
 
 

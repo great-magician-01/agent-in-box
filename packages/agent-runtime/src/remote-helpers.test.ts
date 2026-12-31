@@ -661,7 +661,9 @@ describe("verify-evidence", () => {
 });
 
 async function realpath(target: string): Promise<string> {
-  return realpathSync(target);
+  // Use the native resolver to match fs.promises.realpath used by verify-evidence:
+  // the JS implementation keeps 8.3 short-path segments (e.g. RUNNER~1) on Windows.
+  return realpathSync.native(target);
 }
 
 describe("supervisor helpers", () => {

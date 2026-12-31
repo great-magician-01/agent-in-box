@@ -58,6 +58,8 @@ export const REQUIRED_REMOTE_EXTENSION_PATHS = Object.freeze(
 );
 export const REMOTE_RUNTIME_DIRECTORIES = Object.freeze(["node", "pi", "worker", "remote"]);
 const SHA256_PATTERN = /^[a-f0-9]{64}$/;
+// v2: Node bin shims include corepack so the staged bundle contains no symlinks.
+const REMOTE_WORKER_CACHE_SCHEMA_VERSION = 2;
 
 /**
  * Validates a bundle-relative POSIX path and returns its canonical form
@@ -570,12 +572,15 @@ async function ensureRuntimeCache(options) {
     const nodeBinPath = path.join(nodeRuntimeDir, "bin", "node");
     await assertNonEmptyFile(nodeBinPath, "extracted Node linux-x64 binary is missing");
     await chmod(nodeBinPath, 0o755).catch(() => undefined);
-    // Official bin/npm is a relative symlink. When Windows tar lacks symlink
-    // privilege it materializes the target file in bin/, where __dirname-based
-    // requires would break. Write explicit POSIX sh wrappers that exec bin/node.
+    // Official bin/npm, bin/npx and bin/corepack are relative symlinks. When
+    // Windows tar lacks symlink privilege it materializes the target file in
+    // bin/, where __dirname-based requires would break, and the staged bundle
+    // rejects symlinks on Linux build hosts. Write explicit POSIX sh wrappers
+    // that exec bin/node so every build host produces the same symlink-free tree.
     for (const [shimName, cliRelative] of [
       ["npm", "../lib/node_modules/npm/bin/npm-cli.js"],
       ["npx", "../lib/node_modules/npm/bin/npx-cli.js"],
+      ["corepack", "../lib/node_modules/corepack/dist/corepack.js"],
     ]) {
       const shimPath = path.join(nodeRuntimeDir, "bin", shimName);
       await rm(shimPath, { force: true });
@@ -611,7 +616,7 @@ async function ensureRuntimeCache(options) {
       path.join(work, "cache-info.json"),
       `${JSON.stringify(
         {
-          schemaVersion: 1,
+          schemaVersion: REMOTE_WORKER_CACHE_SCHEMA_VERSION,
           cacheKey: options.cacheKey,
           nodeVersion: options.nodeVersion,
           nodeSha256: options.nodeSha256,
@@ -645,7 +650,7 @@ async function isUsableCache(cacheDir, nodeVersion, piVersion) {
   try {
     const marker = JSON.parse(await readFile(path.join(cacheDir, "cache-info.json"), "utf8"));
     if (
-      marker?.schemaVersion !== 1 ||
+      marker?.schemaVersion !== REMOTE_WORKER_CACHE_SCHEMA_VERSION ||
       marker.nodeVersion !== nodeVersion ||
       marker.piVersion !== piVersion ||
       typeof marker.nodeBinSha256 !== "string" ||

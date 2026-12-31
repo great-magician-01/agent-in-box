@@ -19,6 +19,7 @@ interface WorkerConversationProps {
   workerId: string | null;
   revision: number;
   compact?: boolean;
+  targetKind?: "vm" | "ssh" | null;
   onChanged?(): void;
 }
 
@@ -26,9 +27,11 @@ export function WorkerConversation({
   workerId,
   revision,
   compact = false,
+  targetKind: targetKindProp,
   onChanged,
 }: WorkerConversationProps): React.JSX.Element {
   const [worker, setWorker] = useState<WorkerView | null>(null);
+  const [fetchedTargetKind, setFetchedTargetKind] = useState<"vm" | "ssh" | null>(null);
   const [messages, setMessages] = useState<ConversationMessageRecord[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -46,23 +49,28 @@ export function WorkerConversation({
       if (contextEpoch.current === epoch && loadRequest.current === request) {
         setWorker(null);
         setMessages([]);
+        setFetchedTargetKind(null);
       }
       return;
     }
     try {
-      const [nextWorker, nextMessages] = await Promise.all([
-        api.worker(targetWorkerId),
+      const nextWorker = await api.worker(targetWorkerId);
+      const [nextMessages, targetView] = await Promise.all([
         api.workerMessages(targetWorkerId),
+        targetKindProp !== undefined || typeof api.vm !== "function"
+          ? Promise.resolve(null)
+          : api.vm(nextWorker.worker.vmId).catch(() => null),
       ]);
       if (contextEpoch.current !== epoch || loadRequest.current !== request) return;
       setWorker(nextWorker);
       setMessages(nextMessages);
+      setFetchedTargetKind(targetView ? (targetView.vm.targetKind === "ssh" ? "ssh" : "vm") : null);
       setError(null);
     } catch (cause) {
       if (contextEpoch.current !== epoch || loadRequest.current !== request) return;
       setError(errorMessage(cause));
     }
-  }, [workerId]);
+  }, [workerId, targetKindProp]);
 
   useEffect(() => {
     const epoch = ++contextEpoch.current;
@@ -70,6 +78,7 @@ export function WorkerConversation({
     operationEpoch.current += 1;
     loadRequest.current += 1;
     setWorker(null);
+    setFetchedTargetKind(null);
     setMessages([]);
     setBusy(false);
     setError(null);
@@ -161,6 +170,7 @@ export function WorkerConversation({
   }
 
   const running = worker?.worker.status === "running";
+  const effectiveTargetKind = targetKindProp !== undefined ? targetKindProp : fetchedTargetKind;
   const connected = worker?.runtime.connected === true;
   const loading = worker === null && error === null;
   const loadFailed = worker === null && error !== null;
@@ -238,6 +248,11 @@ export function WorkerConversation({
                 </div>
               ) : (
                 <>
+                  {effectiveTargetKind === "ssh" ? (
+                    <div className="flex wrap" style={{ marginBottom: 6 }}>
+                      <span className="pill accent">SSH 远程主机</span>
+                    </div>
+                  ) : null}
                   {running ? (
                     <p className="conv-status" role="status">
                       <span className="dot run" aria-hidden="true" />

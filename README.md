@@ -104,29 +104,44 @@ Electron + NestJS + React + Go + QEMU，没有隐藏云服务。数据目录、�
 
 > 一次任务长这样：你说目标 → Router 建持久任务 → 队列按 VM 认领 → Worker 在 Guest 里观察 / 操作 → 每步写入 Trace 与截图 → Guest 证据或 completion 截图通过校验 → 任务完成。模型自述和「看起来像完成了」都不算数。
 
+### 把 SSH 远程主机当作一台“VM”来用
+
+除了本地 QEMU VM，`vm_instances` 也保存 `target_kind='ssh'` 的执行目标（`image_id` 为空，不调用本地 Go Supervisor）。两者共享项目绑定、会话选择目标、单目标串行队列、`vm_leases` 人机互斥、审批、Trace/回放与任务产物闭环：
+
+- **Worker 直接运行在远端 Linux 主机**：远端用户态 Supervisor（自带 Node，不依赖 systemd、不需要 root/sudo 安装）托管 `WorkerRpcServer` 与 Pi，仅绑远端 `127.0.0.1`。首版支持 **Linux x86_64 (amd64) + glibc**；musl/Alpine 与非 x86_64 在预检时明确拒绝，不留半装目录。
+- **工具不直连绕过审批**：远端 Pi 以 `capabilities=["remote_workspace"]` 启动（`--no-builtin-tools`），内建 `bash`/`read`/`write`/`edit`/`grep`/`find`/`ls` 由 `workspace-extension.js` 同名覆盖为 Broker 客户端，另提供 `task_complete`、`push_file`、`pull_file`。命令与文件操作经 SSH 反向隧道回到宿主 **Workspace Broker**（仅绑宿主回环，默认端口 `6724`）完成令牌受众（`audience='workspace'`）、任务代际、Lease、预算、路径根与审批检查后，再由宿主持有的 `ssh2` 连接池通过 SSH/SFTP 回到目标远端执行。
+- **凭据与模型 Key 分离**：SSH 密码/私钥/口令用 AES-256-GCM 加密存 SQLite，主密钥是独立本地文件 `<config-dir>/ssh-credentials.key`（POSIX 0600，默认在数据根之外）；这与 Electron `safeStorage`（保护模型/机器人 Key）是两套独立机制，浏览器开发模式也可用。长期 SSH 秘密绝不写入远端文件、环境变量或命令行，也不做 `agentForward`。Provider Key 仍只在宿主 Model Broker。
+- **主机指纹与地址安全**：兼容读取 `~/.ssh/known_hosts`（含 `|1|` 哈希条目）+ TOFU 首次确认；已钉住指纹变化时拒绝且不提供一键信任，必须在主机密钥管理中显式删除旧记录。连接直连解析校验后的数字 IP（允许公网/内网/CGNAT/回环，拒绝链路本地 `169.254/16`/`fe80::` 与保留段），防 DNS rebinding。
+- **生命周期只是连接映射**：启动 = 建立 SSH、按需上传并校验自包含运行时包、建立隧道并确认远端 Worker RPC 健康；停止 = 停止调度、停止托管 Worker 进程并断开托管连接。**绝不关闭远端机器电源**；快照、休眠、镜像重装、项目目录整机备份与图形桌面 Computer Use 在 UI 隐藏并在服务端拒绝。
+- **审批与人工独占**：档案默认 `non_readonly`（保守白名单只读命令与只读文件工具自动，其余审批），可切 `all`（所有 bash 与写操作审批）或 `none`（免审批，UI 强风险提示），或开启 `readOnly` 硬禁变更。打开交互式 SSH 终端即获取 human Lease 独占接管：中止同目标正在执行的 AI 远程命令，将在跑任务置为 `Blocked`（`human_control_active`）；关闭终端释放 Lease 后在任务看板“重新排队”即可恢复。
+- **出站 SSH ≠ 入站远程访问**：连接 SSH 服务器是本机控制平面向外发起的出站连接，不会改变 `CONTROL_PLANE_HOST` 必须为本机回环的限制；远程 Web / Relay 仍未实现。
+
+使用步骤、TOFU、故障排查与限制见 [用户指南 · SSH 远程主机](docs/04-user-guide.md#12-ssh-远程主机执行目标)，技术细节见 [技术设计 · 第 20 节](docs/02-technical-design.md#20-ssh-远程主机执行目标026)，验收记录见 [`tests/phase15/`](tests/phase15/summary.md)。
+
 ## 🛡️ 盒子里的安全边界
 
-| 边界                | 做法                                                                                                                  |
-| ------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| 🔑 **长期秘密**     | Provider Key 只经 Electron `safeStorage` 解密，由宿主 Model Broker 持有；机器人 Secret 只在宿主；Guest 拿不到长期凭据 |
-| 🎫 **短期令牌**     | Worker RPC、Model Broker、Computer Use Broker、noVNC 各自使用绑定 VM / Worker / 任务 / 会话的短期令牌，可轮换、可撤销 |
-| 🕹️ **执行锁**       | Per-VM Execution Lease 让 AI 与人工互斥；只读观察不取锁、不转发输入；人工接管显式抢占                                 |
-| ✅ **审批与保护**   | 项目级审批动作、步数 / 时长上限、无进展与重复动作检测、最新截图 / 分辨率校验；等待审批时占用该 VM 执行位              |
-| 🧾 **完成校验**     | Guest 文件 / 进程证据（大小、SHA-256、PID）或重新截图；连续失败会阻塞任务                                             |
-| 🚫 **系统安全桌面** | Windows 锁屏 / UAC 返回 `session_locked` / `secure_desktop`，任务转 `blocked`；不绕过系统机制                         |
-| 🌐 **本机 Web**     | 只允许回环监听；访问密钥 0600；HttpOnly + SameSite=Strict 会话；CSRF、Host、Origin、Sec-Fetch-Site 校验；无宽松 CORS  |
-| 🧹 **可观测与脱敏** | 动作 / 截图 Trace、任务事件、诊断报告；访问密钥、Bearer、Provider Key、机器人 Secret、Cookie 在日志和诊断中脱敏       |
+| 边界                | 做法                                                                                                                                  |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| 🔑 **长期秘密**     | Provider Key 只经 Electron `safeStorage` 解密，由宿主 Model Broker 持有；机器人 Secret 只在宿主；Guest 拿不到长期凭据                 |
+| 🎫 **短期令牌**     | Worker RPC、Model Broker、Computer Use Broker、noVNC 各自使用绑定 VM / Worker / 任务 / 会话的短期令牌，可轮换、可撤销                 |
+| 🕹️ **执行锁**       | Per-VM Execution Lease 让 AI 与人工互斥；只读观察不取锁、不转发输入；人工接管显式抢占                                                 |
+| ✅ **审批与保护**   | 项目级审批动作、步数 / 时长上限、无进展与重复动作检测、最新截图 / 分辨率校验；等待审批时占用该 VM 执行位                              |
+| 🧾 **完成校验**     | Guest 文件 / 进程证据（大小、SHA-256、PID）或重新截图；连续失败会阻塞任务                                                             |
+| 🚫 **系统安全桌面** | Windows 锁屏 / UAC 返回 `session_locked` / `secure_desktop`，任务转 `blocked`；不绕过系统机制                                         |
+| 🌐 **本机 Web**     | 只允许回环监听；访问密钥 0600；HttpOnly + SameSite=Strict 会话；CSRF、Host、Origin、Sec-Fetch-Site 校验；无宽松 CORS                  |
+| 🧹 **可观测与脱敏** | 动作 / 截图 Trace、任务事件、诊断报告；访问密钥、Bearer、Provider Key、机器人 Secret、Cookie、PEM 私钥块与 SSH 凭据在日志和诊断中脱敏 |
 
 ## 📦 一台电脑，几个盒子
 
-| 能力                 | 说明                                                                                                                                              |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 🐧 **一键 Linux VM** | 首次初始化自动准备 QEMU、版本化 Ubuntu 24.04 镜像和默认工作区；资源档位按宿主能力选择，cloud-init 自动安装 XFCE、Guest Agent、Node / Pi 与 Worker |
-| 🪟 **Windows VM**    | 合法 ISO 或内部 Golden Image；IDE 磁盘、e1000、标准 VGA、xHCI + USB tablet，不依赖 stock Windows 缺少的 VirtIO；最低建议 4 GiB / 32 GiB           |
-| 🧩 **混合项目**      | 一个项目可同时绑定 Linux 和 Windows VM；同 VM 串行、跨 VM 并发，看板显示 `vmOsFamily`                                                             |
-| ⚖️ **资源调度**      | Host Reserve、Soft Memory Budget、按需自动启动 / 恢复、`waiting_resources`；空闲休眠只作用于无任务、无 Worker、无 Lease 的 VM                     |
-| 🧷 **共享与快照**    | 多项目共享 VM 时明确展示桌面 / 软件 / 系统状态；整机快照只允许 stopped VM，恢复前列出受影响项目并二次确认；项目目录备份独立校验                   |
-| 💾 **存储与迁移**    | 应用配置与数据根分离；迁移在存储锁下复制、校验哈希、在线备份 SQLite；失败保留旧目录；旧目录不自动删除                                             |
+| 能力                 | 说明                                                                                                                                                      |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 🐧 **一键 Linux VM** | 首次初始化自动准备 QEMU、版本化 Ubuntu 24.04 镜像和默认工作区；资源档位按宿主能力选择，cloud-init 自动安装 XFCE、Guest Agent、Node / Pi 与 Worker         |
+| 🪟 **Windows VM**    | 合法 ISO 或内部 Golden Image；IDE 磁盘、e1000、标准 VGA、xHCI + USB tablet，不依赖 stock Windows 缺少的 VirtIO；最低建议 4 GiB / 32 GiB                   |
+| 🧩 **混合项目**      | 一个项目可同时绑定 Linux 和 Windows VM；同 VM 串行、跨 VM 并发，看板显示 `vmOsFamily`                                                                     |
+| ⚖️ **资源调度**      | Host Reserve、Soft Memory Budget、按需自动启动 / 恢复、`waiting_resources`；空闲休眠只作用于无任务、无 Worker、无 Lease 的 VM                             |
+| 🧷 **共享与快照**    | 多项目共享 VM 时明确展示桌面 / 软件 / 系统状态；整机快照只允许 stopped VM，恢复前列出受影响项目并二次确认；项目目录备份独立校验                           |
+| 💾 **存储与迁移**    | 应用配置与数据根分离；迁移在存储锁下复制、校验哈希、在线备份 SQLite；失败保留旧目录；旧目录不自动删除                                                     |
+| 🌐 **SSH 远程主机**  | 把 SSH Linux 服务器当作与本地 VM 并列的执行目标：Worker 运行在远端，命令与文件工具经宿主 Broker 审批后回传远端执行；支持人工独占终端，不做电源 / 快照操作 |
 
 ## 🧠 模型与入口
 
@@ -256,11 +271,13 @@ pnpm lint
 go vet ./...
 
 pnpm smoke:phase2             # 阶段 Smoke；phase3～phase14 同理
+pnpm smoke:ssh                # 真实 OpenSSH 端到端 Smoke（Windows 默认走 WSL，Linux 本机 sshd）
 pnpm package:desktop:dir      # 当前平台目录包
 pnpm package:desktop:win:portable
 pnpm package:desktop:win      # Windows 或可用的 wine；NSIS 安装包
 pnpm package:guest-runtime    # Linux Guest Agent / Worker / Node / Pi / cloud-init 资产
 pnpm package:router-runtime   # 宿主 Router Pi 与 Windows/Linux 生产依赖
+pnpm package:remote-worker-runtime # SSH 远端自包含 Worker 运行时包（linux x64 glibc）
 pnpm package:vm-supervisor    # Windows / Linux Supervisor 二进制
 pnpm release:checksums        # release/SHA256SUMS 与 build-manifest.json
 ```
@@ -308,7 +325,7 @@ agent-in-box/
 ├── 🧱 internal/          Go 共享实现：QMP、Guest Agent、VM Provider、Supervisor、镜像下载、健康检查
 ├── 🧪 scripts/           开发启动、打包、发布校验和阶段 Smoke
 ├── 🗂️ images/            Linux Guest Runtime、Windows Golden Image 资产
-├── ✅ tests/             阶段 0～14 验收记录、任务集与安全矩阵
+├── ✅ tests/             阶段 0～14 及 SSH 远程主机（phase15）验收记录、任务集与安全矩阵
 ├── 📚 docs/              产品、技术、计划、用户、机器人、存储、隐私
 ├── ⚙️ .github/workflows/ CI 与发布资产
 ├── package.json / pnpm-workspace.yaml
@@ -327,8 +344,9 @@ agent-in-box/
 
 - 配置目录：Windows `%APPDATA%\AgentInBox`；Linux `~/.config/agent-in-box`；macOS `~/Library/Application Support/AgentInBox`
 - 默认数据根：Windows `%LOCALAPPDATA%\AgentInBox`；首次向导要求确认或改选；`AGENT_IN_BOX_DATA_ROOT` 可强制锁定
-- 布局：`images/`、`downloads/`、`vms/<vm-id>/`、`snapshots/<vm-id>/`、`artifacts/`、`archives/`、`inbox/`、`backups/`、`tools/qemu/`
-- SQLite：数据根下的 `agent-in-box.sqlite`，WAL 模式 + 外键约束；启动时执行内置 Migration Runner
+- 布局：`images/`、`downloads/`、`vms/<vm-id>/`、`snapshots/<vm-id>/`、`artifacts/`、`archives/`、`inbox/`、`remote-downloads/`、`backups/`、`tools/qemu/`
+- SSH 凭据主密钥：OS 配置目录下的 `ssh-credentials.key`（独立于数据根，0600；可用 `AGENT_IN_BOX_SSH_MASTER_KEY_FILE` 覆盖）。**只备份或迁移数据根而不备份该文件，将无法解密已保存的 SSH 密码/私钥**；SQLite 迁移前备份同样不含主密钥
+- SQLite：数据根下的 `agent-in-box.sqlite`，WAL 模式 + 外键约束；启动时执行内置 Migration Runner（026 重建 `vm_instances` 增加 `target_kind` 并允许 `image_id` 为空，按 SQLite 官方流程在事务外关闭外键、提交前执行 `foreign_key_check`）
 - 迁移：存储锁下复制并逐个校验文件哈希，SQLite 在线备份并执行 `integrity_check`，全部成功后原子更新配置；失败保留旧目录
 - 迁移前备份：检测到待应用 Migration 时先写入 `backups/pre-migration-*.sqlite`、校验完整性并保存 SHA-256；默认保留 5 份
 
@@ -365,7 +383,8 @@ agent-in-box/
 - Windows 干净环境 NSIS 安装、升级和卸载；当前验证了 `win-unpacked` 与 portable 构建。
 - 真实飞书 / QQ 应用凭据、平台权限矩阵、网络重推与长时连接稳定性。
 - 真实更新源与 Windows 替换 / 回滚实测；回滚替换 `app.asar` 可能受文件锁影响。
-- 远程 Relay / 远程 Web / 设备授权 / 端到端加密未实现；只支持本机回环，非回环监听会拒绝启动。
+- 远程 Relay / 远程 Web / 设备授权 / 端到端加密未实现；只支持本机回环，非回环监听会拒绝启动（出站 SSH 远程执行目标不受影响，也不提供入站 Web 访问）。
+- SSH 远程主机目标首版仅支持 Linux x86_64 + glibc，不支持图形桌面 Computer Use、整机电源开关 / 休眠 / 快照 / 镜像操作或项目目录备份，也不支持 AI 插件开发模式（Development Worker）；用户手动启用的普通插件扩展仍在远端 Worker 进程内运行，属于模型可调用代码之外的信任面，需自行审查。
 - 真实浏览器与打包 Electron 的人工可访问性 / 响应式验收；前端未做路由级代码分割。
 - 存储迁移不重写 qcow2 backing file 路径；迁移进度不流式；下载文件锁只覆盖单控制平面进程。
 - 共享 VM 不是强安全隔离；同一 VM 上多个项目共享桌面 / 软件 / 系统状态。

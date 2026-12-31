@@ -44,6 +44,7 @@ import { PluginService } from "../plugins/plugin.service";
 import { PluginDevelopmentService } from "../plugins/plugin-development.service";
 import { PeriodicTask } from "../runtime/periodic-task";
 import { WorkerRegistryService } from "./worker-registry.service";
+import { SshTargetRuntimeService } from "../ssh/ssh-target-runtime.service";
 import { DEFAULT_SYSTEM_PROMPT } from "./worker-runtime.policy";
 import { archiveWorker, switchWorkerModel } from "./worker-runtime/archive";
 import { reconcileRestart, tick as runTick } from "./worker-runtime/claim";
@@ -117,6 +118,7 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     @Inject(ConversationRepository)
     conversations?: ConversationRepository,
     @Optional() taskFiles?: TaskFileService,
+    @Optional() sshTargets?: SshTargetRuntimeService,
   ) {
     const tickIntervalMs = Math.max(250, options.tickIntervalMs ?? 750);
     const heartbeatIntervalMs = Math.max(1000, options.heartbeatIntervalMs ?? 10_000);
@@ -185,6 +187,7 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
       development,
       conversations,
       taskFiles,
+      ...(sshTargets ? { sshTargets } : {}),
       connectorFactory: createConnectionFactory(options),
       tickTask: this.tickTask,
       tickIntervalMs,

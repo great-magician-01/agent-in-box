@@ -23,8 +23,10 @@ import {
   developmentSystemPrompt,
   modelInputs,
   normalizeResumeMode,
+  remoteWorkspaceSystemPrompt,
   resumeBrief,
   summarySystemPrompt,
+  systemPromptForOs,
 } from "../worker-runtime.policy";
 import { captureWorkerResumeScreenshot } from "../worker-resume-screenshot";
 import { scheduleTick } from "./claim";
@@ -102,11 +104,39 @@ export async function resumeWorker(
       .executeTakeFirstOrThrow(),
   ]);
   if (!binding) throw new PersistenceError("conflict", "目标 VM 已解绑，不能恢复 Worker");
-  assertImageCapableWorkerModel(model);
-  if (vm.powerState !== "running") throw new PersistenceError("conflict", "目标 VM 未运行");
-  const runtime = await ctx.supervisor.get(worker.vmId);
-  if (!runtime.workerHostPort) {
-    throw new PersistenceError("unavailable", "VM 没有 Worker RPC 端口");
+  const isSsh = vm.targetKind === "ssh";
+  if (!isSsh) assertImageCapableWorkerModel(model);
+  if (isSsh) {
+    if (!ctx.sshTargets) throw new PersistenceError("unavailable", "SSH 目标运行桥接未配置");
+    await ctx.sshTargets.ensureRunning(worker.vmId);
+  } else if (vm.powerState !== "running") {
+    throw new PersistenceError("conflict", "目标 VM 未运行");
+  }
+  let target: WorkerGuestTarget;
+  let remoteBridge: Awaited<
+    ReturnType<NonNullable<typeof ctx.sshTargets>["getWorkerBridgeInfo"]>
+  > | null = null;
+  if (isSsh) {
+    remoteBridge = await ctx.sshTargets!.getWorkerBridgeInfo(worker.vmId);
+    target = {
+      workerId,
+      vmId: worker.vmId,
+      host: "127.0.0.1",
+      hostPort: remoteBridge.localWorkerPort,
+      storageRoot: remoteBridge.storageRoot,
+      tokenFile: remoteBridge.tokenFile,
+    };
+  } else {
+    const runtime = await ctx.supervisor.get(worker.vmId);
+    if (!runtime.workerHostPort) {
+      throw new PersistenceError("unavailable", "VM 没有 Worker RPC 端口");
+    }
+    target = {
+      workerId,
+      vmId: worker.vmId,
+      hostPort: runtime.workerHostPort,
+      storageRoot: vm.storageRoot,
+    };
   }
   signal?.throwIfAborted();
   await ctx.workers.updateRuntime(workerId, {
@@ -115,31 +145,29 @@ export async function resumeWorker(
     lastErrorCode: null,
     lastErrorMessage: null,
   });
-  const target: WorkerGuestTarget = {
-    workerId,
-    vmId: worker.vmId,
-    hostPort: runtime.workerHostPort,
-    storageRoot: vm.storageRoot,
-  };
   let connection = ctx.connectorFactory(target);
   const { token, cuaToken } = await issueResumeTokens(
     ctx,
     worker,
     model.provider.id,
     model.model.id,
+    isSsh ? "workspace" : "cua",
   );
   try {
     const development =
-      worker.developmentMode === true
+      !isSsh && worker.developmentMode === true
         ? await ctx.development?.issue({
             workerId,
             projectId: worker.projectId,
             autoEnable: worker.developmentAutoEnable === true,
           })
         : null;
-    if (worker.developmentMode === true && !development) {
+    if (!isSsh && worker.developmentMode === true && !development) {
       throw new PersistenceError("unavailable", "插件开发 Broker 不可用");
     }
+    const basePrompt = isSsh
+      ? remoteWorkspaceSystemPrompt(binding.guest_workspace_path, remoteBridge?.shellPath)
+      : systemPromptForOs(ctx.systemPrompt, vm.osFamily);
     const baseSpec = await existingPluginSession(
       ctx,
       worker,
@@ -154,10 +182,18 @@ export async function resumeWorker(
         model.provider.api,
         model.model.reasoning === true,
         restoreMode === "summary" && summaryText
-          ? summarySystemPrompt(ctx.systemPrompt, summaryText)
-          : undefined,
+          ? summarySystemPrompt(basePrompt, summaryText, isSsh)
+          : isSsh
+            ? basePrompt
+            : undefined,
         toProjectRecord(project).agentConfig.mcpEnabled,
         modelInputs(model),
+        remoteBridge
+          ? {
+              modelBaseUrl: remoteBridge.modelBrokerBaseUrl,
+              workspaceBaseUrl: remoteBridge.workspaceBrokerBaseUrl,
+            }
+          : null,
       ),
     );
     if (development) {
@@ -177,7 +213,7 @@ export async function resumeWorker(
         connection = ctx.connectorFactory(target);
         handle = await connection.startSession({
           ...baseSpec,
-          systemPrompt: summarySystemPrompt(ctx.systemPrompt, summaryText),
+          systemPrompt: summarySystemPrompt(basePrompt, summaryText, isSsh),
         });
       }
     } else {
@@ -268,6 +304,7 @@ async function issueResumeTokens(
   worker: WorkerRecord,
   providerId: string,
   modelId: string,
+  audience: "cua" | "workspace" = "cua",
 ) {
   try {
     const token = await ctx.tokens.issue({
@@ -284,6 +321,7 @@ async function issueResumeTokens(
         vmId: worker.vmId,
         sessionId: "pending",
         taskId: null,
+        audience,
       });
       return { token, cuaToken };
     } catch (error) {
@@ -330,23 +368,26 @@ export async function restoreContext(
   let imageBase64: string | null = null;
   let screenshot: WorkerResumeContextRecord["screenshot"] = null;
   let screenshotPath: string | null = null;
-  try {
-    const observed = await ctx.guest.observe(worker.vmId);
-    const captured = await captureWorkerResumeScreenshot({
-      root: ctx.resumeContextRoot,
-      workerId: worker.id,
-      dataBase64: observed.screenshot.dataBase64,
-      width: observed.screenshot.width,
-      height: observed.screenshot.height,
-      capturedAt: observed.screenshot.capturedAt,
-    });
-    screenshot = captured.screenshot;
-    screenshotPath = captured.screenshotPath;
-    imageBase64 = captured.imageBase64;
-  } catch (error) {
-    ctx.logger.warn(
-      `Worker resume screenshot unavailable for ${worker.id}: ${errorMessage(error)}`,
-    );
+  const isRemote = worker.capabilitySet.includes("remote_workspace");
+  if (!isRemote) {
+    try {
+      const observed = await ctx.guest.observe(worker.vmId);
+      const captured = await captureWorkerResumeScreenshot({
+        root: ctx.resumeContextRoot,
+        workerId: worker.id,
+        dataBase64: observed.screenshot.dataBase64,
+        width: observed.screenshot.width,
+        height: observed.screenshot.height,
+        capturedAt: observed.screenshot.capturedAt,
+      });
+      screenshot = captured.screenshot;
+      screenshotPath = captured.screenshotPath;
+      imageBase64 = captured.imageBase64;
+    } catch (error) {
+      ctx.logger.warn(
+        `Worker resume screenshot unavailable for ${worker.id}: ${errorMessage(error)}`,
+      );
+    }
   }
   await ctx.db
     .insertInto("worker_resume_contexts")
@@ -389,7 +430,7 @@ export async function restoreContext(
       record.createdAt,
     );
     await active.connection.prompt(active.sessionId, {
-      text: resumeBrief(restoreMode, environment, notice),
+      text: resumeBrief(restoreMode, environment, notice, isRemote),
       ...(imageBase64 ? { images: [{ mimeType: "image/png" as const, data: imageBase64 }] } : {}),
     });
     return { record, imageBase64, injected: true };
@@ -503,7 +544,9 @@ function sessionSpec(
   systemPrompt?: string,
   mcpEnabled = false,
   inputModalities: readonly ("text" | "image")[] = ["text", "image"],
+  remoteBroker?: { modelBaseUrl: string; workspaceBaseUrl: string } | null,
 ): WorkerSessionSpec {
+  const isRemote = Boolean(remoteBroker) || worker.capabilitySet.includes("remote_workspace");
   return {
     workerId: worker.id,
     projectId: worker.projectId,
@@ -512,17 +555,19 @@ function sessionSpec(
     engineType: "pi-rpc",
     engineVersion: PI_ENGINE_VERSION,
     sessionVersion: PI_SESSION_FORMAT_VERSION,
-    systemPrompt: developmentSystemPrompt(
-      systemPrompt ?? ctx.systemPrompt,
-      worker.developmentMode === true,
-    ),
-    capabilities:
-      worker.developmentMode === true ? ["computer_use", "filesystem", "shell"] : ["computer_use"],
+    systemPrompt: isRemote
+      ? developmentSystemPrompt(systemPrompt ?? remoteWorkspaceSystemPrompt(workspacePath), false)
+      : developmentSystemPrompt(systemPrompt ?? ctx.systemPrompt, worker.developmentMode === true),
+    capabilities: isRemote
+      ? ["remote_workspace"]
+      : worker.developmentMode === true
+        ? ["computer_use", "filesystem", "shell"]
+        : ["computer_use"],
     mcpEnabled,
     provider: providerId,
     model: modelId,
     modelBroker: {
-      baseUrl: brokerBaseUrl(ctx),
+      baseUrl: remoteBroker?.modelBaseUrl ?? brokerBaseUrl(ctx),
       token: brokerToken,
       provider: providerId,
       model: modelId,
@@ -530,6 +575,10 @@ function sessionSpec(
       reasoning,
       input: [...inputModalities],
     },
-    computerUse: { baseUrl: cuaBrokerBaseUrl(ctx), token: cuaToken },
+    ...(isRemote && remoteBroker
+      ? { workspaceBroker: { baseUrl: remoteBroker.workspaceBaseUrl, token: cuaToken } }
+      : isRemote
+        ? {}
+        : { computerUse: { baseUrl: cuaBrokerBaseUrl(ctx), token: cuaToken } }),
   };
 }

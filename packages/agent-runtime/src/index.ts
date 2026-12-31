@@ -7,7 +7,8 @@ export const WORKER_RPC_PROTOCOL_VERSION = "0.2.0" as const;
 export const PI_ENGINE_VERSION = "1.5.1" as const;
 export const PI_SESSION_FORMAT_VERSION = "1" as const;
 
-export type WorkerCapability = "filesystem" | "shell" | "computer_use" | "browser" | "read_only";
+export type WorkerCapability =
+  "filesystem" | "shell" | "computer_use" | "browser" | "read_only" | "remote_workspace";
 export type WorkerModelApi = "openai-completions" | "anthropic-messages";
 
 /** Short-lived, host-issued broker access. The upstream credential never enters this object. */
@@ -27,6 +28,16 @@ export interface WorkerModelBrokerSpec {
  * Model Broker token, this is not an upstream credential and is never archived.
  */
 export interface WorkerComputerUseSpec {
+  baseUrl: string;
+  token: string;
+}
+
+/**
+ * Short-lived access to the host Workspace Broker for remote SSH execution
+ * targets. Workspace tools are brokered back to the target over host-held SSH;
+ * no SSH credentials enter the Worker process and Pi built-ins stay disabled.
+ */
+export interface WorkerWorkspaceBrokerSpec {
   baseUrl: string;
   token: string;
 }
@@ -65,6 +76,7 @@ export interface WorkerSessionSpec {
   model?: string;
   modelBroker?: WorkerModelBrokerSpec;
   computerUse?: WorkerComputerUseSpec;
+  workspaceBroker?: WorkerWorkspaceBrokerSpec;
   /** Immutable, host-validated plugin package set for this Worker session. */
   pluginSnapshotId?: string;
   pluginPackages?: readonly WorkerPluginPackageSpec[];

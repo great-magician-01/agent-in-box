@@ -430,6 +430,17 @@ const supervisor = new ControlPlaneSupervisor({
     AGENT_IN_BOX_GUEST_RUNTIME_DIR: app.isPackaged
       ? path.join(process.resourcesPath, "guest-runtime", "linux-amd64")
       : path.join(__dirname, "..", "..", "..", "release", "guest-runtime", "linux-amd64"),
+    AGENT_IN_BOX_REMOTE_WORKER_BUNDLE: app.isPackaged
+      ? path.join(process.resourcesPath, "remote-worker-runtime", "remote-worker-linux-x64.tar.gz")
+      : path.join(
+          __dirname,
+          "..",
+          "..",
+          "..",
+          "release",
+          "remote-worker-runtime",
+          "remote-worker-linux-x64.tar.gz",
+        ),
     ...(controlPlaneLocation.webRoot
       ? { AGENT_IN_BOX_WEB_ROOT: controlPlaneLocation.webRoot }
       : {}),

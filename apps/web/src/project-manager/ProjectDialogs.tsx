@@ -1,5 +1,5 @@
 import type { ProjectDetail } from "@agent-in-box/protocol";
-import { VM_POWER_STATE_LABELS } from "../format";
+import { executionTargetStatusLabel } from "../format";
 import { Select } from "../Select";
 
 export function CreateProjectDialog({
@@ -266,7 +266,7 @@ export function ConversationDialog({
           </label>
           {detail && detail.bindings.length > 0 ? (
             <label className="field">
-              <span>绑定虚拟机</span>
+              <span>执行目标</span>
               <Select
                 value={newConversationVmId}
                 onChange={(event) => setNewConversationVmId(event.target.value)}
@@ -274,12 +274,21 @@ export function ConversationDialog({
               >
                 {detail.bindings.map((binding) => (
                   <option key={binding.vm.id} value={binding.vm.id}>
-                    {binding.vm.name} · {VM_POWER_STATE_LABELS[binding.vm.powerState]}
-                    {binding.vm.powerState !== "running" ? "（需先启动）" : ""}
+                    {binding.vm.name} · {binding.vm.targetKind === "ssh" ? "SSH 主机 · " : ""}
+                    {executionTargetStatusLabel(binding.vm)}
+                    {binding.vm.targetKind === "ssh"
+                      ? binding.vm.powerState === "running"
+                        ? ""
+                        : "（启动时自动连接）"
+                      : binding.vm.powerState !== "running"
+                        ? "（需先启动）"
+                        : ""}
                   </option>
                 ))}
               </Select>
-              <span className="help">虚拟机正在运行时，会同时创建一个绑定此会话的 Worker。</span>
+              <span className="help">
+                本地虚拟机运行时会同时创建 Worker；SSH 远程主机未连接时会在启动 Worker 时自动连接。
+              </span>
             </label>
           ) : (
             <p className="muted small">

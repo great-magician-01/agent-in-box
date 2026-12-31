@@ -122,6 +122,17 @@ import type {
   WorkerSteerResult,
   WorkerSummaryView,
   WorkerView,
+  SshHostKeyView,
+  SshProfileCreateRequest,
+  SshProfileTestResult,
+  SshProfileUpdateRequest,
+  SshProfileView,
+  SshTargetCreateRequest,
+  SshTargetEnsureResponse,
+  SshTargetRebindRequest,
+  SshTargetUpdateRequest,
+  SshTerminalOpenRequest,
+  SshTerminalSession,
 } from "@agent-in-box/protocol";
 
 export class ApiRequestError extends Error {
@@ -1145,15 +1156,23 @@ export const api = {
       body: JSON.stringify(body),
     }),
   vm: (id: string) => apiFetch<VmInstanceView>(`/api/v1/vms/${encodeURIComponent(id)}`),
-  startVm: (id: string) =>
-    apiFetch<VmInstanceView>(`/api/v1/vms/${encodeURIComponent(id)}/start`, {
-      method: "POST",
-    }),
-  stopVm: (id: string, mode: "graceful" | "force") =>
-    apiFetch<VmInstanceView>(`/api/v1/vms/${encodeURIComponent(id)}/stop`, {
-      method: "POST",
-      body: JSON.stringify({ mode }),
-    }),
+  startVm: (id: string, options: { timeoutMs?: number } = {}) =>
+    apiFetch<VmInstanceView>(
+      `/api/v1/vms/${encodeURIComponent(id)}/start`,
+      {
+        method: "POST",
+      },
+      { timeoutMs: options.timeoutMs ?? 30_000 },
+    ),
+  stopVm: (id: string, mode: "graceful" | "force", options: { timeoutMs?: number } = {}) =>
+    apiFetch<VmInstanceView>(
+      `/api/v1/vms/${encodeURIComponent(id)}/stop`,
+      {
+        method: "POST",
+        body: JSON.stringify({ mode }),
+      },
+      { timeoutMs: options.timeoutMs ?? 30_000 },
+    ),
   suspendVm: (id: string) =>
     apiFetch<VmInstanceView>(`/api/v1/vms/${encodeURIComponent(id)}/suspend`, {
       method: "POST",
@@ -1185,4 +1204,66 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ leaseId }),
     }),
+  listSshProfiles: () => apiFetch<SshProfileView[]>("/api/v1/ssh/profiles"),
+  createSshProfile: (body: SshProfileCreateRequest) =>
+    apiFetch<SshProfileView>("/api/v1/ssh/profiles", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateSshProfile: (id: string, body: SshProfileUpdateRequest) =>
+    apiFetch<SshProfileView>(`/api/v1/ssh/profiles/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteSshProfile: (id: string) =>
+    apiFetch<{ deleted: true; profileId: string }>(
+      `/api/v1/ssh/profiles/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    ),
+  testSshProfile: (id: string) =>
+    apiFetch<SshProfileTestResult>(
+      `/api/v1/ssh/profiles/${encodeURIComponent(id)}/test`,
+      { method: "POST", body: JSON.stringify({}) },
+      // TOFU confirmation reconnects and SSH banner/key exchange can exceed 30s.
+      { timeoutMs: 90_000 },
+    ),
+  ensureSshTarget: (profileId: string) =>
+    apiFetch<SshTargetEnsureResponse>(
+      `/api/v1/ssh/profiles/${encodeURIComponent(profileId)}/ensure-target`,
+      { method: "POST", body: JSON.stringify({}) },
+    ),
+  listSshHostKeys: () => apiFetch<SshHostKeyView[]>("/api/v1/ssh/host-keys"),
+  confirmSshHostKey: (challengeId: string) =>
+    apiFetch<SshHostKeyView>("/api/v1/ssh/host-keys/confirm", {
+      method: "POST",
+      body: JSON.stringify({ challengeId }),
+    }),
+  deleteSshHostKey: (id: string) =>
+    apiFetch<{ deleted: true; id: string }>(`/api/v1/ssh/host-keys/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  createSshTarget: (body: SshTargetCreateRequest) =>
+    apiFetch<VmInstanceView>("/api/v1/ssh/targets", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateSshTarget: (id: string, body: SshTargetUpdateRequest) =>
+    apiFetch<VmInstanceView>(`/api/v1/ssh/targets/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  rebindSshTarget: (id: string, body: SshTargetRebindRequest) =>
+    apiFetch<VmInstanceView>(`/api/v1/ssh/targets/${encodeURIComponent(id)}/rebind`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  openSshTerminal: (id: string, body: SshTerminalOpenRequest = {}) =>
+    apiFetch<SshTerminalSession>(
+      `/api/v1/vms/${encodeURIComponent(id)}/terminal/sessions`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+      { timeoutMs: 90_000 },
+    ),
 };

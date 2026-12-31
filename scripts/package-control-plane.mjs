@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { createRequire, Module } from "node:module";
 
 const root = path.resolve(import.meta.dirname, "..");
 const target = path.join(root, "release", "control-plane");
@@ -167,6 +168,7 @@ for (const required of [
   "runtime_modules/ws/package.json",
   "runtime_modules/undici/package.json",
   "runtime_modules/ipaddr.js/package.json",
+  "runtime_modules/ssh2/package.json",
   "runtime_modules/@agent-in-box/config/dist/index.js",
   "runtime_modules/@agent-in-box/protocol/dist/index.js",
   "runtime_modules/@agent-in-box/agent-runtime/dist/index.js",
@@ -175,6 +177,69 @@ for (const required of [
   if (!existsSync(file)) {
     console.error(`control-plane bundle is missing ${required}`);
     process.exit(1);
+  }
+}
+
+assertSsh2DeployBundle(runtimeModules, target);
+
+/**
+ * ssh2 must run with its pure-JS crypto fallback on the desktop control plane:
+ * it has to be requireable from runtime_modules (which afterPack renames back to
+ * node_modules) and must not ship native cpu-features / ssh2 addons built on
+ * this host.
+ */
+function assertSsh2DeployBundle(runtimeModulesDirectory, bundleTarget) {
+  const previousNodePath = process.env.NODE_PATH;
+  process.env.NODE_PATH = runtimeModulesDirectory;
+  Module._initPaths();
+  try {
+    const deployedRequire = createRequire(path.join(bundleTarget, "dist", "main.js"));
+    const resolvedEntry = deployedRequire.resolve("ssh2");
+    const normalizedResolved = path.resolve(resolvedEntry);
+    const normalizedModulesRoot = path.resolve(runtimeModulesDirectory);
+    const relativeToModules = path.relative(normalizedModulesRoot, normalizedResolved);
+    if (relativeToModules.startsWith("..") || path.isAbsolute(relativeToModules)) {
+      throw new Error(`bundled ssh2 did not resolve inside runtime_modules: ${resolvedEntry}`);
+    }
+    const ssh2Module = deployedRequire("ssh2");
+    if (!ssh2Module || typeof ssh2Module.Client !== "function") {
+      throw new Error("bundled ssh2 could not be loaded or ssh2.Client is not a function");
+    }
+  } finally {
+    if (previousNodePath === undefined) {
+      delete process.env.NODE_PATH;
+    } else {
+      process.env.NODE_PATH = previousNodePath;
+    }
+    Module._initPaths();
+  }
+
+  // Walk real directories (including .pnpm contents) without following symlinks
+  // twice or escaping the deploy tree.
+  const stack = [runtimeModulesDirectory];
+  while (stack.length > 0) {
+    const directory = stack.pop();
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const entryPath = path.join(directory, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (entry.name === "cpu-features" && !existsSync(path.join(entryPath, "package.json"))) {
+          throw new Error(
+            `cpu-features directory in runtime_modules has no package.json: ${entryPath}`,
+          );
+        }
+        stack.push(entryPath);
+        continue;
+      }
+      if (entry.isFile() && entry.name.endsWith(".node")) {
+        const segments = entryPath.split(path.sep);
+        if (segments.includes("ssh2") || segments.includes("cpu-features")) {
+          throw new Error(
+            `runtime_modules must not contain native ssh2/cpu-features addons: ${entryPath}`,
+          );
+        }
+      }
+    }
   }
 }
 

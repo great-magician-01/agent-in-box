@@ -24,6 +24,13 @@ describe("application routes", () => {
 
   it("parses settings categories and rejects unknown categories", () => {
     expect(parseRoute("#/settings/storage").settingsSection).toBe("storage");
+    expect(parseRoute("#/settings/ssh").settingsSection).toBe("ssh");
+    expect(routeHash({ ...routeFor("settings"), settingsSection: "ssh" })).toBe("#/settings/ssh");
+    expect(parseRoute(routeHash({ ...routeFor("settings"), settingsSection: "ssh" }))).toEqual({
+      ...DEFAULT_ROUTE,
+      view: "settings",
+      settingsSection: "ssh",
+    });
     expect(parseRoute("#/settings/not-a-section").settingsSection).toBe("models");
   });
 

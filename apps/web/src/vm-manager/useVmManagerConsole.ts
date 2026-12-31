@@ -49,6 +49,13 @@ export function useVmManagerConsole({
       options?: { skipTakeoverConfirm?: boolean },
     ): Promise<VmActionResult> => {
       const id = view.vm.id;
+      // SSH targets never open noVNC: selecting them only switches to the
+      // explicit SSH terminal panel, which itself never auto-opens a PTY.
+      if (view.vm.targetKind === "ssh") {
+        setSelectedVmId(id);
+        setDetailTab("console");
+        return { ok: true };
+      }
       if (vmBusyRef.current.has(id)) {
         return { ok: false, message: "操作正在进行中，请稍候。" };
       }
@@ -101,6 +108,11 @@ export function useVmManagerConsole({
   );
 
   function showConsole(view: VmInstanceView): void {
+    if (view.vm.targetKind === "ssh") {
+      setSelectedVmId(view.vm.id);
+      setDetailTab("console");
+      return;
+    }
     if (consoles[view.vm.id]) {
       focusConsole(view);
       return;
@@ -120,6 +132,11 @@ export function useVmManagerConsole({
     document
       .getElementById(`vm-${view.vm.id}`)
       ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (view.vm.targetKind === "ssh") {
+      setConsoles({});
+      setDetailTab("console");
+      return;
+    }
     const power = effectivePower(view);
     if (supervisorAvailable && (power === "running" || power === "suspended")) {
       requestConsole(view);

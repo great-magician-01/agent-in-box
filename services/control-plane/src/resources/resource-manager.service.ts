@@ -23,6 +23,7 @@ import { KYSELY } from "../persistence/tokens";
 import type { DatabaseSchema } from "../persistence/schema";
 import { OutboxRepository } from "../persistence/repositories/outbox-repository";
 import { TaskService } from "../persistence/services/task-service";
+import { SshTargetRuntimeService } from "../ssh/ssh-target-runtime.service";
 import { LeaseService } from "../persistence/services/lease-service";
 import { SettingsService } from "../settings/settings.service";
 import { SupervisorClient } from "../vms/supervisor.client";
@@ -97,6 +98,7 @@ export class ResourceManagerService implements OnModuleInit, OnModuleDestroy {
     private readonly outbox: OutboxRepository,
     private readonly leases: LeaseService,
     @Optional() @Inject(RESOURCE_MANAGER_OPTIONS) options: ResourceManagerOptions = {},
+    @Optional() private readonly sshTargets?: SshTargetRuntimeService,
   ) {
     this.totalMemoryBytes = options.totalMemoryBytes ?? (() => totalmem());
     this.freeMemoryBytes = options.freeMemoryBytes ?? hostFreeMemoryBytes;
@@ -155,6 +157,7 @@ export class ResourceManagerService implements OnModuleInit, OnModuleDestroy {
         resumedVmIds,
         waitingTaskIds,
       });
+      await this.autoConnectSshTargets();
     }
     if (policy.idleSuspendEnabled) {
       await this.suspendIdleVms(policy, now, suspendedVmIds);
@@ -199,6 +202,22 @@ export class ResourceManagerService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private async autoConnectSshTargets(): Promise<void> {
+    if (!this.sshTargets) return;
+    const rows = await this.db
+      .selectFrom("tasks")
+      .innerJoin("vm_instances", "vm_instances.id", "tasks.vm_id")
+      .select("tasks.vm_id as id")
+      .distinct()
+      .where("vm_instances.target_kind", "=", "ssh")
+      .where("vm_instances.power_state", "=", "stopped")
+      .where("tasks.status", "in", ["queued", "waiting_vm"])
+      .execute();
+    for (const row of rows) {
+      await this.sshTargets.requestAutoConnect(row.id).catch(() => undefined);
+    }
+  }
+
   private async buildReport(
     policy: ResourcePolicy,
     totalMemoryBytes: number,
@@ -207,6 +226,7 @@ export class ResourceManagerService implements OnModuleInit, OnModuleDestroy {
       this.db
         .selectFrom("vm_instances")
         .select(["id", "name", "power_state", "memory_bytes", "created_at", "last_started_at"])
+        .where("target_kind", "=", "vm")
         .orderBy("created_at", "asc")
         .execute(),
       this.db
@@ -278,6 +298,7 @@ export class ResourceManagerService implements OnModuleInit, OnModuleDestroy {
       this.db
         .selectFrom("vm_instances")
         .select(["id", "name", "power_state", "memory_bytes", "created_at"])
+        .where("target_kind", "=", "vm")
         .orderBy("created_at", "asc")
         .execute(),
       this.db
@@ -401,6 +422,7 @@ export class ResourceManagerService implements OnModuleInit, OnModuleDestroy {
     const vms = await this.db
       .selectFrom("vm_instances")
       .select(["id", "name", "power_state", "created_at", "last_started_at"])
+      .where("target_kind", "=", "vm")
       .where("power_state", "=", "running")
       .execute();
     if (vms.length === 0) return;

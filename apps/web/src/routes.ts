@@ -11,7 +11,15 @@ export type AppView =
   | "settings";
 
 export type SettingsSection =
-  "models" | "general" | "runtime" | "plugins" | "bots" | "storage" | "security" | "diagnostics";
+  | "models"
+  | "general"
+  | "runtime"
+  | "plugins"
+  | "bots"
+  | "ssh"
+  | "storage"
+  | "security"
+  | "diagnostics";
 
 export interface AppRoute {
   view: AppView;
@@ -40,6 +48,7 @@ const SETTINGS = new Set<SettingsSection>([
   "runtime",
   "plugins",
   "bots",
+  "ssh",
   "storage",
   "security",
   "diagnostics",

@@ -71,6 +71,7 @@ export class WorkerRpcClient {
     sessionVersion: string;
     compatible: boolean;
     compatibilityError?: string;
+    features?: string[];
   }> {
     // A protocol mismatch is a structured 409, not a transport failure. Keep
     // its body so the host can report the exact incompatible versions.

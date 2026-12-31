@@ -10,22 +10,24 @@ import {
   MessageSquare,
   Monitor,
 } from "lucide-react";
-import type {
-  ComputerActionType,
-  CuaActionStatus,
-  CuaApprovalStatus,
-  CuaScreenshotKind,
-  ReplayApprovalRecord,
-  ReplaySensitiveScan,
-  ReplayTimelineEntry,
-  TaskReplayView,
+import {
+  isWorkspaceTraceActionType,
+  type CuaActionStatus,
+  type CuaApprovalStatus,
+  type CuaScreenshotKind,
+  type ReplayApprovalRecord,
+  type ReplaySensitiveScan,
+  type ReplayTimelineEntry,
+  type TaskReplayView,
+  type TraceActionType,
 } from "@agent-in-box/protocol";
 import { api } from "./api";
 import { formatBytes, formatDate } from "./format";
 import { EmptyState, ErrorState, LoadingState } from "./ui";
 import { useModalFocus } from "./useModalFocus";
+import { WorkspaceActionDetails } from "./task-board/WorkspaceActionDetails";
 
-const ACTION_TYPE_LABELS: Record<ComputerActionType, string> = {
+const ACTION_TYPE_LABELS: Record<TraceActionType, string> = {
   screenshot: "截图",
   click: "点击",
   move: "移动",
@@ -34,6 +36,10 @@ const ACTION_TYPE_LABELS: Record<ComputerActionType, string> = {
   keypress: "按键",
   drag: "拖拽",
   wait: "等待",
+  bash: "远程命令",
+  write: "写入远程文件",
+  edit: "编辑远程文件",
+  push_file: "上传远程文件",
 };
 
 const ACTION_STATUS_LABELS: Record<CuaActionStatus, string> = {
@@ -574,38 +580,45 @@ export function TaskReplay({ taskId }: { taskId: string }): React.JSX.Element {
               {currentEntry.kind === "action" ? (
                 currentAction ? (
                   <>
-                    <div className="replay-frames">
-                      <ReplayFrame
-                        key={"before:" + (currentAction.beforeScreenshotId ?? "none")}
-                        taskId={taskId}
-                        screenshotId={currentAction.beforeScreenshotId}
-                        label="操作前"
-                        dimensions={
-                          currentAction.beforeScreenshotId
-                            ? (() => {
-                                const shot = maps.screenshots.get(currentAction.beforeScreenshotId);
-                                return shot ? shot.width + "×" + shot.height : undefined;
-                              })()
-                            : undefined
-                        }
-                        emptyText="未记录操作前截图"
-                      />
-                      <ReplayFrame
-                        key={"after:" + (currentAction.afterScreenshotId ?? "none")}
-                        taskId={taskId}
-                        screenshotId={currentAction.afterScreenshotId}
-                        label="操作后"
-                        dimensions={
-                          currentAction.afterScreenshotId
-                            ? (() => {
-                                const shot = maps.screenshots.get(currentAction.afterScreenshotId);
-                                return shot ? shot.width + "×" + shot.height : undefined;
-                              })()
-                            : undefined
-                        }
-                        emptyText="未记录操作后截图"
-                      />
-                    </div>
+                    {!isWorkspaceTraceActionType(currentAction.type) &&
+                    (currentAction.display?.width ?? 0) > 0 ? (
+                      <div className="replay-frames">
+                        <ReplayFrame
+                          key={"before:" + (currentAction.beforeScreenshotId ?? "none")}
+                          taskId={taskId}
+                          screenshotId={currentAction.beforeScreenshotId}
+                          label="操作前"
+                          dimensions={
+                            currentAction.beforeScreenshotId
+                              ? (() => {
+                                  const shot = maps.screenshots.get(
+                                    currentAction.beforeScreenshotId,
+                                  );
+                                  return shot ? shot.width + "×" + shot.height : undefined;
+                                })()
+                              : undefined
+                          }
+                          emptyText="未记录操作前截图"
+                        />
+                        <ReplayFrame
+                          key={"after:" + (currentAction.afterScreenshotId ?? "none")}
+                          taskId={taskId}
+                          screenshotId={currentAction.afterScreenshotId}
+                          label="操作后"
+                          dimensions={
+                            currentAction.afterScreenshotId
+                              ? (() => {
+                                  const shot = maps.screenshots.get(
+                                    currentAction.afterScreenshotId,
+                                  );
+                                  return shot ? shot.width + "×" + shot.height : undefined;
+                                })()
+                              : undefined
+                          }
+                          emptyText="未记录操作后截图"
+                        />
+                      </div>
+                    ) : null}
                     <dl className="kv replay-kv">
                       <dt>动作 ID</dt>
                       <dd>
@@ -625,11 +638,21 @@ export function TaskReplay({ taskId }: { taskId: string }): React.JSX.Element {
                       <dd>
                         {currentAction.durationMs === null ? "—" : currentAction.durationMs + " ms"}
                       </dd>
-                      <dt>来源截图</dt>
-                      <dd>{currentAction.sourceScreenshotId ?? "—"}</dd>
+                      {!isWorkspaceTraceActionType(currentAction.type) ? (
+                        <>
+                          <dt>来源截图</dt>
+                          <dd>{currentAction.sourceScreenshotId ?? "—"}</dd>
+                        </>
+                      ) : null}
                       <dt>审批</dt>
                       <dd>{currentAction.approvalId ?? "—"}</dd>
                     </dl>
+                    {isWorkspaceTraceActionType(currentAction.type) ? (
+                      <WorkspaceActionDetails
+                        action={currentAction.action}
+                        result={currentAction.result}
+                      />
+                    ) : null}
                     <div className="replay-json-grid">
                       <JsonBlock title="动作参数" value={currentAction.action} />
                       <JsonBlock title="执行结果" value={currentAction.result} />

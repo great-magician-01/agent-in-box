@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { lstat, mkdir, writeFile } from "node:fs/promises";
+import { lstat, mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Inject, Injectable, Logger, Optional } from "@nestjs/common";
 import type {
@@ -36,6 +36,7 @@ import {
 import { directoryStats } from "../storage/fs-utils";
 import { ProvisioningService } from "../provisioning/provisioning.service";
 import { SupervisorClient } from "./supervisor.client";
+import { SshTargetRuntimeService } from "../ssh/ssh-target-runtime.service";
 
 const GIB = 1024 * 1024 * 1024;
 
@@ -80,6 +81,7 @@ export class VmService {
     @Optional() private readonly tasks?: TaskService,
     @Optional() private readonly resources?: ResourceManagerService,
     @Optional() private readonly provisioning?: ProvisioningService,
+    @Optional() private readonly sshTargets?: SshTargetRuntimeService,
   ) {
     this.guestFetch = options.guestFetchImpl ?? fetch;
     this.guestTimeoutMs = options.guestTimeoutMs ?? 1000;
@@ -94,19 +96,28 @@ export class VmService {
     // Assign ordering before the supervisor list call; a start/stop issued
     // while this request is in flight receives a higher revision.
     const revisions = new Map(rows.map((row) => [row.id, this.nextRevision(row.id)]));
+    const qemuRows = rows.filter((row) => row.target_kind !== "ssh");
     let states = new Map<string, SupervisorVmState>();
     let availability: SupervisorAvailability = { available: true, message: null };
-    try {
-      states = new Map((await this.supervisorStates()).map((state) => [state.id, state]));
-    } catch (error) {
-      availability = {
-        available: false,
-        message: error instanceof Error ? error.message : String(error),
-      };
+    if (qemuRows.length > 0) {
+      try {
+        states = new Map((await this.supervisorStates()).map((state) => [state.id, state]));
+      } catch (error) {
+        availability = {
+          available: false,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
     }
 
     const runtimes = new Map<string, SupervisorVmState | null>();
     for (const row of rows) {
+      if (row.target_kind === "ssh") {
+        // SSH targets are managed by SshTargetRuntimeService, never by QEMU Supervisor.
+        await this.tasks?.reconcileVm(row.id);
+        runtimes.set(row.id, null);
+        continue;
+      }
       let runtime = states.get(row.id) ?? null;
       if (availability.available) {
         const revision = revisions.get(row.id)!;
@@ -274,7 +285,11 @@ export class VmService {
   }
 
   async get(id: string): Promise<VmInstanceView> {
-    await this.requireVm(id);
+    const vm = await this.requireVm(id);
+    if (vm.targetKind === "ssh") {
+      await this.tasks?.reconcileVm(id);
+      return this.view(id, null, await this.resourceReport());
+    }
     const revision = this.nextRevision(id);
     let runtime: SupervisorVmState | null = null;
     try {
@@ -288,22 +303,44 @@ export class VmService {
     return this.view(id, runtime, await this.resourceReport());
   }
 
-  start(id: string): Promise<VmInstanceView> {
+  async start(id: string): Promise<VmInstanceView> {
+    const vm = await this.requireVm(id);
+    if (vm.targetKind === "ssh") {
+      if (!this.sshTargets) throw new PersistenceError("unavailable", "SSH 目标运行服务未配置");
+      await this.sshTargets.start(id);
+      return this.view(id, null, await this.resourceReport());
+    }
     return this.action(id, () => this.supervisor.start(id));
   }
 
-  stop(id: string, mode: "graceful" | "force" = "graceful"): Promise<VmInstanceView> {
+  async stop(id: string, mode: "graceful" | "force" = "graceful"): Promise<VmInstanceView> {
     if (mode !== "graceful" && mode !== "force") {
       throw new PersistenceError("validation_failed", "停止模式必须是 graceful 或 force");
+    }
+    const vm = await this.requireVm(id);
+    if (vm.targetKind === "ssh") {
+      if (!this.sshTargets) throw new PersistenceError("unavailable", "SSH 目标运行服务未配置");
+      // Disconnect managed SSH tunnels and stop the remote worker runtime; NEVER powers off remote OS.
+      await this.sshTargets.disconnect(id, { stopRemoteWorker: true, markDesired: true });
+      return this.view(id, null, await this.resourceReport());
     }
     return this.action(id, () => this.supervisor.stop(id, mode));
   }
 
-  suspend(id: string): Promise<VmInstanceView> {
+  async suspend(id: string): Promise<VmInstanceView> {
+    const vm = await this.requireVm(id);
+    if (vm.targetKind === "ssh") {
+      throw new PersistenceError(
+        "validation_failed",
+        "SSH 远程主机不支持休眠操作；如需暂停任务请使用断开连接",
+      );
+    }
     return this.action(id, () => this.supervisor.suspend(id));
   }
 
-  resume(id: string): Promise<VmInstanceView> {
+  async resume(id: string): Promise<VmInstanceView> {
+    const vm = await this.requireVm(id);
+    if (vm.targetKind === "ssh") return this.start(id);
     return this.action(id, () => this.supervisor.resume(id));
   }
 
@@ -363,32 +400,28 @@ export class VmService {
     if (activeLease) {
       throw new PersistenceError("conflict", "VM 仍有活动 Execution Lease，不能删除");
     }
+    if (vm.targetKind === "ssh") {
+      if (vm.powerState !== "stopped" && vm.powerState !== "error") {
+        throw new PersistenceError("conflict", "移除 SSH 目标前请先断开连接（stopped）");
+      }
+      if (this.sshTargets) {
+        await this.sshTargets
+          .disconnect(id, { stopRemoteWorker: false, markDesired: true })
+          .catch(() => undefined);
+      }
+      await this.deleteVmDatabaseRecord(id, vm.name, nowIso());
+      const localRoot = path.resolve(vm.storageRoot);
+      const vmsRoot = path.resolve(this.database.layout.vms) + path.sep;
+      if (localRoot.startsWith(vmsRoot)) {
+        await rm(localRoot, { recursive: true, force: true }).catch(() => undefined);
+      }
+      return { deleted: true, vmId: id };
+    }
     const runtime = await this.supervisor.get(id);
     if (runtime.powerState !== "stopped") {
       throw new PersistenceError("conflict", "删除 VM 前必须完全停止（stopped）VM");
     }
-    const now = nowIso();
-    // Delete the database rows first. Foreign-key restrictions make this the
-    // authoritative dependency check, so a concurrent bind/task rolls the
-    // transaction back while the supervisor directory is still intact. Only
-    // after the commit do we remove the disk; a cleanup failure leaves an
-    // orphan directory instead of a live row pointing at a missing disk.
-    await this.db.transaction().execute(async (trx) => {
-      await trx.deleteFrom("vm_snapshots").where("vm_id", "=", id).execute();
-      await trx.deleteFrom("vm_instances").where("id", "=", id).execute();
-      await trx
-        .insertInto("outbox")
-        .values({
-          topic: "vm.deleted",
-          payload_json: JSON.stringify({ vmId: id, name: vm.name }),
-          created_at: now,
-          published_at: null,
-          attempts: 0,
-          last_error: null,
-        })
-        .execute();
-      notifyOutboxAppended();
-    });
+    await this.deleteVmDatabaseRecord(id, vm.name, nowIso());
     await this.supervisor.delete(id).catch((error: unknown) => {
       this.logger.warn(
         `VM ${id} 的数据库记录已删除，但 Supervisor 目录清理失败：${
@@ -399,8 +432,35 @@ export class VmService {
     return { deleted: true, vmId: id };
   }
 
+  private async deleteVmDatabaseRecord(id: string, name: string, now: string): Promise<void> {
+    // Delete the database rows first. Foreign-key restrictions make this the
+    // authoritative dependency check; Supervisor/remote cleanup runs after commit.
+    await this.db.transaction().execute(async (trx) => {
+      await trx.deleteFrom("vm_snapshots").where("vm_id", "=", id).execute();
+      await trx.deleteFrom("vm_instances").where("id", "=", id).execute();
+      await trx
+        .insertInto("outbox")
+        .values({
+          topic: "vm.deleted",
+          payload_json: JSON.stringify({ vmId: id, name }),
+          created_at: now,
+          published_at: null,
+          attempts: 0,
+          last_error: null,
+        })
+        .execute();
+      notifyOutboxAppended();
+    });
+  }
+
   async console(id: string): Promise<VmConsole> {
     const vm = await this.requireVm(id);
+    if (vm.targetKind === "ssh") {
+      throw new PersistenceError(
+        "validation_failed",
+        "SSH 远程主机没有图形桌面控制台，请使用交互式 SSH 终端接口",
+      );
+    }
     const revision = this.nextRevision(id);
     const runtime = await this.withGuestHealth(await this.supervisor.get(id));
     await this.persistState(id, runtime.powerState, runtime.guestHealth, runtime, null, revision);
@@ -671,21 +731,40 @@ export class VmService {
       projects: boundProjects,
       warning:
         boundProjects.length > 1
-          ? `共享 VM：${boundProjects.map((project) => project.name).join("、")} 共用桌面、软件和系统状态；整机快照与系统级变更会影响全部绑定项目。`
+          ? vm.targetKind === "ssh"
+            ? `共享远程主机：${boundProjects.map((project) => project.name).join("、")} 共用同一 SSH 账户环境，远程命令与文件修改会相互影响；同一目标的任务串行执行。`
+            : `共享 VM：${boundProjects.map((project) => project.name).join("、")} 共用桌面、软件和系统状态；整机快照与系统级变更会影响全部绑定项目。`
           : null,
     };
-    const scheduling = this.schedulingView({
-      vm,
-      report,
-      queue,
-      allTaskTimes: allTaskTimes.map((row) => row.updated_at),
-      activeWorkers,
-      leaseExpiresAt: lease?.expires_at ?? null,
-    });
+    const scheduling: VmSchedulingView =
+      vm.targetKind === "ssh"
+        ? {
+            ...this.schedulingView({
+              vm,
+              report,
+              queue,
+              allTaskTimes: allTaskTimes.map((row) => row.updated_at),
+              activeWorkers,
+              leaseExpiresAt: lease?.expires_at ?? null,
+            }),
+            idleSuspendEnabled: false,
+            idleSuspendEligibleAt: null,
+            idleSuspendBlockers: [],
+            warnings: [],
+          }
+        : this.schedulingView({
+            vm,
+            report,
+            queue,
+            allTaskTimes: allTaskTimes.map((row) => row.updated_at),
+            activeWorkers,
+            leaseExpiresAt: lease?.expires_at ?? null,
+          });
     const current = taskRows[0];
     return {
       vm,
-      runtime,
+      runtime: vm.targetKind === "ssh" ? null : runtime,
+      ssh: vm.targetKind === "ssh" && this.sshTargets ? await this.sshTargets.getInfo(id) : null,
       diskUsageBytes: usage.bytes,
       boundProjects,
       currentTask: current
@@ -718,7 +797,21 @@ export class VmService {
     ).length;
     let canAutoStart = false;
     let blockedReason: string | null = null;
-    if (report && report.autoStartPolicy === "when_needed" && startable && waitingCount > 0) {
+    if (input.vm.targetKind === "ssh") {
+      if (
+        report &&
+        report.autoStartPolicy === "when_needed" &&
+        power !== "running" &&
+        waitingCount > 0
+      ) {
+        canAutoStart = true;
+      }
+    } else if (
+      report &&
+      report.autoStartPolicy === "when_needed" &&
+      startable &&
+      waitingCount > 0
+    ) {
       const decision = autoStartDecision({
         requiredBytes: input.vm.memoryBytes,
         allocatedBytes: report.allocatedMemoryBytes,

@@ -409,6 +409,7 @@ export class StorageService {
       const rows = await this.database.db
         .selectFrom("vm_instances")
         .select(["id", "name", "power_state"])
+        .where("target_kind", "=", "vm")
         .where("power_state", "!=", "stopped")
         .execute();
       active = rows.map((row) => ({ id: row.id, name: row.name }));

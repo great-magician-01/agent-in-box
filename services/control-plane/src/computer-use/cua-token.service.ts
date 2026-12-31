@@ -20,6 +20,7 @@ export interface CuaTokenContext {
   taskId: string | null;
   executionAttempt: number | null;
   expiresAt: string;
+  audience?: "cua" | "workspace";
 }
 
 @Injectable()
@@ -47,7 +48,9 @@ export class CuaTokenService implements OnModuleInit {
     sessionId: string;
     taskId?: string | null;
     executionAttempt?: number | null;
+    audience?: "cua" | "workspace";
   }): Promise<{ token: string; context: CuaTokenContext }> {
+    const audience = input.audience ?? "cua";
     const token = randomBytes(32).toString("base64url");
     const id = randomUUID();
     const now = this.now();
@@ -57,6 +60,7 @@ export class CuaTokenService implements OnModuleInit {
       .values({
         id,
         token_hash: hash(token),
+        audience,
         worker_id: input.workerId,
         vm_id: input.vmId,
         session_id: input.sessionId,
@@ -79,18 +83,27 @@ export class CuaTokenService implements OnModuleInit {
         taskId: input.taskId ?? null,
         executionAttempt: input.executionAttempt ?? null,
         expiresAt,
+        audience,
       },
     };
   }
 
-  async authenticate(token: string): Promise<CuaTokenContext> {
+  async authenticate(
+    token: string,
+    expectedAudience: "cua" | "workspace" = "cua",
+  ): Promise<CuaTokenContext> {
     if (!token || token.length > 256) throw unauthorized();
     const row = await this.db
       .selectFrom("cua_tokens")
       .selectAll()
       .where("token_hash", "=", hash(token))
       .executeTakeFirst();
-    if (!row || row.revoked_at || new Date(row.expires_at).getTime() <= this.now().getTime()) {
+    if (
+      !row ||
+      row.revoked_at ||
+      new Date(row.expires_at).getTime() <= this.now().getTime() ||
+      (row.audience ?? "cua") !== expectedAudience
+    ) {
       throw unauthorized();
     }
     const now = this.now().toISOString();
@@ -195,6 +208,7 @@ function context(row: Selectable<CuaTokensTable>): CuaTokenContext {
     taskId: row.task_id,
     executionAttempt: row.execution_attempt,
     expiresAt: row.expires_at,
+    audience: (row.audience ?? "cua") === "workspace" ? "workspace" : "cua",
   };
 }
 

@@ -4,9 +4,10 @@ import { SettingsModule } from "../settings/settings.module";
 import { SupervisorModule } from "../vms/supervisor.module";
 import { ResourceController } from "./resource.controller";
 import { ResourceManagerService } from "./resource-manager.service";
+import { SshCoreModule } from "../ssh/ssh-core.module";
 
 @Module({
-  imports: [PersistenceModule, SettingsModule, SupervisorModule],
+  imports: [PersistenceModule, SettingsModule, SupervisorModule, SshCoreModule],
   controllers: [ResourceController],
   providers: [ResourceManagerService],
   exports: [ResourceManagerService],

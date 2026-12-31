@@ -205,3 +205,4 @@ export function guestPathEqualsOrWithin(candidate: string, root: string): boolea
 }
 
 export * from "./schedule";
+export * from "./ssh";

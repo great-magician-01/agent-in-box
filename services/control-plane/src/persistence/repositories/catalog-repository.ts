@@ -182,6 +182,7 @@ export class CatalogRepository {
     const record: VmInstanceRecord = {
       id: randomUUID(),
       name: input.name,
+      targetKind: "vm",
       imageId: input.imageId,
       osFamily: input.osFamily,
       cpuCount: input.cpuCount,

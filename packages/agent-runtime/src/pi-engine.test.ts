@@ -225,4 +225,131 @@ describe("PiWorkerEngine", () => {
       /checksum or size does not match/,
     );
   });
+
+  it("loads the workspace extension, broker env and child args only for workspaceBroker sessions", async () => {
+    await engine.dispose();
+    const baseEnv = { ...process.env };
+    delete baseEnv.AGENT_IN_BOX_WORKSPACE_URL;
+    delete baseEnv.AGENT_IN_BOX_WORKSPACE_TOKEN;
+    delete baseEnv.AGENT_IN_BOX_WORKSPACE_ALLOW_IMAGES;
+    const workspaceExtensionPath = "/guest/workspace-extension.js";
+    const makeEngine = () =>
+      new PiWorkerEngine({
+        sessionRoot: root,
+        piBinary: process.execPath,
+        argsPrefix: [fakePi],
+        subagentExtensionPath: "/guest/subagent-extension.js",
+        workspaceExtensionPath,
+        env: { ...baseEnv, FAKE_PI_ARGS_LOG: argsLog, FAKE_PI_ENV_LOG: envLog },
+      });
+
+    const remoteEngine = makeEngine();
+    const remoteToken = "workspace-broker-secret-token-123";
+    const spec = {
+      workerId: "worker-remote",
+      projectId: "project-remote",
+      vmId: "remote-host-1",
+      workspacePath: root,
+      engineType: "pi-rpc",
+      systemPrompt: "Work on the remote host",
+      capabilities: ["remote_workspace" as const],
+      workspaceBroker: { baseUrl: "http://127.0.0.1:17612", token: remoteToken },
+      modelBroker: {
+        baseUrl: "http://127.0.0.1:17613",
+        token: "model-token",
+        provider: "mock",
+        model: "mock-vision",
+        api: "openai-completions" as const,
+        input: ["text", "image"] as const,
+      },
+    };
+    await remoteEngine.startSession(spec);
+
+    const remoteArgs = JSON.parse(await readFile(argsLog, "utf8")) as string[];
+    expect(remoteArgs).toContain("--no-builtin-tools");
+    const extFlags = remoteArgs.flatMap((value, index) =>
+      value === "--extension" && remoteArgs[index + 1] ? [remoteArgs[index + 1]!] : [],
+    );
+    expect(extFlags.filter((p) => p === workspaceExtensionPath)).toHaveLength(1);
+    expect(extFlags).toContain("/guest/subagent-extension.js");
+
+    const envRecord = JSON.parse(await readFile(envLog, "utf8")) as Record<string, unknown>;
+    expect(envRecord.workspaceUrl).toBe("http://127.0.0.1:17612");
+    expect(envRecord.workspaceToken).toBe(remoteToken);
+    expect(envRecord.workspaceAllowImages).toBe("1");
+    const childArgs = JSON.parse(String(envRecord.subagentChildArgs)) as string[];
+    expect(childArgs).toContain("--no-builtin-tools");
+    expect(childArgs).toContain(workspaceExtensionPath);
+
+    const manifestRaw = await readFile(path.join(root, "worker-remote", "session.json"), "utf8");
+    expect(manifestRaw).not.toContain(remoteToken);
+    expect(manifestRaw).not.toContain("workspaceBroker");
+    const archived = await remoteEngine.archive("fake-session");
+    const archiveManifestRaw = await readFile(`${archived.archiveRef}.manifest.json`, "utf8");
+    expect(archiveManifestRaw).not.toContain(remoteToken);
+    expect(archiveManifestRaw).not.toContain("workspaceBroker");
+    await remoteEngine.dispose();
+
+    // Text-only model input disables image reads; no workspaceBroker omits everything.
+    const textEngine = new PiWorkerEngine({
+      sessionRoot: root,
+      piBinary: process.execPath,
+      argsPrefix: [fakePi],
+      subagentExtensionPath: "/guest/subagent-extension.js",
+      workspaceExtensionPath,
+      env: { ...baseEnv, FAKE_PI_ARGS_LOG: argsLog, FAKE_PI_ENV_LOG: envLog },
+    });
+    await textEngine.startSession({
+      ...spec,
+      workerId: "worker-text",
+      modelBroker: { ...spec.modelBroker, input: ["text"] },
+    });
+    const textEnv = JSON.parse(await readFile(envLog, "utf8")) as Record<string, unknown>;
+    expect(textEnv.workspaceAllowImages).toBe("0");
+    await textEngine.dispose();
+
+    const localEngine = makeEngine();
+    await localEngine.startSession({
+      workerId: "worker-local",
+      projectId: "project-1",
+      vmId: "vm-1",
+      workspacePath: root,
+      engineType: "pi-rpc",
+      systemPrompt: "",
+      capabilities: ["shell", "filesystem"],
+    });
+    const localArgs = JSON.parse(await readFile(argsLog, "utf8")) as string[];
+    expect(localArgs).not.toContain(workspaceExtensionPath);
+    expect(localArgs).not.toContain("--no-builtin-tools");
+    const localEnv = JSON.parse(await readFile(envLog, "utf8")) as Record<string, unknown>;
+    expect(localEnv.workspaceUrl).toBe("");
+    expect(localEnv.workspaceToken).toBe("");
+    expect(localEnv.workspaceAllowImages).toBe("");
+    expect(localEnv.hasWorkspaceEnv).toBe(false);
+    const localChildArgs = JSON.parse(String(localEnv.subagentChildArgs)) as string[];
+    expect(localChildArgs).not.toContain(workspaceExtensionPath);
+    expect(localChildArgs).not.toContain("--no-builtin-tools");
+    await localEngine.dispose();
+  });
+
+  it("omits workspace extension when workspaceExtensionPath option is not configured", async () => {
+    const session = await engine.startSession({
+      workerId: "worker-no-ws-path",
+      projectId: "project-1",
+      vmId: "vm-1",
+      workspacePath: root,
+      engineType: "pi-rpc",
+      systemPrompt: "",
+      capabilities: ["remote_workspace"],
+      workspaceBroker: { baseUrl: "http://127.0.0.1:18080", token: "tok-abc" },
+    });
+    const startArgs = JSON.parse(await readFile(argsLog, "utf8")) as string[];
+    expect(startArgs).toContain("--no-builtin-tools");
+    expect(startArgs).not.toContain("workspace-extension.js");
+    const envRecord = JSON.parse(await readFile(envLog, "utf8")) as Record<string, unknown>;
+    expect(envRecord.workspaceUrl).toBe("http://127.0.0.1:18080");
+    expect(envRecord.workspaceToken).toBe("tok-abc");
+    expect(envRecord.workspaceAllowImages).toBe("0");
+    await engine.close(session.sessionId);
+  });
 });

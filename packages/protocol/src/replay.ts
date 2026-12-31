@@ -1,7 +1,7 @@
 // Read-only task replay timeline and offline export evidence.
 import type { Id, IsoTimestamp } from "./common";
 import type {
-  ComputerActionType,
+  TraceActionType,
   CuaActionRecord,
   CuaActionStatus,
   CuaApprovalRecord,
@@ -34,7 +34,7 @@ export interface ReplayScreenshotEntry extends ReplayTimelineBase {
 export interface ReplayActionEntry extends ReplayTimelineBase {
   kind: "action";
   actionId: Id;
-  actionType: ComputerActionType;
+  actionType: TraceActionType;
   status: CuaActionStatus;
   sourceScreenshotId: Id | null;
   beforeScreenshotId: Id | null;
@@ -46,7 +46,7 @@ export interface ReplayApprovalEntry extends ReplayTimelineBase {
   kind: "approval";
   approvalId: Id;
   actionId: Id;
-  actionType: ComputerActionType;
+  actionType: TraceActionType;
   status: CuaApprovalStatus;
 }
 

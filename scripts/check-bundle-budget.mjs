@@ -17,6 +17,9 @@ const CHUNK_BUDGETS = {
   "index.css": 225_000,
   "Dashboard.js": 235_000,
   "VmConsole.js": 340_000,
+  // Lazy xterm.js + FitAddon chunk measured at ~292.5 kB raw; ~19.7% headroom.
+  // Loaded only when a user explicitly opens an interactive SSH terminal.
+  "SshTerminal.js": 350_000,
   "MarkdownRenderer.js": 195_000,
   "VmManager.js": 75_000,
   "BotManager.js": 36_000,
@@ -26,7 +29,9 @@ const CHUNK_BUDGETS = {
 /** Every chunk without its own budget, including new ones, stays under this. */
 const DEFAULT_CHUNK_BUDGET = 80_000;
 
-const TOTAL_BUDGET = 1_500_000;
+// Raised from 1.50 MB for the lazy-loaded xterm terminal chunk (~292.5 kB) and
+// lazy SSH settings/dialog chunks; measured total is ~1.79 MB (~15% headroom).
+const TOTAL_BUDGET = 2_060_000;
 
 function chunkName(file) {
   const match = /^(.*)-[A-Za-z0-9_-]{8}\.(js|css)$/.exec(file);

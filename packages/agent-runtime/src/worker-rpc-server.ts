@@ -80,6 +80,7 @@ const CAPABILITIES = new Set<WorkerCapability>([
   "computer_use",
   "browser",
   "read_only",
+  "remote_workspace",
 ]);
 
 /** Authenticated in-guest RPC service. It never exposes the host Supervisor or Provider key. */
@@ -151,6 +152,7 @@ export class WorkerRpcServer {
         sessionVersion: this.options.sessionVersion ?? PI_SESSION_FORMAT_VERSION,
         requestedProtocolVersion: requested,
         compatible,
+        features: ["workspace_broker"],
         ...(compatible
           ? {}
           : { compatibilityError: "Worker RPC protocol version is incompatible" }),
@@ -602,6 +604,11 @@ function validateSpec(value: unknown): WorkerSessionSpec {
       throw new RpcHttpError(400, "bad_request", "computerUse is invalid", false);
     }
   }
+  if (spec.workspaceBroker !== undefined) {
+    if (!isValidWorkspaceBroker(spec.workspaceBroker)) {
+      throw new RpcHttpError(400, "bad_request", "workspaceBroker is invalid", false);
+    }
+  }
   if (spec.pluginDevelopment !== undefined) {
     const development = spec.pluginDevelopment as Record<string, unknown>;
     if (
@@ -627,6 +634,31 @@ function validateSpec(value: unknown): WorkerSessionSpec {
     throw new RpcHttpError(400, "bad_request", "pluginPackages must be a bounded array", false);
   }
   return spec as unknown as WorkerSessionSpec;
+}
+
+function isValidWorkspaceBroker(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const broker = value as Record<string, unknown>;
+  if (
+    typeof broker.baseUrl !== "string" ||
+    typeof broker.token !== "string" ||
+    broker.token.length === 0 ||
+    broker.token.length > 4096
+  ) {
+    return false;
+  }
+  try {
+    const url = new URL(broker.baseUrl);
+    const hostname = url.hostname.replace(/^\[|\]$/g, "");
+    return (
+      url.protocol === "http:" &&
+      ["127.0.0.1", "localhost", "::1"].includes(hostname) &&
+      !url.username &&
+      !url.password
+    );
+  } catch {
+    return false;
+  }
 }
 
 function validateTurn(value: unknown): WorkerTurnContext | undefined {

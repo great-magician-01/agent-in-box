@@ -1,8 +1,10 @@
 import { Check, Clock, X } from "lucide-react";
+import { isWorkspaceTraceActionType } from "@agent-in-box/protocol";
 import type { TaskTraceView } from "@agent-in-box/protocol";
 import { formatDate } from "../format";
 import { pillClass } from "../statusTone";
 import { EmptyState, LoadingState } from "../ui";
+import { WorkspaceActionDetails } from "./WorkspaceActionDetails";
 import {
   ACTION_STATUS_LABELS,
   ACTION_TYPE_LABELS,
@@ -97,11 +99,17 @@ export function TraceTab({
                     )}
                   </span>
                   <div className="t-body">
-                    <strong>{ACTION_TYPE_LABELS[action.type]}</strong>
+                    <strong>{ACTION_TYPE_LABELS[action.type] ?? action.type}</strong>
                     <span>
                       {ACTION_STATUS_LABELS[action.status]}
                       {action.errorMessage ? " · " + action.errorMessage : ""}
+                      {isWorkspaceTraceActionType(action.type) && action.durationMs !== null
+                        ? ` · ${action.durationMs} ms`
+                        : ""}
                     </span>
+                    {isWorkspaceTraceActionType(action.type) ? (
+                      <WorkspaceActionDetails action={action.action} result={action.result} />
+                    ) : null}
                   </div>
                   <span className="t-time">{formatFeedTime(action.createdAt)}</span>
                 </li>
@@ -120,8 +128,11 @@ export function TraceTab({
             {trace.approvals.map((approval) => (
               <li key={approval.id}>
                 <div>
-                  <strong>{ACTION_TYPE_LABELS[approval.actionType]}</strong>
+                  <strong>{ACTION_TYPE_LABELS[approval.actionType] ?? approval.actionType}</strong>
                   <span className="muted small">{approval.contextSummary}</span>
+                  {isWorkspaceTraceActionType(approval.actionType) ? (
+                    <WorkspaceActionDetails action={approval.action} />
+                  ) : null}
                   <span className="xs muted">{formatDate(approval.requestedAt)}</span>
                 </div>
                 <span className={pillClass(APPROVAL_TONES[approval.status])}>

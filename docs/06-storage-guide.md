@@ -17,6 +17,7 @@
   artifacts/       任务产物；回传文件位于 tasks/<task-id>/<sha256>/<原始文件名>，下载暂存于 .staging/（失败/取消自动清理）
   archives/        Worker 归档引用（JSONL 等）
   inbox/           文件投递上传内容；未结束任务的附件保留用于执行，失败的阻塞/终态任务可释放配额；字节删除失败会持续重试
+  remote-downloads/ SSH 远程目标 pull_file 下载与审计文件（<taskId>/<transferId>-<文件名>）
   backups/         数据库迁移前备份（pre-migration-*.sqlite）
   tools/qemu/      应用托管的 QEMU 工具链（按版本目录）
   agent-in-box.sqlite
@@ -30,6 +31,15 @@
 - macOS：`~/Library/Application Support/AgentInBox/app-config.json`
 
 `AGENT_IN_BOX_CONFIG_DIR` 可覆盖配置目录；`AGENT_IN_BOX_DATA_ROOT` 可强制锁定数据根。环境变量锁定时，首次向导和存储迁移不能修改路径。
+
+### SSH 凭据主密钥与远端状态位置
+
+- `ssh-credentials.key`：SSH 连接档案密码/私钥/口令的 AES-256-GCM 主密钥文件，默认位于 **OS 配置目录**（`%APPDATA%\AgentInBox\ssh-credentials.key` 或 `~/.config/agent-in-box/ssh-credentials.key`），**不在数据根内**。可用 `AGENT_IN_BOX_SSH_MASTER_KEY_FILE` 覆盖路径。
+  - 权限：POSIX 下必须是非符号链接普通文件且权限为 `0600`（任何 group/other 权限位都会被拒绝读取）；首次使用以排他原子方式生成 32 字节随机密钥。
+  - **备份与迁移的关键边界**：SQLite 迁移前备份（`backups/pre-migration-*.sqlite`）、Electron 更新备份、以及仅复制数据根的目录备份都**不包含** `ssh-credentials.key`。如果把数据根迁移/恢复到另一台机器而没带原主密钥，数据库里的 SSH 凭据密文将无法解密（报错后需在档案页重新输入密码/私钥；主机密钥指纹记录、任务、Trace 不受影响）。请像保管密钥库一样单独备份该文件，并确保恢复后权限仍为 `0600`。
+  - 同一台机器上迁移数据根（`app-config.json` 改路径）不影响 `ssh-credentials.key`，因为两者同在配置目录、不随数据根移动。
+- SSH 目标的本地 `vms/<targetId>/` 目录**不包含 qcow2 覆盖盘或快照**，只保存 `0700` 权限保护的本地 Worker RPC token 副本等小型状态；删除 SSH 目标只清理本地该目录，**绝不删除远端机器上的文件**。
+- 远端机器上的运行时与状态默认位于远端 `<登录HOME>/.agent-in-box/`（或目标配置的 `remoteRuntimeRoot`）：`bundles/<bundleSha256>/` 存放按哈希隔离的运行时包，`sessions/` 存放远端 Pi 会话，`logs/` 存放本地滚动的 Supervisor/Worker 日志（0600，单文件 10 MiB 滚动 `.1`/`.2`），`supervisor.json`、`status.json`、`rpc-token` 均为 `0600`。这些文件由远端 Supervisor 管理，不会自动同步回宿主，也不会因“停止目标”或“删除目标”被远端删除；如需彻底清理远端，请人工 SSH 上去删除对应目录（删除前自行核对路径）。
 
 ## 2. 选择数据根
 
@@ -81,6 +91,7 @@
 - 整机快照影响所有绑定项目；恢复前会列出受影响项目、活动任务和 Lease，并要求确认。
 - 恢复整机快照要求 VM `stopped`、无活动任务和 Lease。
 - 项目备份只备份绑定项目的 Guest 工作目录（tar.gz + SHA-256），与整机快照独立。
+- SSH 远程目标不支持整机快照，也不支持上述基于 Guest Agent 的项目目录备份/恢复；在界面中隐藏对应入口，直接调用接口也会返回明确的不支持错误。SSH 目标的文件级保护依赖 Git、远端快照或你自己的备份机制。
 - Guest 工作目录支持 Linux POSIX 路径和 Windows 盘符绝对路径（参考镜像默认使用 `C:\Users\aib\AgentInBox\workspace`）；路径类型必须与 VM OS 匹配，Windows 盘符根目录、UNC、NTFS 数据流和 `..` 会被拒绝。
 - 恢复项目备份遇到共享目录、绑定变化、VM 停止或活动任务时会阻止；多 VM 绑定恢复不是跨 VM 原子操作。
 - 项目备份拒绝符号链接、特殊文件和路径逃逸。

@@ -26,6 +26,7 @@ import { BootstrapModule } from "./bootstrap/bootstrap.module";
 import { PluginModule } from "./plugins/plugin.module";
 import { TaskRuleModule } from "./rules/task-rule.module";
 import { ReplayModule } from "./replay/replay.module";
+import { SshModule } from "./ssh/ssh.module";
 
 @Module({
   imports: [
@@ -53,6 +54,7 @@ import { ReplayModule } from "./replay/replay.module";
     PluginModule,
     TaskRuleModule,
     ReplayModule,
+    SshModule,
   ],
   controllers: [HealthController, RuntimeController, ShutdownController],
 })

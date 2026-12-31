@@ -14,6 +14,10 @@ allowBuilds:
   better-sqlite3: true
   protobufjs: false
   electron-winstaller: false
+  # ssh2 falls back to pure-JS crypto when optional native addons are skipped;
+  # avoiding .node builds keeps Electron and cross-platform deploys portable.
+  cpu-features: false
+  ssh2: false
 minimumReleaseAgeExclude:
   - "@nestjs/common@12.4.2"
   - "@nestjs/core@12.4.2"

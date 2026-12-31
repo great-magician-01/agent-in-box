@@ -20,10 +20,14 @@ export async function startExecution(
     vmId: string;
     executionAttempt: number;
   },
+  options: { maxDurationMs?: number; requiresObservation?: boolean } = {},
 ): Promise<TaskExecutionStateView> {
   const policy = await deps.policies.effectiveForTask(input.taskId);
   const startedAt = deps.now();
-  const deadlineAt = new Date(startedAt.getTime() + policy.maxDurationMs);
+  const deadlineAt = new Date(
+    startedAt.getTime() + (options.maxDurationMs ?? policy.maxDurationMs),
+  );
+  const requiresObservation = options.requiresObservation === false ? 0 : 1;
   await deps.db.transaction().execute(async (trx) => {
     // Re-read the task generation inside the write transaction. The earlier
     // policy lookup may have awaited long enough for a retry to advance the
@@ -74,7 +78,7 @@ export async function startExecution(
         no_progress_streak: 0,
         duplicate_streak: 0,
         completion_attempts: 0,
-        requires_observation: 1,
+        requires_observation: requiresObservation,
         last_action_signature: null,
         last_action_at: null,
         ended_at: null,
@@ -92,7 +96,7 @@ export async function startExecution(
           no_progress_streak: 0,
           duplicate_streak: 0,
           completion_attempts: 0,
-          requires_observation: 1,
+          requires_observation: requiresObservation,
           last_action_signature: null,
           last_action_at: null,
           ended_at: null,
@@ -286,9 +290,10 @@ export async function requireBinding(
   deps: CuaExecutionDeps,
   token: CuaTokenContext,
   statuses: TaskRecord["status"][],
+  label = "Computer Use",
 ): Promise<TaskBinding> {
   if (!token.taskId || token.executionAttempt === null) {
-    throw new PersistenceError("conflict", "Computer Use 令牌尚未绑定到运行中的任务执行代际");
+    throw new PersistenceError("conflict", `${label} 令牌尚未绑定到运行中的任务执行代际`);
   }
   const storedToken = await deps.db
     .selectFrom("cua_tokens")
@@ -302,15 +307,15 @@ export async function requireBinding(
     storedToken.execution_attempt !== token.executionAttempt ||
     new Date(storedToken.expires_at).getTime() <= deps.now().getTime()
   ) {
-    throw new PersistenceError("unauthorized", "Computer Use 令牌已撤销、过期或代际不匹配");
+    throw new PersistenceError("unauthorized", `${label} 令牌已撤销、过期或代际不匹配`);
   }
   const task = await deps.tasks.get(token.taskId);
   if (!task) throw new PersistenceError("not_found", "任务不存在");
   if (task.attemptCount !== token.executionAttempt) {
-    throw new PersistenceError("conflict", "任务执行代际已变化，旧 Computer Use 令牌无效");
+    throw new PersistenceError("conflict", `任务执行代际已变化，旧${label}令牌无效`);
   }
   if (!statuses.includes(task.status)) {
-    throw new PersistenceError("conflict", `任务状态 ${task.status} 不允许 Computer Use 动作`);
+    throw new PersistenceError("conflict", `任务状态 ${task.status} 不允许${label}动作`);
   }
   const worker = await deps.db
     .selectFrom("workers")
@@ -335,7 +340,7 @@ export async function requireBinding(
     .executeTakeFirst();
   if (!vm) throw new PersistenceError("not_found", "VM 不存在");
   if (vm.power_state !== "running") {
-    throw new PersistenceError("conflict", "目标 VM 未运行；不会重放旧桌面动作");
+    throw new PersistenceError("conflict", `目标 VM 未运行；不会重放旧${label}动作`);
   }
   const current = await execution(deps, task.id);
   if (!current || current.endedAt || current.executionAttempt !== token.executionAttempt) {

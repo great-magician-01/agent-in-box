@@ -18,7 +18,7 @@ import type {
 import { Archive, ArrowDown, Bot, MessageSquare, Send, Square } from "lucide-react";
 import { api } from "./api";
 import { errorMessage } from "./errorMessage";
-import { formatDate, VM_POWER_STATE_LABELS } from "./format";
+import { formatDate, executionTargetStatusLabel } from "./format";
 import { MarkdownContent } from "./MarkdownContent";
 import { Select } from "./Select";
 import { useConversationScroll } from "./useConversationScroll";
@@ -276,6 +276,8 @@ export function WorkerPanel({
     : null;
   const selectedBinding = project.bindings.find((item) => item.vm.id === selectedVmId) ?? null;
   const selectedVmRunning = selectedBinding?.vm.powerState === "running";
+  const selectedVmIsSsh = selectedBinding?.vm.targetKind === "ssh";
+  const selectedVmCanStart = Boolean(selectedBinding && (selectedVmRunning || selectedVmIsSsh));
   const panelLoadError = workersError ?? configError;
 
   useEffect(() => {
@@ -521,7 +523,9 @@ export function WorkerPanel({
                   : "这个会话还没有 Worker"}
               </strong>
               <p>启动 Worker 后即可在这个会话里发送任务。</p>
-              {!selectedVmRunning ? (
+              {selectedVmIsSsh && !selectedVmRunning ? (
+                <p className="muted small">SSH 主机 · 未连接（启动时自动连接）</p>
+              ) : !selectedVmCanStart ? (
                 <p className="muted small">
                   {selectedBinding
                     ? "当前所选虚拟机未运行，请先启动虚拟机后再启动 Worker。"
@@ -537,12 +541,12 @@ export function WorkerPanel({
             <button
               type="button"
               className="secondary sm"
-              disabled={busy || !selectedVmId || !selectedVmRunning}
+              disabled={busy || !selectedVmId || !selectedVmCanStart}
               onClick={() => {
                 if (missingConversationId) void startWorkerForConversation(missingConversationId);
               }}
             >
-              启动 Worker
+              {selectedVmIsSsh && !selectedVmRunning ? "连接并启动 Worker" : "启动 Worker"}
             </button>
           </div>
         ) : null}
@@ -563,17 +567,22 @@ export function WorkerPanel({
 
         <div className="worker-create">
           <label className="field">
-            <span>绑定虚拟机</span>
+            <span>执行目标</span>
             <Select
               value={selectedVmId}
               onChange={(event) => setSelectedVmId(event.target.value)}
               disabled={busy || project.bindings.length === 0}
             >
-              {project.bindings.length === 0 ? <option value="">暂无绑定虚拟机</option> : null}
+              {project.bindings.length === 0 ? <option value="">暂无绑定执行目标</option> : null}
               {project.bindings.map((binding) => (
                 <option key={binding.vm.id} value={binding.vm.id}>
-                  {binding.vm.name} · {VM_POWER_STATE_LABELS[binding.vm.powerState]}
-                  {binding.vm.powerState !== "running" ? "（需先启动）" : ""}
+                  {binding.vm.targetKind === "ssh"
+                    ? `${binding.vm.name} · SSH 主机 · ${
+                        binding.vm.powerState === "running" ? "已连接" : "未连接（启动时自动连接）"
+                      }`
+                    : `${binding.vm.name} · ${executionTargetStatusLabel(binding.vm)}${
+                        binding.vm.powerState !== "running" ? "（需先启动）" : ""
+                      }`}
                 </option>
               ))}
             </Select>
@@ -618,7 +627,7 @@ export function WorkerPanel({
               disabled={busy || !selectedVmId}
               onClick={() => void createWorker()}
             >
-              启动 Worker
+              {selectedVmIsSsh && !selectedVmRunning ? "连接并启动 Worker" : "启动 Worker"}
             </button>
           </div>
         </div>
@@ -650,6 +659,10 @@ export function WorkerPanel({
                 >
                   <span className="worker-card-head">
                     <strong>Worker {index + 1}</strong>
+                    {project.bindings.find((b) => b.vm.id === item.worker.vmId)?.vm.targetKind ===
+                    "ssh" ? (
+                      <span className="pill accent">SSH</span>
+                    ) : null}
                     <span className={"pill " + workerTone(item.worker.status)}>
                       {WORKER_STATUS_LABELS[item.worker.status]}
                     </span>

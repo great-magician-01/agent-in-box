@@ -118,3 +118,81 @@
 - Wayland、远程 Relay、真实更新源和长时稳定性不属于本构建已验证范围。
 - 同一 VM 上的多个项目不构成强安全隔离；共享桌面/软件/系统状态会互相影响。
 - Computer Use 的成功率取决于模型、镜像和任务；不要用模型自述代替结果验证。
+
+## 12. SSH 远程主机（执行目标）
+
+SSH 远程主机是与本地 QEMU VM 并列的一等执行目标：Worker（Pi）直接运行在远端 Linux 主机上，项目绑定、会话选目标、任务队列、审批、Trace/回放、产物回收与人工控制台都与本地 VM 共用同一套闭环。
+
+### 12.1 支持范围与前置条件
+
+- 目标系统：Linux **x86_64 (amd64) + glibc**（有 systemd 或无 systemd 的容器/精简系统均可）。musl/Alpine、ARM 等其他架构会在“测试连接 / 启动”预检时明确提示不支持，不会留下半装运行时。
+- 远端基础工具：POSIX shell、`tar`；SFTP 由 OpenSSH 提供（`Subsystem sftp internal-sftp` 即可）。远端不需要预装 Node、Pi、npm，也不需要 systemd 或 root/sudo（除非你用 root 登录）。
+- sshd 转发要求：允许 TCP 转发（`AllowTcpForwarding yes` 或至少允许 local+remote），且 `PermitOpen` / `PermitListen` 允许 `127.0.0.1:*`（或对应回环端口），`GatewayPorts no` 保持关闭即可（我们只请求远端回环绑定）。远端 `sshd` 默认 `MaxSessions=10` 已足够（隧道控制连接与 ops 连接分离，ops 连接池上限 4）。
+- 网络：支持公网 IP/域名、内网 `10/8`、`172.16/12`、`192.168/16`、Tailscale/CGNAT `100.64/10`、ULA IPv6 和显式回环地址；拒绝链路本地 `169.254.0.0/16`（含云 metadata `169.254.169.254`）与 `fe80::/10`、组播和保留段。域名会校验全部 DNS 答案并直接连接已验证的数字 IP。
+
+### 12.2 建立连接档案与 TOFU 指纹确认
+
+1. 打开 **设置 → SSH 远程主机**（`#/settings/ssh`），新建连接档案：名称、主机、端口（默认 22）、用户名、认证方式（密码或私钥，可填私钥口令）、默认远端工作目录。
+2. 凭据保护：密码、私钥和口令在宿主用 AES-256-GCM 加密后存 SQLite，主密钥为配置目录下独立的 `ssh-credentials.key`（POSIX 0600，位于数据根之外）。编辑档案时留空凭据输入框表示保留原值；接口永不回显密文或明文。
+   - 这与“模型与 API 配置”里由 Electron `safeStorage` 保护的 Provider Key 不同：SSH 凭据不依赖 Electron `safeStorage`，纯浏览器开发模式也能用。
+3. 审批策略：
+   - **默认（`non_readonly`）**：只读文件/目录工具与保守白名单只读命令（如 `ls`、`cat`、`grep`、`git status` 等，自动注入 `PAGER=cat` 防止分页器卡住）自动执行；其他 `bash` 与写/改/上传文件需要审批。带重定向、管道、`;`、`$()` 或未知命令一律按变更处理。
+   - **全部命令审批（`all`）**：所有 `bash` 和写文件都要审批（只读文件读取仍自动）。
+   - **免审批（`none`）**：不弹审批，UI 显示强风险提示，请只对完全可信的远端环境开启。
+   - **仅只读（`readOnly`）**：档案级硬开关，开启后即使 `commandApproval` 是 `none` 也会拒绝任何写文件与变更命令。
+4. 点击“测试连接”：首次遇到未知主机指纹会弹出 **TOFU 确认框**，显示算法与 `SHA256:...` 指纹。请通过带外方式核对指纹后确认；确认记录保存在数据库 `ssh_known_hosts`（之后指纹变更会被直接拒绝）。本机 `~/.ssh/known_hosts`（含 OpenSSH `|1|` 哈希条目）也会被读取为已信任来源（可用 `AGENT_IN_BOX_SSH_KNOWN_HOSTS` 覆盖路径）。
+5. **指纹不匹配（`ssh_host_key_mismatch`）**：如果远端主机密钥已变更（或遭遇中间人），系统只展示期望指纹与实际指纹，**不提供一键信任按钮**。确认是正常重装/轮换后，在“主机密钥管理”列表中删除该主机的旧记录，再重新测试并做 TOFU 确认。
+
+### 12.3 添加为执行目标与“启动 / 停止”含义
+
+- 在档案上点击“添加为执行目标”（或“确保目标存在”）会生成一个 `target_kind='ssh'` 的目标，出现在“虚拟机”列表与项目绑定对话框中，带 SSH 徽标。
+- **启动（连接）**：连接 SSH → 预检系统/架构/glibc/`tar` → 按需通过 SFTP 流式上传自包含运行时包（约 83 MB，含 Node 与 Pi，带大小、SHA-256 与关键文件哈希校验，按内容哈希目录原子激活）→ 启动或复用远端用户态 Supervisor 与 Worker RPC（仅绑远端 `127.0.0.1`）→ 建立本地转发与两条反向隧道 → 确认 Worker RPC 握手支持 `workspace_broker`。远端状态默认放在 `<登录HOME>/.agent-in-box`，可在目标设置中改 `remoteRuntimeRoot` 与附加允许根目录。
+- **停止（断开）**：停止向该目标调度新任务、断开托管连接；远端托管 Worker 进程会被优雅停止（仅对 `/proc/<pid>/cmdline` 精确匹配核实过的 Supervisor PID 发送信号）。**绝不执行关机、断电或重启远端机器**。
+- 显式停止后 `desiredState` 为 `disconnected`，不会被空闲策略自动拉起；若“按需自动启动”策略开启，新排队的任务可以触发自动连接。
+- 不支持的能力在 UI 中隐藏并在服务端返回明确错误：快照、休眠/恢复、电源关机、VNC/noVNC、Guest 桌面 Computer Use、镜像重装、项目目录备份与恢复。删除目标只删除本地数据库记录与本地令牌文件，**不会删除远端运行时或远端任何文件**。删除连接档案前会先断开其目标，目标保留非密端点快照，之后可“重新绑定”到其他档案（需目标处于停止状态且无活动任务）。
+
+### 12.4 项目绑定、会话选目标与模型要求
+
+- 在项目设置中添加目标绑定，填写远端 POSIX 工作目录（例如 `/home/dev/project` 或 `/srv/workspace`）；该路径与 `/tmp` 及目标配置的 `additionalAllowedRoots` 构成文件工具的允许根（同时做词法与 SFTP `realpath` 校验）。
+- **单会话单主机**：会话选择目标时可选本地 VM 或 SSH 目标；如果一个项目会话已经有某台非归档 SSH 主机上的 Worker，不允许再把新 Worker 挂到另一台 SSH 主机（避免跨机文件上下文混淆）。同一台目标被多个项目共享时沿用 VM 规则：同一目标同一时间只有一个活动执行任务，跨目标可并发。
+- **模型**：SSH 目标没有桌面截图，因此**允许使用纯文本模型**（不必声明 `image` 输入）。Worker 初始提示会明确告知它在远程 Linux 工作区工作，附件会下载到远端任务输入目录并给出远端路径。
+- **运行时与预算**：可在目标高级设置中配置 `maxToolCalls`、`maxDurationMs` 和单次文件传输上限 `maxTransferBytes`。默认模型上下文恢复时不注入桌面截图，而是注入远端工作区摘要。
+
+### 12.5 AI 工具、审批、Trace 与产物闭环
+
+远端 Pi 启动时带 `remote_workspace` 能力（关闭内建工具 `--no-builtin-tools`），由 `workspace-extension.js` 提供同名覆盖工具：
+
+| 工具 | 是否写 `cua_actions` Trace | 默认审批 |
+| --- | --- | --- |
+| `read`、`ls`、`find`、`grep`（只读文件/目录） | 否（避免刷爆 Trace，仍校验根目录/预算） | 自动（`readOnly` 也允许） |
+| 白名单只读 `bash` | 是 | 自动（`all` 模式下仍需审批） |
+| 其他 `bash`、`write`、`edit`（带哈希 CAS） | 是（执行前先落 `pending_approval`，完成后回写最终状态） | 需审批（`none` 除外） |
+| `push_file`（把同项目 Inbox 或任务附件上传到远端） | 是 | 需审批（`none` 除外） |
+| `pull_file`（把远端允许根内文件下载到宿主受管目录） | 只读下载，登记 `ssh_file_transfers` 审计 | 自动（受路径根与 `maxTransferBytes` 限制） |
+| `task_complete` | 走完成校验与任务状态机 | 由证据校验决定 |
+
+- `push_file` 只允许传**当前项目 Inbox** 或**当前任务已附加**的文件，模型无法用它读取宿主任意文件；`pull_file` 下载到宿主 `<数据根>/remote-downloads/<taskId>/...`，模型只拿到下载元数据而非大段 base64，前端通过需登录的 `GET /api/v1/ssh/downloads/:id/content` 下载。
+- 审批详情展示脱敏后的命令、路径或写入预览（写入内容预览有长度截断）；批准后会重新检查任务绑定、Lease 和策略再执行。拒绝、取消或客户端断开都会中止/清理对应审批和远端进程，不会留下永久 `pending_approval` 行。
+- 变更命令通过远端 `exec-runner.mjs` 在独立 POSIX 进程组（`setsid`）中运行：超时、人工接管或取消时对整个进程组先 `SIGTERM` 后 `SIGKILL`，stdout/stderr 以流式 NDJSON 回传给 Pi。
+- 完成校验：远端不支持桌面截图证据，`task_complete` 只接受 `file`（大小 + SHA-256 + `realpath` 根目录校验）和 `process`（核对 `/proc` 精确进程名）证据。声明的 `artifacts` 文件会经 SFTP 流式下载并核对哈希后放入宿主任务 Artifacts（也可在任务看板手动添加产物或重试）；证据连续 3 次不合格会阻塞任务。
+
+### 12.6 交互式终端与人工独占接管
+
+1. 在“虚拟机”页打开 SSH 目标的控制台（或会话观察栏点击显式接管），会打开 xterm 交互终端（编码按原始字节传输，支持中文/全屏 TUI 如 `vim`、`htop`）。
+2. 打开终端前，系统先建立独立 SSH 连接与 PTY（这一步如果 TOFU/认证失败，不会影响正在运行的 AI 任务）；PTY 就绪后才获取 human Execution Lease（30 秒 TTL，每 10 秒自动续期），随后立即中止该目标正在执行的 AI 远程命令，并把该目标上 `running`/`waiting_approval` 的任务置为 `blocked`，错误码 `human_control_active`。
+3. 人工终端使用完全独立的 `ssh2.Client`，不占用 AI 隧道控制连接或 ops 连接池；关闭终端窗口（或在弹窗中点关闭）会释放 WebSocket 与 human Lease。Lease 续期异常或连接断开时输入立即失效，旧控制台不会误删新 Lease。
+4. **恢复 AI**：处理完后关闭终端释放 Lease，再在任务看板对该任务执行 **“重新排队”**（`POST /api/v1/tasks/:id/requeue`，清空阻塞状态回到队列；若 Worker 已归档可先恢复 Worker），任务重新被认领后 Worker 恢复会话继续执行。终端键盘输入与屏幕输出**不写入数据库 Trace**（Trace 只记录 AI 的工具动作）。
+
+### 12.7 常见故障排查
+
+| 现象 | 原因与处理 |
+| --- | --- |
+| 测试连接报 `ssh_host_key_untrusted` | 首次连接的正常 TOFU 流程；核对指纹后确认即可 |
+| 报 `ssh_host_key_mismatch` | 指纹与已钉住记录不符；确认非攻击且主机确实换过密钥后，在主机密钥管理中删除旧记录再重试 |
+| 报不支持的操作系统 / libc / 架构 | 目标为 musl（Alpine）或非 x86_64；请改用 glibc x86_64 Linux 主机或容器 |
+| 连接成功但启动卡在隧道 / `forwardIn` 失败 | sshd 禁用了 TCP 转发，或 `PermitListen`/`PermitOpen` 未放行 `127.0.0.1`；调整 sshd 配置后重试 |
+| 任务提示 `human_control_active` | 有人工终端正在接管该目标；关闭对应终端释放 Lease 后，在任务看板对该任务点“重新排队”恢复 |
+| 文件读写报“不在允许的目录内” | 路径超出项目绑定工作目录、`/tmp` 或 `additionalAllowedRoots`；调整目标允许根或换路径 |
+| `write`/`edit` 报哈希冲突（CAS） | 文件在读取后被外部修改；让 Worker 重新 `read` 后再 `edit` |
+| 命令看起来卡住无输出 | 检查命令是否启动了后台守护进程占用 stdout/stderr 管道；用 `nohup ... >/tmp/x.log 2>&1 </dev/null &` 脱离管道。分页器已由 Broker 注入 `PAGER=cat` 禁用 |
+| 忘记主密钥文件位置 / 数据根恢复后 SSH 密码失效 | 主密钥在配置目录 `ssh-credentials.key`（不是数据根里）；若该文件丢失，数据库中的密文无法解密，需在档案页重新填写密码/私钥 |

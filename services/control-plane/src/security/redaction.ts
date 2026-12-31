@@ -24,6 +24,10 @@ const TEXT_PATTERNS: Array<{ pattern: RegExp; replacement: string }> = [
     replacement: "$1[REDACTED]",
   },
   {
+    pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    replacement: "[REDACTED_PRIVATE_KEY]",
+  },
+  {
     pattern:
       /((?:"|')?(?:api[_-]?key|app[_-]?secret|app[_-]?id|secret|token|authorization|password|passwd|credential|cookie|access[_-]?key|private[_-]?key)(?:"|')?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi,
     replacement: "$1[REDACTED]",

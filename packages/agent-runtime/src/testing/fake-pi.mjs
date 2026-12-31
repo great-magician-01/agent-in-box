@@ -20,6 +20,12 @@ if (process.env.FAKE_PI_ENV_LOG) {
     JSON.stringify({
       cuaUrl: process.env.AGENT_IN_BOX_CUA_URL || "",
       cuaToken: process.env.AGENT_IN_BOX_CUA_TOKEN || "",
+      workspaceUrl: process.env.AGENT_IN_BOX_WORKSPACE_URL || "",
+      workspaceToken: process.env.AGENT_IN_BOX_WORKSPACE_TOKEN || "",
+      workspaceAllowImages: process.env.AGENT_IN_BOX_WORKSPACE_ALLOW_IMAGES || "",
+      hasWorkspaceEnv: Object.keys(process.env).some((key) =>
+        key.startsWith("AGENT_IN_BOX_WORKSPACE_"),
+      ),
       subagentChildArgs: process.env.AGENT_IN_BOX_SUBAGENT_CHILD_ARGS || "",
     }),
   );

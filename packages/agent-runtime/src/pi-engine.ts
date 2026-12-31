@@ -28,6 +28,8 @@ export interface PiWorkerEngineOptions {
   subagentExtensionPath?: string;
   /** Built-in plugin development tools, loaded only for Development Workers. */
   developmentExtensionPath?: string;
+  /** Brokered workspace tools, loaded only when the session has a workspaceBroker. */
+  workspaceExtensionPath?: string;
   /** Additional extensions, loaded before the legacy extensionPath. */
   extensionPaths?: readonly string[];
   extensionPath?: string;
@@ -183,6 +185,9 @@ export class PiWorkerEngine implements WorkerEngine {
         ...(this.options.extensionPaths ?? []),
         ...sessionPlugins.map((plugin) => plugin.entryPath),
         ...(this.options.extensionPath ? [this.options.extensionPath] : []),
+        ...(effectiveSpec?.workspaceBroker && this.options.workspaceExtensionPath
+          ? [this.options.workspaceExtensionPath]
+          : []),
       ]),
     ];
     for (const extensionPath of [
@@ -200,8 +205,9 @@ export class PiWorkerEngine implements WorkerEngine {
       !effectiveSpec.capabilities.includes("filesystem"),
     );
     if (noBuiltinTools) {
-      // Keep explicitly registered CUA tools, but do not expose Pi's built-in
-      // shell/read/write/edit tools to a Computer-Use-only Worker.
+      // Keep explicitly registered extension tools (CUA or brokered workspace
+      // tools), but do not expose Pi's built-in tools to a Worker that only has
+      // computer_use or remote_workspace capabilities.
       args.push("--no-builtin-tools");
     }
 
@@ -225,6 +231,17 @@ export class PiWorkerEngine implements WorkerEngine {
           ? {
               AGENT_IN_BOX_CUA_URL: spec.computerUse.baseUrl,
               AGENT_IN_BOX_CUA_TOKEN: spec.computerUse.token,
+            }
+          : {}),
+        ...(effectiveSpec?.workspaceBroker
+          ? {
+              AGENT_IN_BOX_WORKSPACE_URL: effectiveSpec.workspaceBroker.baseUrl,
+              AGENT_IN_BOX_WORKSPACE_TOKEN: effectiveSpec.workspaceBroker.token,
+              AGENT_IN_BOX_WORKSPACE_ALLOW_IMAGES: effectiveSpec.modelBroker?.input?.includes(
+                "image",
+              )
+                ? "1"
+                : "0",
             }
           : {}),
         ...(spec?.pluginDevelopment

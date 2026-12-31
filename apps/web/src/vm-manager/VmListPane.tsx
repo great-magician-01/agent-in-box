@@ -1,5 +1,5 @@
 import type { TaskStreamState, VmInstanceView, VmListResponse } from "@agent-in-box/protocol";
-import { Plus, Server, Sparkles } from "lucide-react";
+import { Plus, Server, Sparkles, Terminal as TerminalIcon } from "lucide-react";
 import { EmptyState, ErrorState, LoadingState, ScrollArea } from "../ui";
 import { VmListItem } from "./VmListItem";
 
@@ -17,6 +17,7 @@ export function VmListPane({
   triggerQuickCreate,
   quickInProgress,
   selectVm,
+  onAddSsh,
 }: {
   items: VmInstanceView[];
   vms: VmListResponse | null;
@@ -31,11 +32,12 @@ export function VmListPane({
   triggerQuickCreate(): void;
   quickInProgress: boolean;
   selectVm(view: VmInstanceView): void;
+  onAddSsh?: () => void;
 }): React.JSX.Element {
   return (
-    <ScrollArea className="col scroll vm-list-col" aria-label="虚拟机列表">
+    <ScrollArea className="col scroll vm-list-col" aria-label="执行环境列表">
       <div className="vm-list-head">
-        <span className="vm-list-title">虚拟机</span>
+        <span className="vm-list-title">执行环境</span>
         <span className="pill">{items.length}</span>
         {autoRefresh && (
           <span className="muted xs vm-list-live" role="status">
@@ -91,6 +93,12 @@ export function VmListPane({
                 <Sparkles aria-hidden="true" />
                 一键创建
               </button>
+              {onAddSsh ? (
+                <button type="button" className="secondary" onClick={onAddSsh}>
+                  <TerminalIcon aria-hidden="true" />
+                  添加 SSH 远程主机
+                </button>
+              ) : null}
             </>
           }
         />

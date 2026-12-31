@@ -5,6 +5,7 @@ import { effectivePower } from "../vm-manager.policy";
 import { EmptyState, LoadingState } from "../ui";
 import type { UseVmManagerConsoleResult } from "./useVmManagerConsole";
 import type { UseVmManagerSelectionResult } from "./useVmManagerSelection";
+import { SshVmConsole } from "./SshVmConsole";
 
 const VmConsole = lazy(() =>
   import("../VmConsole").then((module) => ({ default: module.VmConsole })),
@@ -23,6 +24,19 @@ export function VmConsolePanel({
 }): React.JSX.Element {
   const { consoles, vmBusy, setConsoles } = selection;
   const { showConsole, requestConsole } = consoleState;
+
+  // SSH targets never mount noVNC; they use an explicit interactive PTY panel.
+  if (view.vm.targetKind === "ssh") {
+    return (
+      <SshVmConsole
+        key={view.vm.id}
+        view={view}
+        supervisorAvailable={supervisorAvailable}
+        onConnectRuntime={() => selection.startVm(view)}
+      />
+    );
+  }
+
   const power = effectivePower(view);
   const allowed = supervisorAvailable && (power === "running" || power === "suspended");
   const consoleInfo = consoles[view.vm.id];

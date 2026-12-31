@@ -1,4 +1,5 @@
 import { AlertTriangle, Clock } from "lucide-react";
+import { isWorkspaceTraceActionType } from "@agent-in-box/protocol";
 import type {
   CuaApprovalRecord,
   HumanVerificationRecord,
@@ -9,6 +10,7 @@ import { formatDate } from "../format";
 import { LoadingState } from "../ui";
 import { PriorityEditor } from "./PriorityEditor";
 import { TaskStatusPill } from "./TaskStatusPill";
+import { WorkspaceActionDetails } from "./WorkspaceActionDetails";
 import { ACTION_TYPE_LABELS, type RunAction, screenshotUrl } from "./taskBoardModel";
 
 export function OverviewTab({
@@ -69,8 +71,13 @@ export function OverviewTab({
         <div className="approve">
           <strong>Worker 请求执行敏感操作</strong>
           <p>{approval.contextSummary}</p>
+          {isWorkspaceTraceActionType(approval.actionType) ? (
+            <WorkspaceActionDetails action={approval.action} />
+          ) : null}
           <div className="flex wrap">
-            <span className="pill warn">{ACTION_TYPE_LABELS[approval.actionType]}</span>
+            <span className="pill warn">
+              {ACTION_TYPE_LABELS[approval.actionType] ?? approval.actionType}
+            </span>
             <span className="spacer" />
             <button
               type="button"
@@ -88,9 +95,11 @@ export function OverviewTab({
             >
               拒绝
             </button>
-            <button type="button" className="ghost sm" onClick={onShowScreenshots}>
-              查看截图
-            </button>
+            {!isWorkspaceTraceActionType(approval.actionType) ? (
+              <button type="button" className="ghost sm" onClick={onShowScreenshots}>
+                查看截图
+              </button>
+            ) : null}
           </div>
           <span className="xs muted">有效期至 {formatDate(approval.expiresAt)}</span>
         </div>

@@ -1,5 +1,12 @@
 import type { ImageRecord, ResourceReport } from "@agent-in-box/protocol";
-import { Image as ImageIcon, Monitor, Pause, Server, Square } from "lucide-react";
+import {
+  Image as ImageIcon,
+  Monitor,
+  Pause,
+  Server,
+  Square,
+  Terminal as TerminalIcon,
+} from "lucide-react";
 import { GUEST_HEALTH_LABELS, VM_POWER_STATE_LABELS, formatBytes } from "../format";
 import { healthPillClass, powerLabelFor, powerPillTone } from "../vm-manager.policy";
 import { MoreMenu, type MoreMenuItem } from "../ui";
@@ -50,11 +57,48 @@ export function VmDetailPane({
     ? (snapshotsState.snapshots[selectedView.vm.id] ?? [])
     : [];
 
-  return selectedView ? (
+  if (!selectedView) {
+    return (
+      <section className="col fixed vm-detail" aria-label="镜像库">
+        <div className="vm-detail-head">
+          <div className="vm-detail-title">
+            <span className="vm-ico" aria-hidden="true">
+              <ImageIcon />
+            </span>
+            <div className="vm-detail-title-text">
+              <h2>镜像库</h2>
+              <p className="muted small">
+                先下载并校验镜像，再创建虚拟机；已有虚拟机时可在左侧选择查看详情。
+              </p>
+            </div>
+          </div>
+          <span className="pill">{images.length} 个镜像</span>
+        </div>
+        <VmDetailBody scrollKey="images" label="镜像库">
+          <VmImageCatalog withHeading={false} list={list} onOpenCreate={onOpenCreate} />
+        </VmDetailBody>
+      </section>
+    );
+  }
+
+  const isSsh = selectedView.vm.targetKind === "ssh";
+  const ssh = selectedView.ssh;
+  const visibleTabs = isSsh
+    ? VM_TABS.filter((tab) => tab.id === "overview" || tab.id === "console")
+    : VM_TABS;
+  const activeTab =
+    isSsh && detailTab !== "overview" && detailTab !== "console" ? "overview" : detailTab;
+  const connecting =
+    selectedPower === "starting" ||
+    selectedPower === "stopping" ||
+    ssh?.connectionPhase === "connecting" ||
+    ssh?.connectionPhase === "stopping";
+
+  return (
     <section
       ref={detailRef}
       className="col fixed vm-detail"
-      aria-label={`虚拟机详情：${selectedView.vm.name}`}
+      aria-label={`${isSsh ? "SSH 目标" : "虚拟机"}详情：${selectedView.vm.name}`}
     >
       <div className="vm-detail-head">
         <div className="vm-detail-title">
@@ -64,28 +108,45 @@ export function VmDetailPane({
           <div className="vm-detail-title-text">
             <div className="vm-title-line">
               <h2 className="truncate">{selectedView.vm.name}</h2>
+              <span className={`pill ${isSsh ? "accent" : ""}`}>
+                {isSsh ? "SSH 主机" : "本地 VM"}
+              </span>
               <span
                 className={`pill ${powerPillTone(
                   selectedPower ?? "stopped",
                   list.supervisorAvailable,
+                  selectedView.vm.targetKind,
                 )}`}
               >
                 {powerLabelFor(selectedView, list.supervisorAvailable)}
               </span>
             </div>
             <p className="muted small">
-              {selectedView.vm.osFamily === "windows" ? "Windows" : "Linux"} ·{" "}
-              {selectedView.vm.cpuCount} 核 · {formatBytes(selectedView.vm.memoryBytes)} ·{" "}
-              {formatBytes(selectedView.vm.diskBytes)} 磁盘
+              {isSsh
+                ? ssh
+                  ? `${ssh.username}@${ssh.host}:${ssh.port}${ssh.remoteArch ? ` · ${ssh.remoteArch}` : ""}`
+                  : "SSH 远程主机"
+                : `${selectedView.vm.osFamily === "windows" ? "Windows" : "Linux"} · ${selectedView.vm.cpuCount} 核 · ${formatBytes(selectedView.vm.memoryBytes)} · ${formatBytes(selectedView.vm.diskBytes)} 磁盘`}
             </p>
             <div className="vm-badges">
-              <span className={`pill ${healthPillClass(selectedGuestHealth)}`}>
-                客户机健康 {GUEST_HEALTH_LABELS[selectedGuestHealth]}
-              </span>
+              {isSsh ? (
+                <>
+                  <span className="pill">SSH 远程 Linux</span>
+                  {ssh ? (
+                    <span className={`pill ${ssh.workerRpcHealthy ? "ok" : ""}`}>
+                      Worker RPC {ssh.workerRpcHealthy ? "已连接" : "未连接"}
+                    </span>
+                  ) : null}
+                </>
+              ) : (
+                <span className={`pill ${healthPillClass(selectedGuestHealth)}`}>
+                  客户机健康 {GUEST_HEALTH_LABELS[selectedGuestHealth]}
+                </span>
+              )}
               {selectedView.sharing.shared && (
                 <span className="pill warn">共享 {selectedView.sharing.projectCount} 个项目</span>
               )}
-              {selectedProvisioning && selectedProvisioning.state !== "none" && (
+              {!isSsh && selectedProvisioning && selectedProvisioning.state !== "none" && (
                 <span
                   className={`pill ${
                     selectedProvisioning.state === "ready"
@@ -107,85 +168,132 @@ export function VmDetailPane({
         </div>
       </div>
 
-      <div className="vm-actionbar">
-        {selectedPower === "running" && (
-          <>
-            <button
-              type="button"
-              className="secondary sm"
-              onClick={() => suspendVm(selectedView)}
-              disabled={Boolean(selectedBusy) || !list.supervisorAvailable}
-              aria-busy={selectedBusy === "suspend"}
-            >
-              <Pause aria-hidden="true" />
-              {selectedBusy === "suspend" ? "休眠中…" : "休眠"}
-            </button>
-            <button
-              type="button"
-              className="secondary sm"
-              onClick={() => stopVmFromButton(selectedView)}
-              disabled={Boolean(selectedBusy) || !list.supervisorAvailable}
-              aria-busy={selectedBusy === "stop"}
-            >
-              <Square aria-hidden="true" />
-              {selectedBusy === "stop" ? "停止中…" : "停止"}
-            </button>
-          </>
-        )}
-        {selectedPower === "suspended" && (
-          <>
+      {isSsh ? (
+        <div className="vm-actionbar">
+          {connecting ? (
+            <span className="muted small" role="status">
+              {ssh?.progressMessage || powerLabelFor(selectedView, list.supervisorAvailable)}
+              ，请稍候…
+            </span>
+          ) : selectedPower === "running" ? (
+            <>
+              <button
+                type="button"
+                className="secondary sm"
+                onClick={() => stopVmFromButton(selectedView)}
+                disabled={Boolean(selectedBusy)}
+                aria-busy={selectedBusy === "stop"}
+              >
+                <Square aria-hidden="true" />
+                {selectedBusy === "stop" ? "断开中…" : "断开连接"}
+              </button>
+              <button type="button" className="secondary sm" onClick={() => changeTab("console")}>
+                <TerminalIcon aria-hidden="true" />
+                远程终端
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="secondary sm"
+                onClick={() => selection.startVm(selectedView)}
+                disabled={Boolean(selectedBusy)}
+                aria-busy={selectedBusy === "start"}
+              >
+                <Monitor aria-hidden="true" />
+                {selectedBusy === "start" ? "连接中…" : "连接"}
+              </button>
+              <button type="button" className="secondary sm" onClick={() => changeTab("console")}>
+                <TerminalIcon aria-hidden="true" />
+                远程终端
+              </button>
+            </>
+          )}
+          <span className="spacer" />
+          <MoreMenu items={moreItems} label="更多执行目标操作" />
+        </div>
+      ) : (
+        <div className="vm-actionbar">
+          {selectedPower === "running" && (
+            <>
+              <button
+                type="button"
+                className="secondary sm"
+                onClick={() => suspendVm(selectedView)}
+                disabled={Boolean(selectedBusy) || !list.supervisorAvailable}
+                aria-busy={selectedBusy === "suspend"}
+              >
+                <Pause aria-hidden="true" />
+                {selectedBusy === "suspend" ? "休眠中…" : "休眠"}
+              </button>
+              <button
+                type="button"
+                className="secondary sm"
+                onClick={() => stopVmFromButton(selectedView)}
+                disabled={Boolean(selectedBusy) || !list.supervisorAvailable}
+                aria-busy={selectedBusy === "stop"}
+              >
+                <Square aria-hidden="true" />
+                {selectedBusy === "stop" ? "停止中…" : "停止"}
+              </button>
+            </>
+          )}
+          {selectedPower === "suspended" && (
+            <>
+              <button
+                type="button"
+                className="secondary sm"
+                onClick={() => showConsole(selectedView)}
+                disabled={Boolean(selectedBusy) || !list.supervisorAvailable}
+                aria-busy={selectedBusy === "console"}
+              >
+                <Monitor aria-hidden="true" />
+                打开控制台
+              </button>
+              <button
+                type="button"
+                className="secondary sm"
+                onClick={() => stopVmFromButton(selectedView)}
+                disabled={Boolean(selectedBusy) || !list.supervisorAvailable}
+                aria-busy={selectedBusy === "stop"}
+              >
+                <Square aria-hidden="true" />
+                {selectedBusy === "stop" ? "停止中…" : "停止"}
+              </button>
+            </>
+          )}
+          {(selectedPower === "stopped" || selectedPower === "error") && (
             <button
               type="button"
               className="secondary sm"
               onClick={() => showConsole(selectedView)}
-              disabled={Boolean(selectedBusy) || !list.supervisorAvailable}
-              aria-busy={selectedBusy === "console"}
+              disabled
+              title="启动后才能打开控制台"
             >
               <Monitor aria-hidden="true" />
               打开控制台
             </button>
-            <button
-              type="button"
-              className="secondary sm"
-              onClick={() => stopVmFromButton(selectedView)}
-              disabled={Boolean(selectedBusy) || !list.supervisorAvailable}
-              aria-busy={selectedBusy === "stop"}
-            >
-              <Square aria-hidden="true" />
-              {selectedBusy === "stop" ? "停止中…" : "停止"}
-            </button>
-          </>
-        )}
-        {(selectedPower === "stopped" || selectedPower === "error") && (
-          <button
-            type="button"
-            className="secondary sm"
-            onClick={() => showConsole(selectedView)}
-            disabled
-            title="启动后才能打开控制台"
-          >
-            <Monitor aria-hidden="true" />
-            打开控制台
-          </button>
-        )}
-        {(selectedPower === "starting" || selectedPower === "stopping") && (
-          <span className="muted small" role="status">
-            {VM_POWER_STATE_LABELS[selectedPower]}，请稍候…
-          </span>
-        )}
-        <span className="spacer" />
-        <MoreMenu items={moreItems} label="更多虚拟机操作" />
-      </div>
+          )}
+          {(selectedPower === "starting" || selectedPower === "stopping") && (
+            <span className="muted small" role="status">
+              {VM_POWER_STATE_LABELS[selectedPower]}，请稍候…
+            </span>
+          )}
+          <span className="spacer" />
+          <MoreMenu items={moreItems} label="更多虚拟机操作" />
+        </div>
+      )}
 
       <div className="tabs vm-tabs" role="tablist" aria-label="虚拟机详情分区">
-        {VM_TABS.map((tab) => {
+        {visibleTabs.map((tab) => {
           const count =
             tab.id === "snapshots"
               ? selectedSnapshots.length
               : tab.id === "images"
                 ? images.length
                 : undefined;
-          const active = detailTab === tab.id;
+          const active = activeTab === tab.id;
           return (
             <button
               key={tab.id}
@@ -199,7 +307,7 @@ export function VmDetailPane({
               onClick={() => changeTab(tab.id)}
               onKeyDown={onTabKeyDown}
             >
-              {tab.label}
+              {isSsh && tab.id === "console" ? "远程终端" : tab.label}
               {count !== undefined && count > 0 && <span className="count">{count}</span>}
             </button>
           );
@@ -207,55 +315,46 @@ export function VmDetailPane({
       </div>
 
       <VmDetailBody
-        scrollKey={`${selectedView.vm.id}-${detailTab}`}
-        panelId={`vm-panel-${detailTab}`}
-        labelledBy={`vm-tab-${detailTab}`}
+        scrollKey={`${selectedView.vm.id}-${activeTab}`}
+        panelId={`vm-panel-${activeTab}`}
+        labelledBy={`vm-tab-${activeTab}`}
       >
-        {detailTab === "overview" && (
+        {isSsh && ssh?.progressMessage && activeTab !== "console" ? (
+          <div className="notice info" role="status">
+            {ssh.progressMessage}
+          </div>
+        ) : null}
+        {isSsh && ssh?.lastError ? (
+          <div className="notice" role="alert">
+            {ssh.lastError}
+          </div>
+        ) : null}
+        {activeTab === "overview" && (
           <VmOverview
             view={selectedView}
             supervisorAvailable={list.supervisorAvailable}
             resources={resources}
           />
         )}
-        {detailTab === "console" && (
+        {activeTab === "console" && (
           <VmConsolePanel
+            key={selectedView.vm.id}
             view={selectedView}
             supervisorAvailable={list.supervisorAvailable}
             selection={selection}
             consoleState={consoleState}
           />
         )}
-        {detailTab === "snapshots" && (
+        {!isSsh && activeTab === "snapshots" && (
           <VmSnapshotsPanel
             view={selectedView}
             supervisorAvailable={list.supervisorAvailable}
             snapshotsState={snapshotsState}
           />
         )}
-        {detailTab === "images" && (
+        {!isSsh && activeTab === "images" && (
           <VmImageCatalog withHeading={true} list={list} onOpenCreate={onOpenCreate} />
         )}
-      </VmDetailBody>
-    </section>
-  ) : (
-    <section className="col fixed vm-detail" aria-label="镜像库">
-      <div className="vm-detail-head">
-        <div className="vm-detail-title">
-          <span className="vm-ico" aria-hidden="true">
-            <ImageIcon />
-          </span>
-          <div className="vm-detail-title-text">
-            <h2>镜像库</h2>
-            <p className="muted small">
-              先下载并校验镜像，再创建虚拟机；已有虚拟机时可在左侧选择查看详情。
-            </p>
-          </div>
-        </div>
-        <span className="pill">{images.length} 个镜像</span>
-      </div>
-      <VmDetailBody scrollKey="images" label="镜像库">
-        <VmImageCatalog withHeading={false} list={list} onOpenCreate={onOpenCreate} />
       </VmDetailBody>
     </section>
   );

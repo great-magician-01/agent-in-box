@@ -1,4 +1,4 @@
-import type { Dispatch, SetStateAction } from "react";
+import { useState, type Dispatch, type SetStateAction } from "react";
 import { MessageSquare, Monitor } from "lucide-react";
 import type {
   ConversationRecord,
@@ -6,9 +6,120 @@ import type {
   ProjectDetail,
   WorkerView,
 } from "@agent-in-box/protocol";
-import { formatDate } from "../format";
+import { executionTargetStatusLabel, formatDate } from "../format";
 import { EmptyState } from "../ui";
+import { Select } from "../Select";
 import { WorkerPanel } from "../WorkerPanel";
+
+function bindingOptionLabel(binding: ProjectBindingView): string {
+  if (binding.vm.targetKind === "ssh") {
+    return `${binding.vm.name} · SSH 主机 · ${
+      binding.vm.powerState === "running" ? "已连接" : "未连接（启动时自动连接）"
+    }`;
+  }
+  return `${binding.vm.name} · ${executionTargetStatusLabel(binding.vm)}`;
+}
+
+/** One conversation row with its own execution target selection state. */
+function ConversationSessionRow({
+  conversation,
+  hasWorker,
+  starting,
+  archived,
+  busy,
+  conversationBusy,
+  bindings,
+  defaultVmId,
+  openConversation,
+  startConversationWorker,
+}: {
+  conversation: ConversationRecord;
+  hasWorker: boolean;
+  starting: boolean;
+  archived: boolean;
+  busy: boolean;
+  conversationBusy: boolean;
+  bindings: ProjectBindingView[];
+  defaultVmId: string;
+  openConversation(conversationId: string): void;
+  startConversationWorker(conversation: ConversationRecord, vmId?: string): Promise<void>;
+}): React.JSX.Element {
+  const [chosenVmId, setChosenVmId] = useState(defaultVmId);
+  const selectedBinding =
+    bindings.find((binding) => binding.vm.id === chosenVmId) ??
+    bindings.find((binding) => binding.vm.id === defaultVmId) ??
+    bindings[0] ??
+    null;
+  const effectiveVmId = selectedBinding?.vm.id ?? "";
+  const isSsh = selectedBinding?.vm.targetKind === "ssh";
+  const targetRunning = selectedBinding?.vm.powerState === "running";
+  // SSH targets auto-connect on Worker start; local VMs must already be running.
+  const canStart = Boolean(selectedBinding && (isSsh || targetRunning));
+
+  return (
+    <li id={"conversation-" + conversation.id}>
+      <MessageSquare className="mini-ic" aria-hidden="true" />
+      <span className="m-main">
+        <strong className="truncate">{conversation.title}</strong>
+        <span>最近消息 {formatDate(conversation.lastMessageAt)}</span>
+      </span>
+      <span className="conversation-actions flex wrap" style={{ alignItems: "center", gap: 8 }}>
+        {hasWorker ? (
+          <button
+            type="button"
+            className="secondary sm"
+            disabled={busy || conversationBusy}
+            onClick={() => openConversation(conversation.id)}
+          >
+            打开对话
+          </button>
+        ) : bindings.length === 0 ? (
+          <>
+            <span className="muted xs">未绑定虚拟机</span>
+            <button type="button" className="secondary sm" disabled>
+              启动 Worker
+            </button>
+          </>
+        ) : (
+          <>
+            <span className="conversation-target-select">
+              <Select
+                aria-label={`${conversation.title} 执行目标`}
+                value={effectiveVmId}
+                disabled={archived || busy || conversationBusy || starting}
+                onChange={(event) => setChosenVmId(event.target.value)}
+              >
+                {bindings.map((binding) => (
+                  <option key={binding.vm.id} value={binding.vm.id}>
+                    {bindingOptionLabel(binding)}
+                  </option>
+                ))}
+              </Select>
+            </span>
+            {!canStart ? <span className="muted xs">虚拟机未运行</span> : null}
+            {isSsh && !targetRunning ? (
+              <span className="muted xs">SSH 主机 · 未连接（启动时自动连接）</span>
+            ) : null}
+            <button
+              type="button"
+              className="secondary sm"
+              disabled={
+                archived || busy || conversationBusy || starting || !selectedBinding || !canStart
+              }
+              onClick={() => void startConversationWorker(conversation, effectiveVmId)}
+            >
+              {starting
+                ? "正在启动…"
+                : isSsh && !targetRunning
+                  ? "连接并启动 Worker"
+                  : "启动 Worker"}
+            </button>
+          </>
+        )}
+      </span>
+    </li>
+  );
+}
 
 export function SessionsPanel({
   detail,
@@ -23,7 +134,6 @@ export function SessionsPanel({
   startConversationWorker,
   conversationHasWorker,
   primaryBinding,
-  primaryVmRunning,
   workers,
   workersProjectId,
   loadingWorkers,
@@ -46,10 +156,11 @@ export function SessionsPanel({
   startingConversationId: string | null;
   openConversationDialog(): void;
   openConversation(conversationId: string): void;
-  startConversationWorker(conversation: ConversationRecord): Promise<void>;
+  startConversationWorker(conversation: ConversationRecord, vmId?: string): Promise<void>;
   conversationHasWorker(conversationId: string): boolean;
   primaryBinding: ProjectBindingView | null;
-  primaryVmRunning: boolean;
+  /** Kept optional for compatibility; per-row SSH targets auto-connect. */
+  primaryVmRunning?: boolean;
   workers: WorkerView[];
   workersProjectId: string | null;
   loadingWorkers: boolean;
@@ -63,6 +174,8 @@ export function SessionsPanel({
   handleFocusConversationApplied(): void;
   onChanged(): Promise<void>;
 }): React.JSX.Element {
+  const defaultVmId = primaryBinding?.vm.id ?? "";
+
   return (
     <>
       <section className="card">
@@ -98,54 +211,21 @@ export function SessionsPanel({
             />
           ) : (
             <ul className="mini-list">
-              {detail.conversations.map((conversation) => {
-                const hasWorker = conversationHasWorker(conversation.id);
-                const starting = startingConversationId === conversation.id;
-                return (
-                  <li key={conversation.id} id={"conversation-" + conversation.id}>
-                    <MessageSquare className="mini-ic" aria-hidden="true" />
-                    <span className="m-main">
-                      <strong className="truncate">{conversation.title}</strong>
-                      <span>最近消息 {formatDate(conversation.lastMessageAt)}</span>
-                    </span>
-                    <span className="conversation-actions">
-                      {hasWorker ? (
-                        <button
-                          type="button"
-                          className="secondary sm"
-                          disabled={busy || conversationBusy}
-                          onClick={() => openConversation(conversation.id)}
-                        >
-                          打开对话
-                        </button>
-                      ) : (
-                        <>
-                          {!primaryBinding ? (
-                            <span className="muted xs">未绑定虚拟机</span>
-                          ) : !primaryVmRunning ? (
-                            <span className="muted xs">虚拟机未运行</span>
-                          ) : null}
-                          <button
-                            type="button"
-                            className="secondary sm"
-                            disabled={
-                              archived ||
-                              busy ||
-                              conversationBusy ||
-                              starting ||
-                              !primaryBinding ||
-                              !primaryVmRunning
-                            }
-                            onClick={() => void startConversationWorker(conversation)}
-                          >
-                            {starting ? "正在启动…" : "启动 Worker"}
-                          </button>
-                        </>
-                      )}
-                    </span>
-                  </li>
-                );
-              })}
+              {detail.conversations.map((conversation) => (
+                <ConversationSessionRow
+                  key={conversation.id}
+                  conversation={conversation}
+                  hasWorker={conversationHasWorker(conversation.id)}
+                  starting={startingConversationId === conversation.id}
+                  archived={archived}
+                  busy={busy}
+                  conversationBusy={conversationBusy}
+                  bindings={detail.bindings}
+                  defaultVmId={defaultVmId}
+                  openConversation={openConversation}
+                  startConversationWorker={startConversationWorker}
+                />
+              ))}
             </ul>
           )}
           {archived ? <p className="muted small">项目已归档，恢复后才能新建会话。</p> : null}

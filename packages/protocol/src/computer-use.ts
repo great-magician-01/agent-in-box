@@ -16,6 +16,17 @@ export const COMPUTER_ACTION_TYPES = [
 ] as const;
 export type ComputerActionType = (typeof COMPUTER_ACTION_TYPES)[number];
 
+/** Broker-mediated remote workspace mutations recorded in the unified task trace. */
+export const WORKSPACE_TRACE_ACTION_TYPES = ["bash", "write", "edit", "push_file"] as const;
+export type WorkspaceTraceActionType = (typeof WORKSPACE_TRACE_ACTION_TYPES)[number];
+export type TraceActionType = ComputerActionType | WorkspaceTraceActionType;
+
+export function isWorkspaceTraceActionType(value: unknown): value is WorkspaceTraceActionType {
+  return (
+    typeof value === "string" && (WORKSPACE_TRACE_ACTION_TYPES as readonly string[]).includes(value)
+  );
+}
+
 export interface CuaNetworkPolicy {
   /**
    * Reserved for a future host-firewall/proxy implementation. The current
@@ -67,7 +78,7 @@ export interface CuaActionRecord {
   workerId: Id;
   vmId: Id;
   leaseId: Id;
-  type: ComputerActionType;
+  type: TraceActionType;
   action: unknown;
   sourceScreenshotId: Id | null;
   beforeScreenshotId: Id | null;
@@ -115,7 +126,9 @@ export interface CuaApprovalRecord {
   workerId: Id;
   actionId: Id;
   executionAttempt: number | null;
-  actionType: ComputerActionType;
+  actionType: TraceActionType;
+  /** Present only for brokered workspace actions (never raw CUA typed text). */
+  action?: unknown;
   contextSummary: string;
   status: CuaApprovalStatus;
   requestedAt: IsoTimestamp;

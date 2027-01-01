@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import { freemem } from "node:os";
 import path from "node:path";
 
 /**
@@ -107,6 +108,77 @@ function inheritedChildArgs() {
   return parsed;
 }
 
+/**
+ * Reads the per-session memory admission policy set by PiWorkerEngine. Returns
+ * null when unset/empty (legacy hosts) and throws on malformed policy config.
+ */
+function memoryAdmissionPolicy() {
+  const raw = process.env.AGENT_IN_BOX_MEMORY_ADMISSION;
+  if (!raw || !raw.trim()) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("AGENT_IN_BOX_MEMORY_ADMISSION is not valid JSON");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("AGENT_IN_BOX_MEMORY_ADMISSION must be a JSON object");
+  }
+  for (const field of ["estimateBytes", "reserveBytes"]) {
+    const value = parsed[field];
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      throw new Error(
+        "AGENT_IN_BOX_MEMORY_ADMISSION must contain non-negative estimateBytes and reserveBytes",
+      );
+    }
+  }
+  return { estimateBytes: parsed.estimateBytes, reserveBytes: parsed.reserveBytes };
+}
+
+/**
+ * Samples target-local available memory without contacting the host. Linux
+ * uses /proc/meminfo MemAvailable (same source as Worker RPC /v1/metrics);
+ * other platforms use os.freemem(). Returns null when telemetry is unreadable.
+ */
+function readTargetAvailableBytes() {
+  try {
+    if (process.platform === "linux") {
+      const content = fs.readFileSync("/proc/meminfo", "utf8");
+      const match = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(content);
+      if (!match?.[1]) return null;
+      const bytes = Number(match[1]) * 1024;
+      return Number.isSafeInteger(bytes) ? bytes : null;
+    }
+    return freemem();
+  } catch {
+    return null;
+  }
+}
+
+function formatGiB(bytes) {
+  return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+}
+
+/**
+ * Target-local memory admission for a child subagent process. Runs locally on
+ * the target so it also applies when the host is offline. Skips the check when
+ * no policy was provided, estimateBytes is 0 ("not measured"), or telemetry is
+ * unavailable. Otherwise requires availableBytes - reserveBytes >= estimateBytes.
+ */
+function checkTargetMemoryAdmission() {
+  const policy = memoryAdmissionPolicy();
+  if (!policy || policy.estimateBytes <= 0) return { allowed: true };
+  const availableBytes = readTargetAvailableBytes();
+  if (availableBytes === null) return { allowed: true };
+  if (availableBytes - policy.reserveBytes >= policy.estimateBytes) return { allowed: true };
+  return {
+    allowed: false,
+    reason: `目标可用内存不足：可用 ${formatGiB(availableBytes)}，预留 ${formatGiB(
+      policy.reserveBytes,
+    )}，需要 ${formatGiB(policy.estimateBytes)}`,
+  };
+}
+
 function piInvocation(args) {
   const configuredScript = process.env.AGENT_IN_BOX_PI_SCRIPT?.trim();
   if (configuredScript) {
@@ -195,6 +267,13 @@ async function runAgent(agentName, task, defaults, signal, onUpdate) {
   if (signal?.aborted) {
     result.status = "aborted";
     result.errorMessage = "Subagent was aborted before starting";
+    emit();
+    return result;
+  }
+  const admission = checkTargetMemoryAdmission();
+  if (!admission.allowed) {
+    result.status = "failed";
+    result.errorMessage = admission.reason;
     emit();
     return result;
   }

@@ -83,6 +83,26 @@ describe("VM manager policy", () => {
     });
   });
 
+  it("defaults to the desktop edition and sends only the server edition explicitly", () => {
+    const desktop = deriveVmCreatePolicy(policyInput());
+    expect(desktop.edition).toBe("desktop");
+    const desktopRequest = createVmRequest(desktop);
+    expect(desktopRequest).not.toBeNull();
+    expect(desktopRequest).not.toHaveProperty("edition");
+
+    const server = deriveVmCreatePolicy({ ...policyInput(), editionInput: "server" });
+    expect(server.edition).toBe("server");
+    expect(server.canCreate).toBe(true);
+    expect(createVmRequest(server)).toMatchObject({ name: "agent-1", edition: "server" });
+
+    // Unknown values from persisted form state fall back to the desktop default.
+    const unknown = deriveVmCreatePolicy({
+      ...policyInput(),
+      editionInput: "workstation" as never,
+    });
+    expect(unknown.edition).toBe("desktop");
+  });
+
   it("enforces Windows minimums and supplies Windows defaults", () => {
     const windows = image("windows");
     const policy = deriveVmCreatePolicy({

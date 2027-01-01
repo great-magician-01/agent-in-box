@@ -115,6 +115,31 @@ export class CuaTokenService implements OnModuleInit {
     return context(row);
   }
 
+  /**
+   * Finds the most relevant live token context for a Worker. Prefers a
+   * workspace-audience token bound to a task, then any other live token.
+   * Read-only: never touches last_used_at.
+   */
+  async findForWorker(workerId: string): Promise<CuaTokenContext | null> {
+    const rows = await this.db
+      .selectFrom("cua_tokens")
+      .selectAll()
+      .where("worker_id", "=", workerId)
+      .where("revoked_at", "is", null)
+      .orderBy("created_at", "desc")
+      .orderBy("id", "desc")
+      .execute();
+    const now = this.now().getTime();
+    const live = rows.filter((row) => new Date(row.expires_at).getTime() > now);
+    if (live.length === 0) return null;
+    const boundWorkspace = live.find(
+      (row) => (row.audience ?? "cua") === "workspace" && row.task_id !== null,
+    );
+    const workspace = live.find((row) => (row.audience ?? "cua") === "workspace");
+    const chosen = boundWorkspace ?? workspace ?? live[0] ?? null;
+    return chosen ? context(chosen) : null;
+  }
+
   async renew(id: string): Promise<CuaTokenContext> {
     const row = await this.db
       .selectFrom("cua_tokens")

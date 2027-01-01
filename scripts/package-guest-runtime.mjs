@@ -122,6 +122,8 @@ try {
     schemaVersion: 1,
     generatedAt: new Date().toISOString(),
     guestRuntimeVersion: version,
+    // The packaged assets also serve the server-edition profile
+    // ("linux-server-worker"); only the host cloud-init payload differs.
     profile: "linux-desktop-worker",
     nodeVersion,
     piVersion,

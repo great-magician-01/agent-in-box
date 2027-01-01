@@ -4,6 +4,7 @@ import type {
   ImageRecord,
   ImageStatus,
   VmCreateRequest,
+  VmEdition,
   VmInstanceView,
   VmPowerState,
   VmSnapshotRecord,
@@ -34,6 +35,8 @@ export interface VmCreatePolicyInput {
   memoryInput: string;
   diskInput: string;
   seedInput: string;
+  /** "desktop" (default) or "server"; omitted on legacy callers. */
+  editionInput?: VmEdition;
   availableImages: readonly ImageRecord[];
   createBusy: boolean;
   supervisorAvailable: boolean;
@@ -50,6 +53,7 @@ export interface VmCreatePolicy {
   diskGb: number | null;
   trimmedName: string;
   trimmedSeed: string;
+  edition: VmEdition;
   minMemoryGb: number;
   minDiskGb: number;
   nameValid: boolean;
@@ -77,6 +81,7 @@ export function deriveVmCreatePolicy(input: VmCreatePolicyInput): VmCreatePolicy
   const diskGb = parseInteger(input.diskInput);
   const trimmedName = input.nameInput.trim();
   const trimmedSeed = input.seedInput.trim();
+  const edition: VmEdition = input.editionInput === "server" ? "server" : "desktop";
   const minMemoryGb = selectedIsWindows ? 4 : 1;
   const minDiskGb = selectedIsWindows ? 32 : 1;
   const nameValid = trimmedName.length >= 1 && trimmedName.length <= 64;
@@ -130,6 +135,7 @@ export function deriveVmCreatePolicy(input: VmCreatePolicyInput): VmCreatePolicy
     diskGb,
     trimmedName,
     trimmedSeed,
+    edition,
     minMemoryGb,
     minDiskGb,
     nameValid,
@@ -164,6 +170,8 @@ export function createVmRequest(policy: VmCreatePolicy): VmCreateRequest | null 
     diskGb: policy.diskGb,
   };
   if (policy.trimmedSeed !== "") body.seedImagePath = policy.trimmedSeed;
+  // Desktop is the server-side default; only the server edition is sent.
+  if (policy.edition === "server") body.edition = "server";
   return body;
 }
 

@@ -33,7 +33,7 @@ interface CredentialFile {
 }
 
 const PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,39}$/;
-const STORED_KEY_PATTERN = /^(model|bot):([a-z0-9][a-z0-9_-]{0,39})$/;
+const STORED_KEY_PATTERN = /^(model|bot|agent_profile):([a-z0-9][a-z0-9_-]{0,39})$/;
 const MIN_SECRET_LENGTH = 8;
 const MAX_SECRET_LENGTH = 16_384;
 
@@ -239,7 +239,7 @@ export class CredentialStore {
     if (
       typeof request !== "object" ||
       request === null ||
-      (request.kind !== "model" && request.kind !== "bot") ||
+      (request.kind !== "model" && request.kind !== "bot" && request.kind !== "agent_profile") ||
       typeof request.providerId !== "string" ||
       !PROVIDER_ID_PATTERN.test(request.providerId)
     ) {
@@ -274,7 +274,7 @@ export class CredentialStore {
 
   remove(kind: CredentialKind, providerId: string): DesktopCredentialStatus {
     if (
-      (kind !== "model" && kind !== "bot") ||
+      (kind !== "model" && kind !== "bot" && kind !== "agent_profile") ||
       typeof providerId !== "string" ||
       !PROVIDER_ID_PATTERN.test(providerId)
     ) {

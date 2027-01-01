@@ -22,6 +22,10 @@ let workerId: string;
 let token: { token: string; context: { id: string } };
 let baseUrl: string;
 const upstreamRequests: Array<Record<string, unknown>> = [];
+const upstreamAuthHeaders: Array<{
+  authorization: string | string[] | undefined;
+  xApiKey: string | string[] | undefined;
+}> = [];
 
 beforeEach(async () => {
   ctx = await createTestContext();
@@ -35,6 +39,10 @@ beforeEach(async () => {
     for await (const chunk of request) chunks.push(chunk as Buffer);
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
     upstreamRequests.push(body);
+    upstreamAuthHeaders.push({
+      authorization: request.headers.authorization,
+      xApiKey: request.headers["x-api-key"],
+    });
     response.writeHead(200, {
       "content-type": "text/event-stream",
       "cache-control": "no-store",
@@ -106,6 +114,7 @@ afterEach(async () => {
   upstream.close();
   await ctx.close();
   upstreamRequests.length = 0;
+  upstreamAuthHeaders.length = 0;
 });
 
 async function callBroker(
@@ -160,6 +169,46 @@ async function drainOrTimeout(
 }
 
 describe("ModelBrokerService", () => {
+  it("tunnels credentialCapability=none providers over loopback without reading or sending a key", async () => {
+    const providerRow = await ctx.app.db
+      .selectFrom("model_providers")
+      .select("base_url")
+      .where("id", "=", "mock")
+      .executeTakeFirstOrThrow();
+    await new ModelProviderService(ctx.app.db).upsert("local-none", {
+      baseUrl: providerRow.base_url,
+      api: "openai-completions",
+      credentialProviderId: "local-none-key",
+      credentialCapability: "none",
+      models: [{ id: "local-model" }],
+      enabled: true,
+    });
+    const noneToken = await tokens.issue({
+      workerId,
+      vmId: ctx.vmId,
+      sessionId: "fake-session-none",
+      providerId: "local-none",
+      model: "local-model",
+    });
+    const response = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${noneToken.token}`,
+      },
+      body: JSON.stringify({
+        model: "local-model",
+        stream: true,
+        messages: [{ role: "user", content: "hello local model" }],
+      }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("[DONE]");
+    expect(upstreamAuthHeaders).toEqual([{ authorization: undefined, xApiKey: undefined }]);
+    const requests = await broker.listRequests({ workerId });
+    expect(requests[0]).toMatchObject({ providerId: "local-none", status: "completed" });
+  });
+
   it("forwards streaming bytes with the host-held key and records usage", async () => {
     const result = await callBroker({
       model: "mock-cua",

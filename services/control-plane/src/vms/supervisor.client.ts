@@ -35,7 +35,8 @@ export interface SupervisorCreateSpec {
   cpuCount: number;
   memoryMb: number;
   diskSizeGb: number;
-  desktop: true;
+  /** False for the headless server edition; QEMU then attaches no display devices. */
+  desktop: boolean;
   qmpPort: 0;
   sshHostPort: 0;
   guestHostPort: 0;

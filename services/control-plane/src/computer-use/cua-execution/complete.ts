@@ -4,9 +4,12 @@ import {
   type CuaEvidenceResult,
   type GuestVerifyCheck,
   type TaskArtifactInput,
+  type TaskHandoffContent,
   type TaskTraceView,
 } from "@agent-in-box/protocol";
+import { HandoffService } from "../../governance/handoff.service";
 import { toHumanVerificationRecord } from "../../persistence/mappers";
+import { TaskHandoffRepository } from "../../persistence/repositories/task-handoff-repository";
 import { toApprovalRecord } from "../approval.service";
 import { PersistenceError } from "../../persistence/errors";
 import { nowIso } from "../../persistence/time";
@@ -23,6 +26,93 @@ import type { CuaTokenContext } from "../cua-token.service";
 import type { CuaExecutionDeps } from "./context";
 import * as guards from "./guards";
 import { screenshotRecord, storeScreenshot } from "./observe";
+
+const MAX_HANDOFF_FIELD_LENGTH = 4000;
+const HANDOFF_FIELDS = ["done", "left", "where", "gotchas", "next"] as const;
+const HANDOFF_CREDENTIAL_PATTERN = /api[_-]?key|secret|password/i;
+
+type CompletionHandoffInput = CuaCompleteRequest & { handoff?: unknown };
+
+/** Optional HandoffService attached to the shared execution deps by ComputerUseModule. */
+interface HandoffDeps extends CuaExecutionDeps {
+  handoffs?: HandoffService;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value) as object | null;
+  return prototype === Object.prototype || prototype === null;
+}
+
+function handoffField(value: unknown, label: string): string {
+  if (typeof value !== "string") {
+    throw new PersistenceError("validation_failed", `交接内容的 ${label} 必须为字符串`);
+  }
+  if (value.length > MAX_HANDOFF_FIELD_LENGTH) {
+    throw new PersistenceError("validation_failed", `交接内容的 ${label} 不能超过 4000 个字符`);
+  }
+  return value;
+}
+
+/**
+ * Validates an optional completion handoff without trusting the Worker-side
+ * tool schema. Returns null when no handoff was provided.
+ */
+export function validateCompletionHandoff(value: unknown): TaskHandoffContent | null {
+  if (value === undefined) return null;
+  if (!isPlainObject(value)) {
+    throw new PersistenceError("validation_failed", "交接内容必须为对象");
+  }
+  for (const key of Object.keys(value)) {
+    if (!(HANDOFF_FIELDS as readonly string[]).includes(key)) {
+      throw new PersistenceError("validation_failed", `交接内容包含不支持的字段：${key}`);
+    }
+  }
+  const rawDone = value.done;
+  if (typeof rawDone !== "string" || rawDone.trim().length === 0) {
+    throw new PersistenceError("validation_failed", "交接内容缺少必填字段 done");
+  }
+  const content: TaskHandoffContent = {
+    done: handoffField(rawDone, "done"),
+    left: value.left === undefined ? "" : handoffField(value.left, "left"),
+    where: value.where === undefined ? "" : handoffField(value.where, "where"),
+    gotchas: value.gotchas === undefined ? "" : handoffField(value.gotchas, "gotchas"),
+    next: value.next === undefined ? "" : handoffField(value.next, "next"),
+  };
+  for (const key of HANDOFF_FIELDS) {
+    if (HANDOFF_CREDENTIAL_PATTERN.test(content[key])) {
+      throw new PersistenceError("validation_failed", "交接内容不得包含凭据信息");
+    }
+  }
+  return content;
+}
+
+/** Binds HandoffService onto the shared execution deps; called by ComputerUseModule. */
+export function bindCompletionHandoffs(deps: CuaExecutionDeps, handoffs: HandoffService): void {
+  (deps as HandoffDeps).handoffs = handoffs;
+}
+
+function resolveHandoffs(deps: CuaExecutionDeps): HandoffService {
+  const bound = (deps as HandoffDeps).handoffs;
+  return bound ?? new HandoffService(deps.db, new TaskHandoffRepository(deps.db));
+}
+
+async function storeCompletionHandoff(
+  deps: CuaExecutionDeps,
+  taskId: string,
+  workerId: string,
+  content: TaskHandoffContent,
+): Promise<void> {
+  try {
+    await resolveHandoffs(deps).upsert(taskId, workerId, content);
+  } catch (error) {
+    deps.logger.warn(
+      `Task ${taskId} completed but storing the handoff failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+}
 
 export async function complete(
   deps: CuaExecutionDeps,
@@ -45,10 +135,12 @@ export async function complete(
       };
     }
   }
-  const initialBinding = await guards.requireBinding(deps, token, ["running"]);
+  const initialBinding = await guards.requireBinding(deps, token, ["running"], "Computer Use", {
+    allowServerEdition: true,
+  });
   const targetMeta = await deps.db
     .selectFrom("vm_instances")
-    .select("target_kind")
+    .select(["target_kind", "edition"])
     .where("id", "=", initialBinding.vmId)
     .executeTakeFirst();
   if (targetMeta?.target_kind === "ssh") {
@@ -57,13 +149,17 @@ export async function complete(
       "SSH 远程目标请使用 task_complete 工具提交远端文件/进程证据",
     );
   }
+  const serverEdition = targetMeta?.edition === "server";
   return guards.withTaskLock(deps, initialBinding.task.id, async () => {
-    const binding = await guards.requireBinding(deps, token, ["running"]);
+    const binding = await guards.requireBinding(deps, token, ["running"], "Computer Use", {
+      allowServerEdition: true,
+    });
     const policy = await deps.policies.effective(binding.projectId);
     const validationError = validateCompletion(input, policy);
     if (validationError) {
       throw new PersistenceError("validation_failed", validationError);
     }
+    const handoff = validateCompletionHandoff((input as CompletionHandoffInput).handoff);
     const execution = await guards.execution(deps, binding.task.id);
     if (!execution) throw new PersistenceError("conflict", "任务没有执行状态记录");
     if (new Date(execution.deadlineAt).getTime() <= deps.now().getTime()) {
@@ -93,6 +189,12 @@ export async function complete(
     let verificationError: string | null = null;
     for (const item of input.evidence) {
       if (item.type === "screenshot") {
+        if (serverEdition) {
+          // Never capture or read a screen on a headless VM: reject before any
+          // screenshot lookup or Guest observe call, reusing attempt accounting.
+          verificationError = "服务器版 VM 没有桌面，不支持截图证据，请提供 file 或 process 证据";
+          break;
+        }
         const record = await screenshotRecord(
           deps,
           binding.task.id,
@@ -239,7 +341,9 @@ export async function complete(
         );
       }
 
-      const current = await guards.requireBinding(deps, token, ["running"]);
+      const current = await guards.requireBinding(deps, token, ["running"], "Computer Use", {
+        allowServerEdition: true,
+      });
       const artifacts: TaskArtifactInput[] = [];
       for (const staged of stagedArtifacts) {
         artifacts.push(await staged.finalize());
@@ -260,6 +364,9 @@ export async function complete(
         { workerId: current.workerId, executionAttempt: current.executionAttempt },
       );
       committed = true;
+      if (handoff) {
+        await storeCompletionHandoff(deps, current.task.id, current.workerId, handoff);
+      }
       await deps.tasks.recordWorkerEvent(binding.task.id, "worker.completion_verified", {
         workerId: binding.workerId,
         evidence,

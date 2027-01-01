@@ -8,6 +8,7 @@ import {
   type OnModuleDestroy,
   type OnModuleInit,
 } from "@nestjs/common";
+import { listenOnFetchSafePort } from "../http/fetch-safe-port";
 import { PersistenceError } from "../persistence/errors";
 import { WorkspaceExecutionService } from "./workspace-execution.service";
 import { SshTargetRuntimeService } from "./ssh-target-runtime.service";
@@ -61,13 +62,23 @@ export class WorkspaceBrokerService implements OnModuleInit, OnModuleDestroy {
     if (!["127.0.0.1", "127.0.0.2", "localhost", "::1"].includes(this.host)) {
       throw new Error(`Workspace Broker 只允许绑定回环地址，当前为 ${this.host}`);
     }
-    await new Promise<void>((resolve, reject) => {
-      this.server.once("error", reject);
-      this.server.listen(this.requestedPort, this.host, () => {
-        this.server.off("error", reject);
-        resolve();
+    if (this.requestedPort === 0) {
+      await listenOnFetchSafePort(this.server, {
+        host: this.host,
+        onBlocked: () => {
+          for (const socket of this.sockets) socket.destroy();
+          this.sockets.clear();
+        },
       });
-    });
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        this.server.once("error", reject);
+        this.server.listen(this.requestedPort, this.host, () => {
+          this.server.off("error", reject);
+          resolve();
+        });
+      });
+    }
     this.listening = true;
     this.targets.setWorkspaceBrokerPortProvider(() => this.port);
   }

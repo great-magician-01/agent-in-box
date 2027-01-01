@@ -7,6 +7,7 @@ import type {
   IsoTimestamp,
   OsFamily,
   TaskStatus,
+  VmEdition,
   VmPowerState,
   WorkerStatus,
 } from "./common";
@@ -141,6 +142,11 @@ export interface VmCreateRequest {
    * "none" forces a plain image even when the profile is advertised.
    */
   provisioning?: "auto" | "none";
+  /**
+   * "desktop" (default) creates a graphical VM; "server" creates a headless
+   * VM without Computer Use and provisions from the linux-server-worker image.
+   */
+  edition?: VmEdition;
 }
 
 export interface VmProjectReference {

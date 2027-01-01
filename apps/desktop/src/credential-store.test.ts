@@ -153,4 +153,59 @@ describe("credential store", () => {
       "长度",
     );
   });
+
+  it("stores agent profile credentials separately from model credentials", () => {
+    const directory = temporaryDirectory();
+    const file = path.join(directory, "credentials.json");
+    const store = new CredentialStore({
+      filePath: file,
+      safeStorage: fakeSafeStorage(),
+      platform: "win32",
+      now: () => new Date("2026-11-10T00:00:00.000Z"),
+    });
+
+    store.save({ kind: "model", providerId: "shared", secret: "sk-model-secret-value" });
+    const status = store.save({
+      kind: "agent_profile",
+      providerId: "shared",
+      secret: "agent-profile-secret",
+    });
+
+    expect(status.providers).toEqual([
+      { kind: "agent_profile", providerId: "shared", updatedAt: "2026-11-10T00:00:00.000Z" },
+      { kind: "model", providerId: "shared", updatedAt: "2026-11-10T00:00:00.000Z" },
+    ]);
+    expect(readFileSync(file, "utf8")).not.toContain("agent-profile-secret");
+    expect(store.decrypt("agent_profile", "shared")).toBe("agent-profile-secret");
+    expect(store.decrypt("model", "shared")).toBe("sk-model-secret-value");
+
+    const afterRemove = store.remove("agent_profile", "shared");
+    expect(afterRemove.providers).toEqual([
+      { kind: "model", providerId: "shared", updatedAt: "2026-11-10T00:00:00.000Z" },
+    ]);
+    expect(store.decrypt("agent_profile", "shared")).toBeNull();
+    expect(store.decrypt("model", "shared")).toBe("sk-model-secret-value");
+  });
+
+  it("rejects unknown credential kinds and malformed provider ids", () => {
+    const directory = temporaryDirectory();
+    const store = new CredentialStore({
+      filePath: path.join(directory, "credentials.json"),
+      safeStorage: fakeSafeStorage(),
+      platform: "win32",
+    });
+
+    expect(() =>
+      store.save({
+        kind: "unknown" as never,
+        providerId: "shared",
+        secret: "long-enough-secret",
+      }),
+    ).toThrow("凭据类型");
+    expect(() =>
+      store.save({ kind: "agent_profile", providerId: "../escape", secret: "long-enough-secret" }),
+    ).toThrow("Provider");
+    expect(() => store.remove("unknown" as never, "shared")).toThrow("凭据类型");
+    expect(() => store.remove("agent_profile", "../escape")).toThrow("Provider");
+  });
 });

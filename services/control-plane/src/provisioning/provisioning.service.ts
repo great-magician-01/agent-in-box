@@ -11,6 +11,7 @@ import {
   type OnModuleInit,
 } from "@nestjs/common";
 import type { Kysely } from "kysely";
+import { listenOnFetchSafePort } from "../http/fetch-safe-port";
 import { DatabaseService } from "../persistence/database.service";
 import { PersistenceError } from "../persistence/errors";
 import type { DatabaseSchema } from "../persistence/schema";
@@ -18,7 +19,11 @@ import { nowIso } from "../persistence/time";
 import { KYSELY } from "../persistence/tokens";
 
 const DEFAULT_PORT = 6722;
-const PROFILE = "linux-desktop-worker";
+const DESKTOP_PROFILE = "linux-desktop-worker";
+const SERVER_PROFILE = "linux-server-worker";
+// The same guest runtime assets serve both editions; only the cloud-init
+// payload differs (desktop packages versus a headless server guest).
+const PROVISIONABLE_PROFILES = new Set([DESKTOP_PROFILE, SERVER_PROFILE]);
 const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 
 interface RuntimeAsset {
@@ -89,8 +94,8 @@ export class ProvisioningService implements OnModuleInit, OnModuleDestroy {
 
   availableFor(profile: string): boolean {
     return (
-      profile === PROFILE &&
-      this.manifest?.profile === PROFILE &&
+      PROVISIONABLE_PROFILES.has(profile) &&
+      PROVISIONABLE_PROFILES.has(this.manifest?.profile ?? "") &&
       this.unavailableReason === null &&
       this.server !== null
     );
@@ -103,35 +108,43 @@ export class ProvisioningService implements OnModuleInit, OnModuleDestroy {
     );
   }
 
-  contextFor(vmId: string): ProvisioningContext {
+  contextFor(vmId: string, profile: string = DESKTOP_PROFILE): ProvisioningContext {
     if (!this.secret || this.unavailableReason) {
       throw new PersistenceError("unavailable", this.unavailableMessage());
     }
     const token = createHmac("sha256", this.secret).update(vmId).digest("base64url");
     return {
       url: `http://10.0.2.2:${this.boundPort || this.port}/v1/${encodeURIComponent(vmId)}/${token}/`,
-      profile: PROFILE,
+      // Both editions share the same runtime assets, so only the profile string
+      // differs. Unknown profiles fall back to desktop to keep the URL total.
+      profile: PROVISIONABLE_PROFILES.has(profile) ? profile : DESKTOP_PROFILE,
     };
   }
 
-  async markInstalling(vmId: string): Promise<void> {
+  async markInstalling(vmId: string, profile: string = DESKTOP_PROFILE): Promise<void> {
     await this.db
       .updateTable("vm_instances")
       .set({
         provisioning_state: "installing",
-        provisioning_message: "Guest 正在安装桌面、Guest Agent 与 Worker",
+        provisioning_message:
+          profile === SERVER_PROFILE
+            ? "Guest 正在安装 Guest Agent 与 Worker（无桌面）"
+            : "Guest 正在安装桌面、Guest Agent 与 Worker",
       })
       .where("id", "=", vmId)
       .where("provisioning_state", "in", ["none", "waiting", "installing"])
       .execute();
   }
 
-  async markReady(vmId: string): Promise<void> {
+  async markReady(vmId: string, profile: string = DESKTOP_PROFILE): Promise<void> {
     await this.db
       .updateTable("vm_instances")
       .set({
         provisioning_state: "ready",
-        provisioning_message: "桌面、Guest Agent 与 Worker 已就绪",
+        provisioning_message:
+          profile === SERVER_PROFILE
+            ? "Guest Agent 与 Worker 已就绪（无桌面）"
+            : "桌面、Guest Agent 与 Worker 已就绪",
         guest_health: "healthy",
       })
       .where("id", "=", vmId)
@@ -188,7 +201,7 @@ export class ProvisioningService implements OnModuleInit, OnModuleDestroy {
     const manifest = parsed as GuestRuntimeManifest;
     if (
       manifest.schemaVersion !== 1 ||
-      manifest.profile !== PROFILE ||
+      !PROVISIONABLE_PROFILES.has(manifest.profile) ||
       !Array.isArray(manifest.assets)
     ) {
       throw new Error("Guest Runtime Manifest 不受支持");
@@ -235,13 +248,17 @@ export class ProvisioningService implements OnModuleInit, OnModuleDestroy {
         response.end("provisioning failed\n");
       });
     });
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(this.port, "127.0.0.1", () => {
-        server.off("error", reject);
-        resolve();
+    if (this.port === 0) {
+      await listenOnFetchSafePort(server, { host: "127.0.0.1" });
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(this.port, "127.0.0.1", () => {
+          server.off("error", reject);
+          resolve();
+        });
       });
-    });
+    }
     this.server = server;
     const address = server.address();
     this.boundPort = typeof address === "object" && address ? address.port : this.port;
@@ -272,20 +289,23 @@ export class ProvisioningService implements OnModuleInit, OnModuleDestroy {
     }
     const vm = await this.db
       .selectFrom("vm_instances")
-      .select(["id", "storage_root", "provisioning_state"])
+      .select(["id", "storage_root", "provisioning_state", "edition"])
       .where("id", "=", vmId)
       .executeTakeFirst();
     if (!vm) {
       this.send(response, 404, "text/plain", "vm not found");
       return;
     }
+    // Mirrors provisioningProfileFor() in vms/vm.service.ts: the guest edition
+    // decides which cloud-init payload is served for this VM.
+    const profile = vm.edition === "server" ? SERVER_PROFILE : DESKTOP_PROFILE;
     if (resource === "ready" || resource === "fail") {
       if (request.method !== "POST") {
         this.send(response, 405, "text/plain", "method not allowed");
         return;
       }
       if (resource === "ready") {
-        await this.markReady(vmId);
+        await this.markReady(vmId, profile);
       } else {
         const message = url.searchParams.get("message")?.trim() || "Guest provisioning failed";
         await this.markFailed(vmId, message);
@@ -316,8 +336,8 @@ export class ProvisioningService implements OnModuleInit, OnModuleDestroy {
       return;
     }
     if (resource === "user-data") {
-      await this.markInstalling(vmId);
-      this.send(response, 200, "text/yaml", this.buildUserData(vmId));
+      await this.markInstalling(vmId, profile);
+      this.send(response, 200, "text/yaml", this.buildUserData(vmId, profile));
       return;
     }
     if (resource === "assets" && segments.length >= 5) {
@@ -356,11 +376,27 @@ export class ProvisioningService implements OnModuleInit, OnModuleDestroy {
     return left.length === right.length && timingSafeEqual(left, right);
   }
 
-  private buildUserData(vmId: string): string {
-    const context = this.contextFor(vmId);
+  private buildUserData(vmId: string, profile: string = DESKTOP_PROFILE): string {
+    const context = this.contextFor(vmId, profile);
     const base = context.url;
-    const script = this.buildProvisionScript(base);
+    const script = this.buildProvisionScript(base, context.profile);
     const hostname = `aib-${vmId.slice(0, 8)}`;
+    const headless = context.profile === SERVER_PROFILE;
+    // A server guest has no display stack: keep only what the provisioner
+    // needs (tar -xJ needs xz-utils) and drop the desktop autologin user.
+    const packages = headless
+      ? ["curl", "ca-certificates", "xz-utils"]
+      : ["xfce4", "lightdm", "x11-xserver-utils", "dbus-x11", "curl", "ca-certificates"];
+    const users = headless
+      ? ["  - default"]
+      : [
+          "  - default",
+          "  - name: aib",
+          "    groups: [sudo, audio, video]",
+          "    shell: /bin/bash",
+          "    lock_passwd: true",
+          "    sudo: ALL=(ALL) NOPASSWD:ALL",
+        ];
     return [
       "#cloud-config",
       `hostname: ${hostname}`,
@@ -368,19 +404,9 @@ export class ProvisioningService implements OnModuleInit, OnModuleDestroy {
       "ssh_pwauth: false",
       "package_update: true",
       "packages:",
-      "  - xfce4",
-      "  - lightdm",
-      "  - x11-xserver-utils",
-      "  - dbus-x11",
-      "  - curl",
-      "  - ca-certificates",
+      ...packages.map((name) => `  - ${name}`),
       "users:",
-      "  - default",
-      "  - name: aib",
-      "    groups: [sudo, audio, video]",
-      "    shell: /bin/bash",
-      "    lock_passwd: true",
-      "    sudo: ALL=(ALL) NOPASSWD:ALL",
+      ...users,
       "write_files:",
       "  - path: /usr/local/sbin/aib-provision.sh",
       "    permissions: '0700'",
@@ -394,15 +420,39 @@ export class ProvisioningService implements OnModuleInit, OnModuleDestroy {
     ].join("\n");
   }
 
-  private buildProvisionScript(base: string): string {
+  private buildProvisionScript(base: string, profile: string = DESKTOP_PROFILE): string {
     const asset = (name: string): string => {
       const item = this.assets.get(name);
       if (!item) throw new Error(`missing guest runtime asset ${name}`);
       return `${base}assets/${encodeURIComponent(name)} ${item.sha256}`;
     };
+    const headless = profile === SERVER_PROFILE;
+    // LightDM autologin and the X11 wait loop only apply to a desktop guest: a
+    // server guest has no display manager and no X socket to wait for. The
+    // optional CUA extension is installed in both editions because it also
+    // provides the task completion and human verification tools.
+    const lightdmSetup = headless
+      ? ""
+      : `mkdir -p /etc/lightdm/lightdm.conf.d
+cat >/etc/lightdm/lightdm.conf.d/50-aib-autologin.conf <<'LIGHTDM'
+[Seat:*]
+autologin-user=aib
+autologin-user-timeout=0
+LIGHTDM
+chmod 0644 /etc/lightdm/lightdm.conf.d/50-aib-autologin.conf
+`;
+    const desktopSession = headless
+      ? ""
+      : `systemctl start lightdm || true
+for _ in $(seq 1 60); do
+  test -S /tmp/.X11-unix/X0 && break
+  sleep 2
+done
+`;
     return `#!/bin/bash
 set -Eeuo pipefail
 BASE='${base}'
+PROFILE='${profile}'
 fail() {
   local code=$?
   curl -fsS -X POST "\${BASE}fail?message=$(printf '%s' 'guest provisioning failed' | sed 's/ /%20/g')" || true
@@ -410,15 +460,9 @@ fail() {
 }
 trap fail ERR
 
-mkdir -p /opt/agent-in-box/provision /etc/agent-in-box /run/agent-in-box /etc/lightdm/lightdm.conf.d
-cat >/etc/lightdm/lightdm.conf.d/50-aib-autologin.conf <<'LIGHTDM'
-[Seat:*]
-autologin-user=aib
-autologin-user-timeout=0
-LIGHTDM
-chmod 0644 /etc/lightdm/lightdm.conf.d/50-aib-autologin.conf
+mkdir -p /opt/agent-in-box/provision /etc/agent-in-box /run/agent-in-box
 chmod 0700 /run/agent-in-box
-fetch() {
+${lightdmSetup}fetch() {
   local name=$1 url=$2 expected=$3 dest=$4
   curl -fsSL "\${url%% *}" -o "\${dest}"
   echo "\${expected}  \${dest}" | sha256sum -c -
@@ -465,12 +509,7 @@ bash /opt/agent-in-box/provision/install.sh \\
 
 systemctl daemon-reload
 systemctl enable --now agent-in-box-worker.service
-systemctl start lightdm || true
-for _ in $(seq 1 60); do
-  test -S /tmp/.X11-unix/X0 && break
-  sleep 2
-done
-systemctl enable --now agent-in-box-guest-agent.service
+${desktopSession}systemctl enable --now agent-in-box-guest-agent.service
 for _ in $(seq 1 30); do
   systemctl is-active --quiet agent-in-box-worker.service && \\
     systemctl is-active --quiet agent-in-box-guest-agent.service && break

@@ -1,0 +1,54 @@
+#cloud-config
+# Example only. Do not commit a real token. All __PLACEHOLDER__ values are
+# replaced by the Host provisioning pipeline. See README.md in this directory.
+#
+# Headless server-edition guest: no desktop packages, no display manager and
+# no autologin. The root-owned/read-only /opt/agent-in-box/provision directory
+# holds install.sh, the unit, worker.env.example and the three verified
+# packages, exactly like the desktop recipe under images/linux/cloud-init.
+#
+# Assumptions:
+# - a booted Ubuntu Linux server guest with systemd and cloud-init;
+# - the current directory is never used: every script and asset below is an
+#   absolute path;
+# - this per-VM Worker RPC token is NOT a provider API key and NOT a Model
+#   Broker token. The Host keeps its matching copy for RpcClient.
+
+users:
+  - default
+  - name: aib-worker
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: false
+
+write_files:
+  - path: /run/agent-in-box/rpc-token
+    owner: root:root
+    permissions: '0600'
+    content: |
+      __PER_VM_WORKER_RPC_TOKEN__
+  - path: /etc/agent-in-box/guest-agent.token
+    owner: root:root
+    permissions: '0600'
+    content: |
+      __PER_VM_GUEST_AGENT_TOKEN__
+
+runcmd:
+  - |-
+    set -eu
+    trap 'rm -f /run/agent-in-box/rpc-token' EXIT
+    # Optional: Chromium enables the browser capability; omit to keep the
+    # image filesystem/shell only.
+    # apt-get update && apt-get install -y --no-install-recommends chromium
+    bash /opt/agent-in-box/provision/install.sh \
+      --node-archive /opt/agent-in-box/provision/node-v24.18.0-linux-x64.tar.xz \
+      --node-sha256 __NODE_TARBALL_SHA256__ \
+      --pi-package /opt/agent-in-box/provision/earendil-works-pi-coding-agent-1.5.1.tgz \
+      --pi-sha256 __PI_TARBALL_SHA256__ \
+      --worker-bundle /opt/agent-in-box/provision/agent-runtime-worker.tar.gz \
+      --worker-sha256 __WORKER_BUNDLE_SHA256__ \
+      --unit-file /opt/agent-in-box/provision/agent-in-box-worker.service \
+      --rpc-token-file /run/agent-in-box/rpc-token
+    systemctl daemon-reload
+    systemctl enable --now agent-in-box-guest-agent.service
+    systemctl start agent-in-box-worker.service

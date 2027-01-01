@@ -8,6 +8,9 @@ import {
   developmentSystemPrompt,
   modelInputs,
   normalizeResumeMode,
+  offlineNativeSystemPrompt,
+  headlessSystemPrompt,
+  remoteWorkspaceSystemPrompt,
   resumeBrief,
   summarySystemPrompt,
   systemPromptForOs,
@@ -38,6 +41,61 @@ describe("worker runtime policy", () => {
     expect(systemPromptForOs("custom", "windows")).toBe("custom");
     expect(developmentSystemPrompt("base", false)).toBe("base");
     expect(developmentSystemPrompt("base", true)).toContain("plugin_development_scaffold");
+  });
+
+  it("keeps desktop tools out of headless prompts and requires vm_task_complete file/process evidence", () => {
+    const prompt = headlessSystemPrompt("Worker inside the guest VM", "linux");
+    expect(prompt).toContain("server edition guest");
+    expect(prompt).toContain("filesystem and shell tools");
+    expect(prompt).toContain("Linux VM");
+    expect(prompt).toContain("vm_task_complete");
+    expect(prompt).toContain("CRITICAL completion rule");
+    expect(prompt).toContain("file");
+    expect(prompt).toContain("process");
+    expect(prompt).toContain("handoff");
+    for (const desktop of [
+      "vm_screenshot",
+      "vm_click",
+      "vm_type_text",
+      "vm_keypress",
+      "vm_request_human_verification",
+      "Operate the guest desktop",
+      "Computer Use tools when",
+      "call the human verification tool",
+    ]) {
+      expect(prompt).not.toContain(desktop);
+    }
+
+    const summary = summarySystemPrompt("base", "did work", false, true);
+    expect(summary).toContain("filesystem and shell tools");
+    expect(summary).toContain("vm_task_complete");
+    expect(summary).not.toContain("vm_screenshot");
+
+    const brief = resumeBrief("native", environment, null, false, true);
+    expect(brief).toContain("server-edition VM without a desktop");
+    expect(brief).not.toContain("screenshot");
+    expect(brief).not.toContain("The attached image");
+  });
+
+  it("tells remote Workspace Workers to attach a handoff on completion", () => {
+    const prompt = remoteWorkspaceSystemPrompt("/workspace", "/bin/bash");
+    expect(prompt).toContain("successor");
+    expect(prompt).toContain("handoff");
+    expect(prompt).toContain("task_complete");
+  });
+
+  it("describes workspace freedom and dangerous-action pause rules for offline Workers", () => {
+    const prompt = offlineNativeSystemPrompt("/srv/workspace");
+    expect(prompt).toContain("/srv/workspace");
+    expect(prompt).toContain("dedicated unprivileged user");
+    expect(prompt).toContain("request_decision");
+    expect(prompt).toContain("git push");
+    expect(prompt).toContain("sudo");
+    expect(prompt).toContain("SSH keys");
+    expect(prompt).toContain("task_complete");
+    expect(prompt).toContain("handoff");
+    expect(prompt).toContain("time budget");
+    expect(prompt).toContain("aborted");
   });
 
   it("preserves legacy multimodal defaults and rejects text-only models", () => {

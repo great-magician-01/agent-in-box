@@ -5,6 +5,7 @@ import type {
   DesktopCredentialStatus,
   ModelConfigurationUpdate,
   ModelConfigurationView,
+  ModelCredentialCapability,
   ModelDefinition,
   ModelProviderView,
   ModelSelection,
@@ -32,11 +33,18 @@ const API_LABELS: Record<WorkerModelApi, string> = {
   "anthropic-messages": "Anthropic Messages",
 };
 
+const CREDENTIAL_CAPABILITY_LABELS: Record<ModelCredentialCapability, string> = {
+  scoped: "可签子密钥",
+  main_only: "仅主密钥",
+  none: "无鉴权",
+};
+
 interface ProviderDraft {
   id: string;
   baseUrl: string;
   api: WorkerModelApi;
   credentialProviderId: string;
+  credentialCapability: ModelCredentialCapability;
   models: ModelDefinition[];
   enabled: boolean;
 }
@@ -47,6 +55,7 @@ function emptyDraft(): ProviderDraft {
     baseUrl: "",
     api: "openai-completions",
     credentialProviderId: "",
+    credentialCapability: "main_only",
     models: [...EMPTY_MODELS],
     enabled: true,
   };
@@ -58,6 +67,7 @@ function draftFromProvider(provider: ModelProviderView): ProviderDraft {
     baseUrl: provider.baseUrl,
     api: provider.api,
     credentialProviderId: provider.credentialProviderId,
+    credentialCapability: provider.credentialCapability,
     models: provider.models.map((model) => ({ ...model })),
     enabled: provider.enabled,
   };
@@ -162,6 +172,7 @@ export function ModelSettings({
       baseUrl: preset.baseUrl,
       api: preset.api,
       credentialProviderId: preset.id,
+      credentialCapability: "main_only",
       models: preset.models.map((model) => ({ ...model })),
       enabled: true,
     });
@@ -214,6 +225,7 @@ export function ModelSettings({
         baseUrl: draft.baseUrl.trim(),
         api: draft.api,
         credentialProviderId,
+        credentialCapability: draft.credentialCapability,
         models,
         enabled: draft.enabled,
       });
@@ -617,6 +629,26 @@ export function ModelSettings({
                   value={draft.credentialProviderId}
                   onChange={(event) => updateDraft({ credentialProviderId: event.target.value })}
                 />
+              </label>
+              <label className="field">
+                <span>凭据能力</span>
+                <Select
+                  value={draft.credentialCapability}
+                  aria-label="凭据能力"
+                  onChange={(event) =>
+                    updateDraft({
+                      credentialCapability: event.target.value as ModelCredentialCapability,
+                    })
+                  }
+                >
+                  <option value="scoped">{CREDENTIAL_CAPABILITY_LABELS.scoped}</option>
+                  <option value="main_only">{CREDENTIAL_CAPABILITY_LABELS.main_only}</option>
+                  <option value="none">{CREDENTIAL_CAPABILITY_LABELS.none}</option>
+                </Select>
+                <small className="muted">
+                  可签子密钥：直连 Worker
+                  使用独立子密钥；仅主密钥：直连会拿到主密钥；无鉴权：网关不校验密钥，首版只支持隧道模式，禁止直连档案（隧道请求不读取也不发送密钥）。
+                </small>
               </label>
               <div className="row sp-row-inline">
                 <div className="row-main">

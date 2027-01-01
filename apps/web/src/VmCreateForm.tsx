@@ -58,6 +58,25 @@ export function VmCreateForm({
                 </span>
               </div>
               <div className="field">
+                <label htmlFor="vm-edition">版本</label>
+                <Select
+                  id="vm-edition"
+                  value={policy.edition}
+                  onChange={(event) =>
+                    form.setEdition(event.target.value === "server" ? "server" : "desktop")
+                  }
+                  aria-describedby="vm-edition-hint"
+                >
+                  <option value="desktop">桌面版</option>
+                  <option value="server">服务器版（无桌面）</option>
+                </Select>
+                <span className="help" id="vm-edition-hint">
+                  {policy.edition === "server"
+                    ? "服务器版没有桌面，Computer Use 不可用；需要 provisioning profile 为 linux-server-worker 的镜像。"
+                    : "桌面版提供图形桌面与 Computer Use。"}
+                </span>
+              </div>
+              <div className="field">
                 <label htmlFor="vm-image">客户机镜像</label>
                 <Select
                   id="vm-image"

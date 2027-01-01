@@ -107,6 +107,14 @@ const coordinateSpace = Type.Optional(
 );
 
 export default function registerComputerUse(pi) {
+  if (process.env.AGENT_IN_BOX_CUA_COMPLETION_ONLY === "1") {
+    // Server-edition (headless) VM: only the completion tool is registered.
+    // The host CUA broker independently rejects all desktop endpoints and
+    // screen evidence for server-edition VM tokens.
+    registerTaskCompleteTool(pi, true);
+    return;
+  }
+
   pi.registerTool({
     name: "vm_screenshot",
     label: "VM Screenshot",
@@ -288,17 +296,25 @@ export default function registerComputerUse(pi) {
     },
   });
 
+  registerTaskCompleteTool(pi, false);
+}
+
+function registerTaskCompleteTool(pi, completionOnly) {
   pi.registerTool({
     name: "vm_task_complete",
     label: "Complete Task",
-    description:
-      "Declare completion with independent evidence. Provide at least one file/process assertion; a screenshotId is auxiliary evidence and is not sufficient by itself.",
+    description: completionOnly
+      ? "Declare task completion with independent guest evidence. Provide 1-8 file (absolute path plus sizeBytes and/or sha256 matching the actual file) or process (exact name) evidence items; screen evidence is not supported on this VM. The host independently verifies every item before accepting completion and downloads declared artifacts. Do not call for partial progress or unverified claims. Include a handoff when the task has a successor or its context would otherwise be lost: what was done, what is left, where things are, gotchas, and the next step."
+      : "Declare completion with independent evidence. Provide at least one file/process assertion; a screenshotId is auxiliary evidence and is not sufficient by itself. " +
+        "Include a handoff when the task has a successor or its context would otherwise be lost: what was done, what is left, where things are, gotchas, and the next step.",
     parameters: Type.Object({
       summary: Type.String({ description: "What was accomplished" }),
       evidence: Type.Array(
         Type.Object({
-          type: Type.String({ description: "screenshot, file or process" }),
-          screenshotId: Type.Optional(Type.String()),
+          type: Type.String({
+            description: completionOnly ? "file or process" : "screenshot, file or process",
+          }),
+          ...(completionOnly ? {} : { screenshotId: Type.Optional(Type.String()) }),
           path: Type.Optional(Type.String({ description: "absolute guest path" })),
           sha256: Type.Optional(Type.String()),
           sizeBytes: Type.Optional(Type.Number()),
@@ -320,6 +336,17 @@ export default function registerComputerUse(pi) {
           { maxItems: 8 },
         ),
       ),
+      handoff: Type.Optional(
+        Type.Object({
+          done: Type.String({ description: "What was done", minLength: 1, maxLength: 4000 }),
+          left: Type.Optional(Type.String({ description: "What is left", maxLength: 4000 })),
+          where: Type.Optional(Type.String({ description: "Where things are", maxLength: 4000 })),
+          gotchas: Type.Optional(
+            Type.String({ description: "Gotchas to watch out for", maxLength: 4000 }),
+          ),
+          next: Type.Optional(Type.String({ description: "Next step", maxLength: 4000 })),
+        }),
+      ),
     }),
     async execute(id, params, signal) {
       const result = await broker(
@@ -328,6 +355,7 @@ export default function registerComputerUse(pi) {
           summary: params.summary,
           evidence: params.evidence,
           ...(params.artifacts ? { artifacts: params.artifacts } : {}),
+          ...(params.handoff ? { handoff: params.handoff } : {}),
           requestId: `tool-${createHash("sha256")
             .update(String(id ?? ""))
             .digest("hex")}`,

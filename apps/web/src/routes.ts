@@ -12,6 +12,8 @@ export type AppView =
 
 export type SettingsSection =
   | "models"
+  | "agents"
+  | "principles"
   | "general"
   | "runtime"
   | "plugins"
@@ -44,6 +46,8 @@ const VIEWS = new Set<AppView>([
 
 const SETTINGS = new Set<SettingsSection>([
   "models",
+  "agents",
+  "principles",
   "general",
   "runtime",
   "plugins",

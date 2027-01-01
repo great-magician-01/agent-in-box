@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import type { ResourceReport, VmInstanceView } from "@agent-in-box/protocol";
 import { GUEST_HEALTH_LABELS, TASK_STATUS_LABELS, formatBytes, formatDate } from "../format";
 import {
@@ -8,17 +9,32 @@ import {
 } from "../vm-manager.policy";
 import { WORKER_STATUS_LABELS } from "./types";
 
+// Kept in its own chunk so the VM detail bundle stays inside its budget.
+const VmMemoryReserveSection = lazy(() =>
+  import("./VmMemoryReserveSection").then((module) => ({
+    default: module.VmMemoryReserveSection,
+  })),
+);
+
 export function VmOverview({
   view,
   supervisorAvailable,
   resources,
+  onMemoryReserveSaved,
 }: {
   view: VmInstanceView;
   supervisorAvailable: boolean;
   resources: ResourceReport | null;
+  onMemoryReserveSaved?: ((next: VmInstanceView) => void) | undefined;
 }): React.JSX.Element {
   if (view.vm.targetKind === "ssh") {
-    return <SshTargetOverview view={view} supervisorAvailable={supervisorAvailable} />;
+    return (
+      <SshTargetOverview
+        view={view}
+        supervisorAvailable={supervisorAvailable}
+        onMemoryReserveSaved={onMemoryReserveSaved}
+      />
+    );
   }
   const runtime = view.runtime;
   const health = guestHealthFor(view, supervisorAvailable);
@@ -72,6 +88,8 @@ export function VmOverview({
           </div>
         )}
         <dl className="kv vm-facts">
+          <dt>版本</dt>
+          <dd>{view.vm.edition === "server" ? "服务器版（无桌面）" : "桌面版"}</dd>
           <dt>电源状态</dt>
           <dd>{powerLabelFor(view, supervisorAvailable)}</dd>
           <dt>客户机健康</dt>
@@ -203,6 +221,10 @@ export function VmOverview({
           <p className="muted small">当前没有活跃 Worker。</p>
         )}
       </section>
+
+      <Suspense fallback={null}>
+        <VmMemoryReserveSection key={view.vm.id} view={view} onSaved={onMemoryReserveSaved} />
+      </Suspense>
     </div>
   );
 }
@@ -210,9 +232,11 @@ export function VmOverview({
 function SshTargetOverview({
   view,
   supervisorAvailable,
+  onMemoryReserveSaved,
 }: {
   view: VmInstanceView;
   supervisorAvailable: boolean;
+  onMemoryReserveSaved?: ((next: VmInstanceView) => void) | undefined;
 }): React.JSX.Element {
   const ssh = view.ssh;
   return (
@@ -315,6 +339,10 @@ function SshTargetOverview({
           <p className="muted small">当前没有活跃 Worker。</p>
         )}
       </section>
+
+      <Suspense fallback={null}>
+        <VmMemoryReserveSection key={view.vm.id} view={view} onSaved={onMemoryReserveSaved} />
+      </Suspense>
     </div>
   );
 }

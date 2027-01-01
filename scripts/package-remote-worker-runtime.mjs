@@ -27,6 +27,7 @@ import {
   verifyPiIntegrity,
 } from "./package-router-runtime.mjs";
 import {
+  WORKER_RUNTIME_DIST_FILES,
   WORKER_RUNTIME_EXTENSION_FILES,
   buildWorkerRuntimeStaging,
 } from "./package-worker-runtime.mjs";
@@ -987,6 +988,7 @@ async function assertRequiredEntrypoints(staging) {
     REMOTE_WORKER_PATHS.execRunner,
     REMOTE_WORKER_PATHS.verifyEvidence,
     ...REQUIRED_REMOTE_EXTENSION_PATHS,
+    ...WORKER_RUNTIME_DIST_FILES.map((name) => `worker/dist/${name}`),
     "worker/package.json",
     "worker/node_modules/@agent-in-box/plugin-runtime/package.json",
     "worker/plugin-template/package.json",
@@ -1054,6 +1056,7 @@ async function verifyCreatedArchive(archive, archiveDirectory) {
     REMOTE_WORKER_PATHS.execRunner,
     REMOTE_WORKER_PATHS.verifyEvidence,
     ...REQUIRED_REMOTE_EXTENSION_PATHS,
+    ...WORKER_RUNTIME_DIST_FILES.map((name) => `worker/dist/${name}`),
   ]) {
     if (!present.has(required)) {
       throw new Error(`created remote Worker archive is missing entry: ${required}`);

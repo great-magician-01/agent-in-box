@@ -1,0 +1,214 @@
+/* Agent 档案、决策原则与任务验收只读面板。 */
+
+body .agent-profiles > .card,
+body .principles-page > .card {
+  padding: 0;
+}
+
+.agent-profile-list,
+.principle-list {
+  display: grid;
+  gap: 10px;
+}
+
+.agent-profile-card,
+.principle-card {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+
+.agent-profile-card-head,
+.principle-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.agent-profile-card h3,
+.principle-card h4 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.principle-card h4 {
+  font-size: 14px;
+}
+
+.agent-profile-actions,
+.principle-actions {
+  align-items: center;
+  gap: 4px;
+}
+
+.agent-profile-facts {
+  font-size: 13px;
+  gap: 6px 18px;
+}
+
+.agent-profile-facts dt,
+.agent-profile-facts dd {
+  margin: 0;
+}
+
+.principle-statement {
+  margin: 4px 0 0;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.principle-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.principle-card > p.muted {
+  margin: 0;
+}
+
+.principle-group {
+  display: grid;
+  gap: 10px;
+}
+
+.principle-group > h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.principle-group + .principle-group {
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.principle-group-empty {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px dashed var(--border);
+  border-radius: var(--r-md);
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.governance-dialog {
+  width: min(720px, 96vw);
+}
+
+.governance-fields {
+  gap: 12px;
+}
+
+/* ---------- 任务验收（详情只读） ---------- */
+
+.acceptance-tab {
+  display: grid;
+  gap: 14px;
+}
+
+.acceptance-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.acceptance-item,
+.acceptance-review,
+.acceptance-handoff {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+.acceptance-item-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.acceptance-item-head strong {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.acceptance-item-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.acceptance-notes {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.acceptance-label {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.acceptance-gaps {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.acceptance-handoff .kv {
+  font-size: 13px;
+  gap: 6px 14px;
+}
+
+.acceptance-handoff > p {
+  margin: 0;
+}
+
+body .tasks-page .acceptance-tab .empty {
+  padding: 18px 12px;
+}
+
+body .tasks-page .acceptance-tab .empty h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+@media (max-width: 720px) {
+  .governance-dialog .two-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

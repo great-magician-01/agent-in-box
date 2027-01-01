@@ -8,6 +8,7 @@ import type {
   ModelSelectionConfig,
   OnboardingState,
   ResourcePolicy,
+  RouterAutonomyPolicy,
   SecuritySettings,
   WorkerLifecyclePolicy,
 } from "@agent-in-box/protocol";
@@ -21,12 +22,19 @@ import { KYSELY } from "../persistence/tokens";
 import type { DatabaseExecutor } from "../persistence/executor";
 import type { DatabaseSchema } from "../persistence/schema";
 import {
+  DEFAULT_ROUTER_AUTONOMY_POLICY,
   DEFAULT_SECURITY_SETTINGS,
   DEFAULT_VM_IDLE_SUSPEND_TIMEOUT_MS,
   DEFAULT_WORKER_LIFECYCLE_POLICY,
+  MAX_ROUTER_AUTONOMY_INTERVAL_MS,
+  MAX_ROUTER_AUTONOMY_NO_OPS,
+  MAX_ROUTER_AUTONOMY_TURNS_PER_HOUR,
   MAX_VM_IDLE_SUSPEND_TIMEOUT_MS,
   MAX_WORKER_IDLE_TIMEOUT_MS,
   MIN_HOST_RESERVE_BYTES,
+  MIN_ROUTER_AUTONOMY_INTERVAL_MS,
+  MIN_ROUTER_AUTONOMY_NO_OPS,
+  MIN_ROUTER_AUTONOMY_TURNS_PER_HOUR,
   MIN_SOFT_MEMORY_BUDGET_BYTES,
   MIN_VM_IDLE_SUSPEND_TIMEOUT_MS,
   MIN_WORKER_IDLE_TIMEOUT_MS,
@@ -38,6 +46,7 @@ export const SETTINGS_KEYS = {
   resourcePolicy: "resourcePolicy",
   security: "security",
   workerLifecycle: "workerLifecycle",
+  routerAutonomy: "routerAutonomy",
   retention: "retention",
   preferredModelProvider: "preferredModelProvider",
   credentialsConfigured: "credentialsConfigured",
@@ -240,6 +249,58 @@ export function normalizeWorkerLifecyclePolicy(raw: unknown): WorkerLifecyclePol
   };
 }
 
+export function normalizeRouterAutonomyPolicy(raw: unknown): RouterAutonomyPolicy {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new PersistenceError("validation_failed", "Router 自主策略缺失");
+  }
+  const input = raw as Record<string, unknown>;
+  if (typeof input.enabled !== "boolean") {
+    throw new PersistenceError("validation_failed", "Router 自主回合开关无效");
+  }
+  const maxTurnsPerHour = input.maxTurnsPerHour;
+  if (
+    typeof maxTurnsPerHour !== "number" ||
+    !Number.isInteger(maxTurnsPerHour) ||
+    maxTurnsPerHour < MIN_ROUTER_AUTONOMY_TURNS_PER_HOUR ||
+    maxTurnsPerHour > MAX_ROUTER_AUTONOMY_TURNS_PER_HOUR
+  ) {
+    throw new PersistenceError(
+      "validation_failed",
+      `每小时最多回合数必须为 ${MIN_ROUTER_AUTONOMY_TURNS_PER_HOUR}～${MAX_ROUTER_AUTONOMY_TURNS_PER_HOUR} 的整数`,
+    );
+  }
+  const maxConsecutiveNoOps = input.maxConsecutiveNoOps;
+  if (
+    typeof maxConsecutiveNoOps !== "number" ||
+    !Number.isInteger(maxConsecutiveNoOps) ||
+    maxConsecutiveNoOps < MIN_ROUTER_AUTONOMY_NO_OPS ||
+    maxConsecutiveNoOps > MAX_ROUTER_AUTONOMY_NO_OPS
+  ) {
+    throw new PersistenceError(
+      "validation_failed",
+      `连续无操作回合上限必须为 ${MIN_ROUTER_AUTONOMY_NO_OPS}～${MAX_ROUTER_AUTONOMY_NO_OPS} 的整数`,
+    );
+  }
+  const minIntervalMs = input.minIntervalMs;
+  if (
+    typeof minIntervalMs !== "number" ||
+    !Number.isInteger(minIntervalMs) ||
+    minIntervalMs < MIN_ROUTER_AUTONOMY_INTERVAL_MS ||
+    minIntervalMs > MAX_ROUTER_AUTONOMY_INTERVAL_MS
+  ) {
+    throw new PersistenceError(
+      "validation_failed",
+      `最小自主回合间隔必须为 ${MIN_ROUTER_AUTONOMY_INTERVAL_MS}～${MAX_ROUTER_AUTONOMY_INTERVAL_MS} ms 的整数`,
+    );
+  }
+  return {
+    enabled: input.enabled,
+    maxTurnsPerHour,
+    maxConsecutiveNoOps,
+    minIntervalMs,
+  };
+}
+
 @Injectable()
 export class SettingsService {
   constructor(
@@ -316,6 +377,24 @@ export class SettingsService {
       (await this.getJson<WorkerLifecyclePolicy>(SETTINGS_KEYS.workerLifecycle)) ??
       DEFAULT_WORKER_LIFECYCLE_POLICY
     );
+  }
+
+  async routerAutonomyPolicy(): Promise<RouterAutonomyPolicy> {
+    const stored = await this.getJson<unknown>(SETTINGS_KEYS.routerAutonomy);
+    if (stored === undefined) return DEFAULT_ROUTER_AUTONOMY_POLICY;
+    return normalizeRouterAutonomyPolicy(stored);
+  }
+
+  async updateRouterAutonomyPolicy(
+    patch: Partial<RouterAutonomyPolicy>,
+  ): Promise<RouterAutonomyPolicy> {
+    if (typeof patch !== "object" || patch === null || Array.isArray(patch)) {
+      throw new PersistenceError("validation_failed", "Router 自主策略必须是对象");
+    }
+    const current = await this.routerAutonomyPolicy();
+    const next = normalizeRouterAutonomyPolicy({ ...current, ...patch });
+    await this.setJson(SETTINGS_KEYS.routerAutonomy, next);
+    return next;
   }
 
   async retentionSettingsState(): Promise<RetentionSettingsState> {

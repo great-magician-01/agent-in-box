@@ -164,6 +164,12 @@ export interface GuestVersionHandshake {
   compatibilityError?: string;
 }
 
+export interface GuestMemoryStats {
+  totalBytes: number;
+  availableBytes: number;
+  source: "proc_meminfo" | "global_memory_status" | "unavailable";
+}
+
 export interface GuestHeartbeat {
   status: "ok" | "degraded";
   protocolVersion: string;
@@ -178,6 +184,8 @@ export interface GuestHeartbeat {
   displayServer?: string;
   sessionState?: GuestSessionState;
   desktopError?: string;
+  /** Guest memory telemetry; absent when talking to an older Guest Agent. */
+  memory?: GuestMemoryStats;
 }
 
 export interface GuestScreenshot {

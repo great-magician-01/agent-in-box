@@ -2,9 +2,16 @@ import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { GuestDesktopInfo, GuestScreenshot, GuestVerifyRequest } from "@agent-in-box/protocol";
+import type {
+  CuaCompleteRequest,
+  GuestDesktopInfo,
+  GuestScreenshot,
+  GuestVerifyRequest,
+} from "@agent-in-box/protocol";
+import { HandoffService } from "../governance/handoff.service";
 import { LeaseRepository } from "../persistence/repositories/lease-repository";
 import { OutboxRepository } from "../persistence/repositories/outbox-repository";
+import { TaskHandoffRepository } from "../persistence/repositories/task-handoff-repository";
 import { TaskRepository } from "../persistence/repositories/task-repository";
 import { WorkerRepository } from "../persistence/repositories/worker-repository";
 import { LeaseService } from "../persistence/services/lease-service";
@@ -15,6 +22,7 @@ import { SettingsService } from "../settings/settings.service";
 import type { GuestService } from "../vms/guest.service";
 import type { TaskFileService } from "../tasks/task-file.service";
 import { ApprovalService } from "./approval.service";
+import { bindCompletionHandoffs } from "./cua-execution/complete";
 import { CuaExecutionService } from "./cua-execution.service";
 import { CuaPolicyService } from "./cua-policy.service";
 import { CuaTokenService, type CuaTokenContext } from "./cua-token.service";
@@ -217,6 +225,81 @@ describe("CuaExecutionService", () => {
       internal.rememberScreenshot("huge", "x".repeat(20));
       expect(internal.screenshotCache.has("huge")).toBe(false);
       expect(internal.screenshotCache.has("b")).toBe(true);
+    } finally {
+      await h.ctx.close();
+    }
+  });
+
+  it("blocks desktop Computer Use on server-edition VMs while allowing only verified file/process completion", async () => {
+    const h = await createHarness();
+    const observeSpy = vi.spyOn(h.guest, "observe");
+    try {
+      await h.ctx.app.db
+        .updateTable("vm_instances")
+        .set({ edition: "server" })
+        .where("id", "=", h.ctx.vmId)
+        .execute();
+      const expected = {
+        code: "desktop_unavailable",
+        message: "服务器版 VM 没有桌面，Computer Use 不可用",
+      };
+      await expect(h.cua.observe(h.token)).rejects.toMatchObject(expected);
+      await expect(
+        h.cua.act(h.token, { action: { type: "click", point: { x: 10, y: 10 } } }),
+      ).rejects.toMatchObject(expected);
+      await expect(
+        h.cua.requestHumanVerification(h.token, {
+          reason: "需要人工扫码",
+          screenshotId: "observation-1",
+        }),
+      ).rejects.toMatchObject(expected);
+
+      // Completion is allowed, but still enforces evidence rules and refuses screen evidence.
+      await expect(
+        h.cua.complete(h.token, { summary: "服务器任务", evidence: [] }),
+      ).rejects.toMatchObject({ code: "validation_failed" });
+      await expect(
+        h.cua.complete(h.token, {
+          summary: "服务器任务",
+          evidence: [
+            { type: "screenshot", screenshotId: "observation-1" },
+            { type: "process", name: "nginx" },
+          ],
+        }),
+      ).rejects.toMatchObject({
+        code: "validation_failed",
+        message: expect.stringContaining("不支持截图证据"),
+      });
+      expect(h.guest.verifyCalls).toHaveLength(0);
+      expect(observeSpy).not.toHaveBeenCalled();
+
+      const completed = await h.cua.complete(h.token, {
+        summary: "服务已写入报告并运行",
+        evidence: [
+          {
+            type: "file",
+            path: "/home/worker/workspace/report.txt",
+            sha256: "A".repeat(64),
+            sizeBytes: 12,
+          },
+          { type: "process", name: "nginx" },
+        ],
+      });
+      expect(completed.completed).toBe(true);
+      expect(h.guest.verifyCalls).toHaveLength(1);
+      expect(h.guest.verifyCalls[0]?.checks).toEqual([
+        {
+          type: "file",
+          path: "/home/worker/workspace/report.txt",
+          sha256: "a".repeat(64),
+          sizeBytes: 12,
+        },
+        { type: "process", name: "nginx" },
+      ]);
+      expect((await h.tasks.get(h.taskId))?.status).toBe("completed");
+      expect((await h.cua.execution(h.taskId))?.outcome).toBe("completed");
+      expect(observeSpy).not.toHaveBeenCalled();
+      expect(h.guest.inputCalls).toHaveLength(0);
     } finally {
       await h.ctx.close();
     }
@@ -734,6 +817,116 @@ describe("CuaExecutionService", () => {
     expect(events).toEqual(expect.arrayContaining(["worker.completion_verified"]));
   });
 
+  it("stores an optional handoff attached to vm_task_complete completion", async () => {
+    const h = harness!;
+    const handoffs = new HandoffService(h.ctx.app.db, new TaskHandoffRepository(h.ctx.app.db));
+    const completed = await h.cua.complete(h.token, {
+      summary: "报告已保存",
+      evidence: [
+        {
+          type: "file",
+          path: "/home/worker/workspace/report.txt",
+          sha256: "a".repeat(64),
+          sizeBytes: 12,
+        },
+      ],
+      handoff: {
+        done: "保存了报告",
+        left: "还未上传",
+        where: "/home/worker/workspace/report.txt",
+        gotchas: "路径大小写敏感",
+        next: "回传文件",
+      },
+    } as CuaCompleteRequest & { handoff: unknown });
+    expect(completed.completed).toBe(true);
+    expect((await h.tasks.get(h.taskId))?.status).toBe("completed");
+    const saved = await handoffs.latest(h.taskId);
+    expect(saved?.workerId).toBe(h.workerId);
+    expect(saved?.content).toEqual({
+      done: "保存了报告",
+      left: "还未上传",
+      where: "/home/worker/workspace/report.txt",
+      gotchas: "路径大小写敏感",
+      next: "回传文件",
+    });
+  });
+
+  it("rejects an invalid vm_task_complete handoff without verifying or completing", async () => {
+    const h = harness!;
+    const handoffs = new HandoffService(h.ctx.app.db, new TaskHandoffRepository(h.ctx.app.db));
+    const base = {
+      summary: "报告已保存",
+      evidence: [
+        {
+          type: "file" as const,
+          path: "/home/worker/workspace/report.txt",
+          sha256: "a".repeat(64),
+          sizeBytes: 12,
+        },
+      ],
+    };
+    for (const handoff of [
+      { left: "缺少 done" },
+      { done: "x", left: 5 },
+      { done: "x".repeat(4001) },
+      { done: "x", extra: "y" },
+      "not-an-object",
+    ]) {
+      await expect(
+        h.cua.complete(h.token, { ...base, handoff } as CuaCompleteRequest & { handoff: unknown }),
+      ).rejects.toMatchObject({ code: "validation_failed" });
+      expect((await h.tasks.get(h.taskId))?.status).toBe("running");
+    }
+    expect(h.guest.verifyCalls).toHaveLength(0);
+    expect(await handoffs.latest(h.taskId)).toBeNull();
+  });
+
+  it("rejects a vm_task_complete handoff containing credentials without completing", async () => {
+    const h = harness!;
+    const handoffs = new HandoffService(h.ctx.app.db, new TaskHandoffRepository(h.ctx.app.db));
+    for (const handoff of [
+      { done: "password=hunter2" },
+      { done: "已完成", gotchas: "secret=hunter2" },
+    ]) {
+      await expect(
+        h.cua.complete(h.token, {
+          summary: "报告已保存",
+          evidence: [
+            {
+              type: "file",
+              path: "/home/worker/workspace/report.txt",
+              sha256: "a".repeat(64),
+              sizeBytes: 12,
+            },
+          ],
+          handoff,
+        } as CuaCompleteRequest & { handoff: unknown }),
+      ).rejects.toMatchObject({
+        code: "validation_failed",
+        message: "交接内容不得包含凭据信息",
+      });
+      expect((await h.tasks.get(h.taskId))?.status).toBe("running");
+    }
+    expect(h.guest.verifyCalls).toHaveLength(0);
+    expect(await handoffs.latest(h.taskId)).toBeNull();
+  });
+
+  it("completes the task even when handoff storage fails", async () => {
+    const h = harness!;
+    bindCompletionHandoffs(h.cua.executionDeps(), {
+      upsert: async () => {
+        throw new Error("handoff storage unavailable");
+      },
+    } as unknown as HandoffService);
+    const completed = await h.cua.complete(h.token, {
+      summary: "报告已保存",
+      evidence: [{ type: "process", name: "worker" }],
+      handoff: { done: "完成了" },
+    } as CuaCompleteRequest & { handoff: unknown });
+    expect(completed.completed).toBe(true);
+    expect((await h.tasks.get(h.taskId))?.status).toBe("completed");
+  });
+
   it("stages declared artifacts and places them atomically before completing", async () => {
     const content = Buffer.from("host artifact");
     const sha256 = createHash("sha256").update(content).digest("hex");
@@ -904,6 +1097,75 @@ describe("CuaExecutionService", () => {
       .execute();
     expect(await h.cua.expireIfNeeded(h.taskId)).toBe(true);
     expect((await h.tasks.get(h.taskId))?.errorCode).toBe("cua_execution_timeout");
+  });
+
+  it("extends the execution deadline from the later of the deadline and now", async () => {
+    const h = harness!;
+    const attempt = h.token.executionAttempt;
+    if (attempt === null) throw new Error("missing execution attempt");
+    const future = Date.now() + 100_000;
+    await h.ctx.app.db
+      .updateTable("task_execution_state")
+      .set({ deadline_at: new Date(future).toISOString() })
+      .where("task_id", "=", h.taskId)
+      .execute();
+    await h.cua.extendDeadline(h.taskId, attempt, 5_000);
+    const extended = await h.ctx.app.db
+      .selectFrom("task_execution_state")
+      .select(["deadline_at"])
+      .where("task_id", "=", h.taskId)
+      .executeTakeFirst();
+    expect(Date.parse(extended!.deadline_at)).toBe(future + 5_000);
+
+    await h.ctx.app.db
+      .updateTable("task_execution_state")
+      .set({ deadline_at: new Date(Date.now() - 10_000).toISOString() })
+      .where("task_id", "=", h.taskId)
+      .execute();
+    const before = Date.now();
+    await h.cua.extendDeadline(h.taskId, attempt, 5_000);
+    const after = Date.now();
+    const renewed = await h.ctx.app.db
+      .selectFrom("task_execution_state")
+      .select(["deadline_at"])
+      .where("task_id", "=", h.taskId)
+      .executeTakeFirst();
+    const renewedAt = Date.parse(renewed!.deadline_at);
+    expect(renewedAt).toBeGreaterThanOrEqual(before + 5_000);
+    expect(renewedAt).toBeLessThanOrEqual(after + 5_000);
+  });
+
+  it("ignores deadline extensions for stale generations, ended executions and missing tasks", async () => {
+    const h = harness!;
+    const attempt = h.token.executionAttempt;
+    if (attempt === null) throw new Error("missing execution attempt");
+    const original = new Date(Date.now() + 50_000).toISOString();
+    await h.ctx.app.db
+      .updateTable("task_execution_state")
+      .set({ deadline_at: original })
+      .where("task_id", "=", h.taskId)
+      .execute();
+    const readDeadline = async () =>
+      (
+        await h.ctx.app.db
+          .selectFrom("task_execution_state")
+          .select(["deadline_at"])
+          .where("task_id", "=", h.taskId)
+          .executeTakeFirst()
+      )?.deadline_at;
+
+    await h.cua.extendDeadline(h.taskId, attempt + 1, 5_000);
+    expect(await readDeadline()).toBe(original);
+
+    await h.cua.extendDeadline("missing-task", attempt, 5_000);
+
+    await h.cua.extendDeadline(h.taskId, attempt, 0);
+    await h.cua.extendDeadline(h.taskId, attempt, -1);
+    expect(await readDeadline()).toBe(original);
+
+    await h.cua.finishExecution(h.taskId, "completed");
+    await h.cua.extendDeadline(h.taskId, attempt, 5_000);
+    expect(await readDeadline()).toBe(original);
   });
 
   it("blocks Windows tasks when a lock screen or secure desktop appears", async () => {

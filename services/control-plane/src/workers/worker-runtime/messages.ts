@@ -12,7 +12,14 @@ import type { CreateTaskInput } from "../../persistence/services/task-service";
 import { nowIso } from "../../persistence/time";
 import { validatePromptText } from "../worker-runtime.policy";
 import { claimWorkerOnce } from "./claim";
-import { assertExpectedExecution, currentTurn, requireWorker, touchWorker, view } from "./shared";
+import {
+  assertExpectedExecution,
+  currentTurn,
+  errorMessage,
+  requireWorker,
+  touchWorker,
+  view,
+} from "./shared";
 import type { WorkerExecutionExpectation, WorkerRuntimeContext } from "./types";
 
 export async function promptWorker(
@@ -110,6 +117,53 @@ export async function followUpWorker(
   assertExpectedExecution(active, expected);
   const taskId = active.taskId;
   const text = validatePromptText(input?.text);
+  if (taskId && !active.turnId) {
+    // The session is idle between turns (for example paused waiting for a host
+    // decision). followUp with a turn is rejected on an idle session while an
+    // unturned prompt would be dropped by turn validation, so start a fresh
+    // turn through prompt().
+    const executionAttempt = active.executionAttempt;
+    if (executionAttempt === null) {
+      throw new PersistenceError("conflict", "Worker 当前任务缺少执行代际，无法开始新回合");
+    }
+    const turnId = randomUUID();
+    const previous = {
+      turnId: active.turnId,
+      decisionPending: active.decisionPending,
+      pausedAt: active.pausedAt,
+    };
+    active.turnId = turnId;
+    active.decisionPending = false;
+    active.pausedAt = null;
+    try {
+      await active.connection.prompt(active.sessionId, {
+        text,
+        turn: { turnId, taskId, executionAttempt },
+      });
+    } catch (error) {
+      active.turnId = previous.turnId;
+      active.decisionPending = previous.decisionPending;
+      active.pausedAt = previous.pausedAt;
+      await ctx.tasks
+        .recordWorkerEvent(taskId, "worker.turn_start_failed", {
+          workerId,
+          turnId,
+          executionAttempt,
+          error: errorMessage(error),
+        })
+        .catch(() => undefined);
+      throw error;
+    }
+    await ctx.tasks.recordWorkerEvent(taskId, "worker.turn_started", {
+      workerId,
+      turnId,
+      executionAttempt,
+    });
+    await ctx.cua.extendDeadline(taskId, executionAttempt, ctx.decisionPauseTimeoutMs);
+    await recordInput(ctx, workerId, "follow_up", text, "handled");
+    await appendMessage(ctx, worker, taskId, "user", "follow_up", text);
+    return { disposition: "started", taskId };
+  }
   const turn = currentTurn(active);
   const disposition = await active.connection.followUp(active.sessionId, {
     text,

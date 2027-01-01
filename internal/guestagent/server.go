@@ -359,6 +359,7 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 		Platform:                 runtime.GOOS,
 		UptimeSeconds:            int64(now.Sub(s.startedAt) / time.Second),
 		Now:                      now.UTC().Format(time.RFC3339Nano),
+		Memory:                   collectMemoryStats(),
 	}
 	if heartbeat.UptimeSeconds < 0 {
 		heartbeat.UptimeSeconds = 0

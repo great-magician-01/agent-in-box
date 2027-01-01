@@ -40,6 +40,9 @@ import { ModelBrokerService } from "../models/model-broker.service";
 import { ModelProviderService } from "../models/model-provider.service";
 import { ModelTokenService } from "../models/model-token.service";
 import { SettingsService } from "../settings/settings.service";
+import { DecisionRequestService } from "../governance/decision-request.service";
+import { PrincipleService } from "../governance/principle.service";
+import { buildRouterSystemPrompt } from "./router-prompt";
 import { RouterToolBrokerService } from "./router-tool-broker.service";
 import { RouterToolService } from "./router-tool.service";
 import { routerExtensionSource } from "./router-extension";
@@ -127,8 +130,10 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     private readonly toolBroker: RouterToolBrokerService,
     private readonly tools: RouterToolService,
     private readonly outbox: OutboxRepository,
+    private readonly principles: PrincipleService,
     @Optional() @Inject(ROUTER_RUNTIME_OPTIONS) options: RouterRuntimeOptions = {},
     @Optional() private readonly settings?: SettingsService,
+    @Optional() private readonly decisionRequests?: DecisionRequestService,
   ) {
     this.dataRoot = options.dataRoot ?? database.layout.root;
     this.piBinary = options.piBinary ?? process.env.AGENT_IN_BOX_ROUTER_PI_BINARY?.trim() ?? "pi";
@@ -216,6 +221,16 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
       env: this.env,
       timeoutMs,
     });
+  }
+
+  /** The Router's single host conversation, created lazily on first use. */
+  async mainConversationId(): Promise<string> {
+    return this.ensureConversation();
+  }
+
+  /** True while a turn is in flight or a Router session is still starting. */
+  isBusy(): boolean {
+    return this.turnInFlight || this.sessionPromise !== null;
   }
 
   async view(): Promise<RouterView> {
@@ -489,6 +504,15 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
       model: model.model.id,
     });
     const recovered = await this.priorConversationSummary(conversationId);
+    const pendingAcceptance = await this.pendingAcceptanceTasks().catch(() => []);
+    const pendingDecisions = await this.pendingDecisionRequests().catch(() => []);
+    const systemPrompt = buildRouterSystemPrompt({
+      base: DEFAULT_SYSTEM_PROMPT,
+      principles: await this.principles.activeForPrompt().catch(() => []),
+      pendingAcceptance,
+      pendingDecisions,
+      recovered,
+    });
     const spec = this.sessionSpec(
       conversationId,
       workspacePath,
@@ -497,9 +521,7 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
       token.token,
       model.provider.api,
       model.model.reasoning === true,
-      recovered
-        ? `${DEFAULT_SYSTEM_PROMPT}\n\n## Recovered Router conversation\n${recovered}`
-        : undefined,
+      systemPrompt,
     );
     const engine = this.connectionFactory({
       sessionRoot,
@@ -766,6 +788,45 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     } catch (error) {
       this.logger.warn(`Router token renewal failed: ${errorMessage(error)}`);
     }
+  }
+
+  /**
+   * Tasks whose Worker submitted completion and passed evidence verification
+   * wait for Router acceptance. The prompt input is bounded to 20 tasks with
+   * objectives truncated to 200 characters.
+   */
+  private async pendingAcceptanceTasks(): Promise<Array<{ id: string; objective: string }>> {
+    const rows = await this.db
+      .selectFrom("tasks")
+      .select(["id", "objective"])
+      .where("status", "=", "awaiting_acceptance")
+      .orderBy("updated_at", "desc")
+      .orderBy("id", "desc")
+      .limit(20)
+      .execute();
+    return rows.map((row) => ({
+      id: row.id,
+      objective: row.objective.length > 200 ? row.objective.slice(0, 199) + "…" : row.objective,
+    }));
+  }
+
+  /**
+   * Pending offline Worker decision requests wait for the Router. The prompt
+   * input is bounded to 20 entries with truncated fields.
+   */
+  private async pendingDecisionRequests(): Promise<
+    Array<{ id: string; taskId: string; what: string; impact: string }>
+  > {
+    if (!this.decisionRequests) return [];
+    const records = await this.decisionRequests.listPending(20);
+    const truncate = (value: string): string =>
+      value.length > 200 ? value.slice(0, 199) + "…" : value;
+    return records.map((record) => ({
+      id: record.id,
+      taskId: record.taskId,
+      what: truncate(record.what),
+      impact: truncate(record.impact),
+    }));
   }
 
   /**

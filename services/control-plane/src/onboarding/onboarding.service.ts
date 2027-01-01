@@ -6,6 +6,7 @@ import type {
   OnboardingCompleteResult,
   OnboardingState,
   ResourcePolicy,
+  RouterAutonomyPolicy,
   SecuritySettings,
   SettingsView,
   WorkerLifecyclePolicy,
@@ -134,6 +135,10 @@ export class OnboardingService {
     return this.settings.workerLifecyclePolicy();
   }
 
+  routerAutonomyPolicy(): Promise<RouterAutonomyPolicy> {
+    return this.settings.routerAutonomyPolicy();
+  }
+
   retentionSettingsState(): Promise<RetentionSettingsState> {
     return this.settings.retentionSettingsState();
   }
@@ -163,6 +168,9 @@ export class OnboardingService {
       ...(workerLifecycle ? { workerLifecycle } : {}),
       ...(retention ? { retention } : {}),
     });
+    if (input.routerAutonomy !== undefined) {
+      await this.settings.updateRouterAutonomyPolicy(asRecord(input.routerAutonomy));
+    }
     this.invalidateCachedReports();
 
     return this.state();

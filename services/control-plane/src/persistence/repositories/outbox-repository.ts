@@ -15,6 +15,39 @@ export interface OutboxMessage {
   parseError: string | null;
 }
 
+interface OutboxRow {
+  id: number;
+  topic: string;
+  payload_json: string;
+  created_at: string;
+  attempts: number;
+  last_error: string | null;
+}
+
+function toOutboxMessage(row: OutboxRow): OutboxMessage {
+  try {
+    return {
+      id: row.id,
+      topic: row.topic,
+      payload: JSON.parse(row.payload_json) as unknown,
+      createdAt: row.created_at,
+      attempts: row.attempts,
+      lastError: row.last_error,
+      parseError: null,
+    };
+  } catch (error) {
+    return {
+      id: row.id,
+      topic: row.topic,
+      payload: null,
+      createdAt: row.created_at,
+      attempts: row.attempts,
+      lastError: row.last_error,
+      parseError: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
 const outboxAppendListeners = new Set<() => void>();
 
 /**
@@ -78,29 +111,39 @@ export class OutboxRepository {
       .limit(limit)
       .execute();
 
-    return rows.map((row) => {
-      try {
-        return {
-          id: row.id,
-          topic: row.topic,
-          payload: JSON.parse(row.payload_json) as unknown,
-          createdAt: row.created_at,
-          attempts: row.attempts,
-          lastError: row.last_error,
-          parseError: null,
-        };
-      } catch (error) {
-        return {
-          id: row.id,
-          topic: row.topic,
-          payload: null,
-          createdAt: row.created_at,
-          attempts: row.attempts,
-          lastError: row.last_error,
-          parseError: error instanceof Error ? error.message : String(error),
-        };
-      }
-    });
+    return rows.map(toOutboxMessage);
+  }
+
+  /**
+   * Reads durable Outbox rows with an id greater than `id` in ascending order.
+   * Consumers that keep their own in-memory cursor use this to tail new events
+   * without re-reading rows that were published or failed earlier.
+   */
+  async listAfter(
+    id: number,
+    limit = 100,
+    executor: DatabaseExecutor = this.db,
+  ): Promise<OutboxMessage[]> {
+    const rows = await executor
+      .selectFrom("outbox")
+      .selectAll()
+      .where("id", ">", id)
+      .orderBy("id", "asc")
+      .limit(limit)
+      .execute();
+
+    return rows.map(toOutboxMessage);
+  }
+
+  /** Highest Outbox id currently stored, or 0 when the table is empty. */
+  async latestId(executor: DatabaseExecutor = this.db): Promise<number> {
+    const row = await executor
+      .selectFrom("outbox")
+      .select("id")
+      .orderBy("id", "desc")
+      .limit(1)
+      .executeTakeFirst();
+    return row ? Number(row.id) : 0;
   }
 
   async prunePublished(before: string, executor: DatabaseExecutor = this.db): Promise<number> {

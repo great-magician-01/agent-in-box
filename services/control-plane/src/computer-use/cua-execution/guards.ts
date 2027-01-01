@@ -112,6 +112,38 @@ export async function startExecution(
   return result;
 }
 
+/**
+ * Extends the current execution deadline from max(deadline, now). Best-effort:
+ * a missing execution, an ended execution, or a mismatched task generation is
+ * a silent no-op so a paused/restarted Worker cannot fail on stale metadata.
+ */
+export async function extendDeadline(
+  deps: CuaExecutionDeps,
+  taskId: string,
+  executionAttempt: number,
+  extraMs: number,
+): Promise<void> {
+  if (!Number.isFinite(extraMs) || extraMs <= 0) return;
+  const task = await deps.tasks.get(taskId).catch(() => null);
+  if (!task || task.attemptCount !== executionAttempt) return;
+  const row = await deps.db
+    .selectFrom("task_execution_state")
+    .select(["deadline_at", "execution_attempt", "ended_at"])
+    .where("task_id", "=", taskId)
+    .executeTakeFirst();
+  if (!row || row.ended_at !== null || row.execution_attempt !== executionAttempt) return;
+  const now = deps.now().getTime();
+  const current = Date.parse(row.deadline_at);
+  const base = Number.isFinite(current) ? Math.max(current, now) : now;
+  await deps.db
+    .updateTable("task_execution_state")
+    .set({ deadline_at: new Date(base + extraMs).toISOString() })
+    .where("task_id", "=", taskId)
+    .where("execution_attempt", "=", executionAttempt)
+    .where("ended_at", "is", null)
+    .execute();
+}
+
 export async function finishExecution(
   deps: CuaExecutionDeps,
   taskId: string,
@@ -291,6 +323,7 @@ export async function requireBinding(
   token: CuaTokenContext,
   statuses: TaskRecord["status"][],
   label = "Computer Use",
+  options?: { allowServerEdition?: boolean },
 ): Promise<TaskBinding> {
   if (!token.taskId || token.executionAttempt === null) {
     throw new PersistenceError("conflict", `${label} 令牌尚未绑定到运行中的任务执行代际`);
@@ -335,10 +368,16 @@ export async function requireBinding(
   }
   const vm = await deps.db
     .selectFrom("vm_instances")
-    .select(["power_state", "storage_root"])
+    .select(["power_state", "storage_root", "edition"])
     .where("id", "=", token.vmId)
     .executeTakeFirst();
   if (!vm) throw new PersistenceError("not_found", "VM 不存在");
+  if (vm.edition === "server" && !options?.allowServerEdition) {
+    // Server-edition VMs have no guest desktop; every desktop endpoint stays
+    // blocked. Only complete() opts into allowServerEdition and then verifies
+    // file/process evidence without touching any screen API.
+    throw new PersistenceError("desktop_unavailable", "服务器版 VM 没有桌面，Computer Use 不可用");
+  }
   if (vm.power_state !== "running") {
     throw new PersistenceError("conflict", `目标 VM 未运行；不会重放旧${label}动作`);
   }

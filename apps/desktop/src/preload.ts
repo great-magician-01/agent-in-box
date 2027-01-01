@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type {
+  CredentialKind,
   CredentialSaveRequest,
   DesktopAppStatus,
   DesktopBridge,
@@ -117,7 +118,7 @@ const bridge: DesktopBridge = {
       ipcRenderer.invoke(IPC_CHANNELS.credentialsStatus) as Promise<DesktopCredentialStatus>,
     save: (request: CredentialSaveRequest) =>
       ipcRenderer.invoke(IPC_CHANNELS.credentialsSave, request) as Promise<DesktopCredentialStatus>,
-    remove: (kind: "model" | "bot", providerId: string) =>
+    remove: (kind: CredentialKind, providerId: string) =>
       ipcRenderer.invoke(
         IPC_CHANNELS.credentialsRemove,
         kind,

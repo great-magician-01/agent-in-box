@@ -105,4 +105,69 @@ describe("ModelProviderService", () => {
       }),
     ).rejects.toMatchObject({ code: "validation_failed" });
   });
+
+  it("defaults credential capability to main_only and persists explicit values", async () => {
+    expect((await providers.get("first")).credentialCapability).toBe("main_only");
+
+    await providers.upsert("scoped", {
+      baseUrl: "https://scoped.example.com/v1",
+      api: "openai-completions",
+      credentialProviderId: "scoped-key",
+      credentialCapability: "scoped",
+      models: [{ id: "scoped-model" }],
+    });
+    expect((await providers.get("scoped")).credentialCapability).toBe("scoped");
+
+    // Omitting the field on update keeps the stored capability.
+    await providers.upsert("scoped", {
+      baseUrl: "https://scoped.example.com/v1",
+      api: "openai-completions",
+      credentialProviderId: "scoped-key",
+      models: [{ id: "scoped-model" }],
+    });
+    expect((await providers.get("scoped")).credentialCapability).toBe("scoped");
+
+    await providers.upsert("scoped", {
+      baseUrl: "https://scoped.example.com/v1",
+      api: "openai-completions",
+      credentialProviderId: "scoped-key",
+      credentialCapability: "none",
+      models: [{ id: "scoped-model" }],
+    });
+    expect((await providers.get("scoped")).credentialCapability).toBe("none");
+    expect(
+      (await providers.list()).find((item) => item.id === "scoped")?.credentialCapability,
+    ).toBe("none");
+  });
+
+  it("reads legacy provider rows without a recorded capability as main_only", async () => {
+    const now = new Date().toISOString();
+    await ctx.app.db
+      .insertInto("model_providers")
+      .values({
+        id: "legacy",
+        base_url: "https://legacy.example.com/v1",
+        api: "openai-completions",
+        credential_provider_id: "legacy-key",
+        models_json: JSON.stringify([{ id: "legacy-model" }]),
+        enabled: 1,
+        created_at: now,
+        updated_at: now,
+      })
+      .execute();
+    expect((await providers.get("legacy")).credentialCapability).toBe("main_only");
+  });
+
+  it("rejects an unsupported credential capability", async () => {
+    await expect(
+      providers.upsert("bad-cap", {
+        baseUrl: "https://badcap.example.com/v1",
+        api: "openai-completions",
+        credentialProviderId: "badcap-key",
+        credentialCapability: "anything" as never,
+        models: [{ id: "badcap-model" }],
+      }),
+    ).rejects.toMatchObject({ code: "validation_failed" });
+    await expect(providers.get("bad-cap")).rejects.toMatchObject({ code: "not_found" });
+  });
 });

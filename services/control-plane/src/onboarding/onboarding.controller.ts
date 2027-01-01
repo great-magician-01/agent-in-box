@@ -37,6 +37,7 @@ export class OnboardingController {
       resourcePolicy: onboarding.resourcePolicy,
       security: onboarding.security,
       workerLifecycle: await this.onboarding.workerLifecyclePolicy(),
+      routerAutonomy: await this.onboarding.routerAutonomyPolicy(),
       retention: retention.settings,
       ...(retention.corrupted ? { retentionCorrupted: true } : {}),
       dataRoot: onboarding.dataRoot,

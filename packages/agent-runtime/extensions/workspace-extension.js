@@ -155,7 +155,9 @@ export default async function registerWorkspace(pi, piModuleOverride) {
       "the actual expected remote output file, or a 'process' evidence item with its exact process " +
       "name. Screenshot evidence is NOT supported. The host independently verifies the evidence " +
       "over SFTP/SSH before accepting completion, and downloads any declared artifacts into the " +
-      "host task Artifacts page. Do not call this to report partial progress or unverified claims.",
+      "host task Artifacts page. Do not call this to report partial progress or unverified claims. " +
+      "Include a handoff when the task has a successor or its context would otherwise be lost: " +
+      "what was done, what is left, where things are, gotchas, and the next step.",
     parameters: {
       type: "object",
       properties: {
@@ -193,6 +195,26 @@ export default async function registerWorkspace(pi, piModuleOverride) {
             additionalProperties: false,
           },
         },
+        handoff: {
+          type: "object",
+          description:
+            "Optional structured handoff for a successor Worker: what was done, what is left, " +
+            "where things are, gotchas, and the next step.",
+          properties: {
+            done: {
+              type: "string",
+              minLength: 1,
+              maxLength: 4000,
+              description: "What was done",
+            },
+            left: { type: "string", maxLength: 4000, description: "What is left" },
+            where: { type: "string", maxLength: 4000, description: "Where things are" },
+            gotchas: { type: "string", maxLength: 4000, description: "Gotchas to watch out for" },
+            next: { type: "string", maxLength: 4000, description: "Next step" },
+          },
+          required: ["done"],
+          additionalProperties: false,
+        },
       },
       required: ["summary", "evidence"],
       additionalProperties: false,
@@ -204,6 +226,7 @@ export default async function registerWorkspace(pi, piModuleOverride) {
           summary: params.summary,
           evidence: params.evidence,
           ...(params.artifacts ? { artifacts: params.artifacts } : {}),
+          ...(params.handoff ? { handoff: params.handoff } : {}),
           requestId: actionIdFor(id),
         },
         signal,

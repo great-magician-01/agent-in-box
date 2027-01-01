@@ -28,6 +28,8 @@ export interface VmInstancesTable {
   id: string;
   name: string;
   target_kind: Generated<string>;
+  /** "desktop" (default) or "server"; added by migration 037. */
+  edition: Generated<string>;
   image_id: string | null;
   os_family: string;
   cpu_count: number;
@@ -41,6 +43,7 @@ export interface VmInstancesTable {
   provisioning_state: string;
   provisioning_message: string | null;
   provisioning_started_at: string | null;
+  memory_reserve_bytes: Generated<number>;
 }
 
 export interface ProjectsTable {
@@ -99,6 +102,7 @@ export interface WorkersTable {
   broker_token_id: string | null;
   provider_id: string | null;
   model_id: string | null;
+  agent_profile_id: string | null;
 }
 
 export interface TasksTable {
@@ -204,6 +208,7 @@ export interface ModelProvidersTable {
   base_url: string;
   api: string;
   credential_provider_id: string;
+  credential_capability: Generated<string>;
   models_json: string;
   enabled: number;
   created_at: string;
@@ -443,6 +448,7 @@ export interface RouterMessagesTable {
 export interface RouterToolCallsTable {
   id: string;
   conversation_id: string;
+  turn_id: string | null;
   tool_name: string;
   args_json: string;
   result_json: string | null;
@@ -864,6 +870,7 @@ export interface SshTargetConfigsTable {
   max_tool_calls: number;
   max_duration_ms: number;
   max_transfer_bytes: number;
+  offline_budget_ms: Generated<number>;
   remote_worker_port: number | null;
   local_worker_port: number | null;
   remote_model_port: number | null;
@@ -900,6 +907,132 @@ export interface SshFileTransfersTable {
   status: string;
   error_message: string | null;
   created_at: string;
+}
+
+export interface AgentProfilesTable {
+  id: string;
+  name: string;
+  engine_type: string;
+  enabled: number;
+  model_source: string;
+  provider_id: string | null;
+  model_id: string | null;
+  credential_mode: string;
+  credential_ref: string | null;
+  tool_policy: string;
+  capabilities_json: string;
+  cost_tier: string | null;
+  memory_estimate_bytes: number;
+  memory_estimate_manual: Generated<number>;
+  memory_rss_samples_json: Generated<string>;
+  description: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RouterPrinciplesTable {
+  id: string;
+  title: string;
+  statement: string;
+  scope: string;
+  priority: number;
+  source: string;
+  status: string;
+  version: number;
+  rationale: string | null;
+  evidence_json: string;
+  created_at: string;
+  updated_at: string;
+  approved_at: string | null;
+  deprecated_at: string | null;
+}
+
+export interface RouterDecisionsTable {
+  id: string;
+  conversation_id: string;
+  turn_id: string | null;
+  task_id: string | null;
+  decision: string;
+  alternatives_json: string;
+  principle_ids_json: string;
+  confidence: string;
+  escalated: number;
+  outcome: string | null;
+  created_at: string;
+}
+
+export interface TaskAcceptanceCriteriaTable {
+  id: string;
+  task_id: string;
+  ordinal: number;
+  statement: string;
+  method: string;
+  spec_json: string;
+  required: number;
+  status: string;
+  evidence_json: string;
+  verified_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskReviewsTable {
+  id: string;
+  task_id: string;
+  reviewer: string;
+  verdict: string;
+  gaps_json: string;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface TaskHandoffsTable {
+  id: string;
+  task_id: string;
+  worker_id: string | null;
+  content_json: string;
+  created_at: string;
+}
+
+export interface TaskDecisionRequestsTable {
+  id: string;
+  task_id: string;
+  worker_id: string | null;
+  request_id: string;
+  what: string;
+  why: string;
+  impact: string;
+  status: string;
+  created_at: string;
+  resolved_at: string | null;
+  resolved_by: string | null;
+  resolution_note: string | null;
+}
+
+export interface AgentRoutingDecisionsTable {
+  id: string;
+  task_id: string | null;
+  conversation_id: string | null;
+  chosen_profile_id: string | null;
+  chosen_engine_type: string;
+  worker_id: string | null;
+  required_capabilities_json: string;
+  candidates_json: string;
+  reason: string;
+  created_at: string;
+}
+
+export interface RouterEventsTable {
+  id: string;
+  conversation_id: string;
+  kind: string;
+  payload_json: string;
+  status: string;
+  dedupe_key: string | null;
+  turn_id: string | null;
+  error_message: string | null;
+  created_at: string;
+  processed_at: string | null;
 }
 
 export interface DatabaseSchema {
@@ -969,4 +1102,13 @@ export interface DatabaseSchema {
   ssh_target_configs: SshTargetConfigsTable;
   ssh_known_hosts: SshKnownHostsTable;
   ssh_file_transfers: SshFileTransfersTable;
+  agent_profiles: AgentProfilesTable;
+  router_principles: RouterPrinciplesTable;
+  router_decisions: RouterDecisionsTable;
+  task_acceptance_criteria: TaskAcceptanceCriteriaTable;
+  task_reviews: TaskReviewsTable;
+  task_handoffs: TaskHandoffsTable;
+  router_events: RouterEventsTable;
+  task_decision_requests: TaskDecisionRequestsTable;
+  agent_routing_decisions: AgentRoutingDecisionsTable;
 }

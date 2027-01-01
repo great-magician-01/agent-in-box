@@ -6,10 +6,17 @@ import { sql } from "kysely";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AppDatabase } from "./database";
 import { createPreMigrationBackup, sha256File } from "./migration-backup";
-import { appliedMigrationIds, MIGRATION_DEFINITIONS, pendingMigrationIds } from "./migrations";
+import {
+  appliedMigrationIds,
+  MIGRATION_DEFINITIONS,
+  migrationIds,
+  pendingMigrationIds,
+} from "./migrations";
 import { CatalogRepository } from "./repositories/catalog-repository";
 
 const TARGET_026 = "026_ssh_remote_hosts";
+/** Every migration from 026 onwards; later batches append more after it. */
+const TAIL_FROM_026 = migrationIds().slice(migrationIds().indexOf(TARGET_026));
 const now = "2026-12-31T00:00:00.000Z";
 
 let directory: string;
@@ -168,7 +175,7 @@ async function seedPre026Database(): Promise<{
       })
       .execute();
 
-    expect(await pendingMigrationIds(pre.db)).toEqual([TARGET_026]);
+    expect(await pendingMigrationIds(pre.db)).toEqual(TAIL_FROM_026);
     return { imageId: image.id, vmAId: vmA.id, vmBId: vmB.id };
   } finally {
     await pre.close();
@@ -182,7 +189,7 @@ describe("026_ssh_remote_hosts file-backed upgrade", () => {
     // Cold reopen from disk before migrating, as the control plane does at startup.
     const app = AppDatabase.open({ filename: databaseFile });
     try {
-      expect(await pendingMigrationIds(app.db)).toEqual([TARGET_026]);
+      expect(await pendingMigrationIds(app.db)).toEqual(TAIL_FROM_026);
       const backup = await createPreMigrationBackup({
         app,
         directory: backupsDirectory,
@@ -192,7 +199,7 @@ describe("026_ssh_remote_hosts file-backed upgrade", () => {
       expect(backup).not.toBeNull();
       expect(await sha256File(backup!.path)).toBe(backup!.sha256);
 
-      expect(await app.migrate()).toEqual([TARGET_026]);
+      expect(await app.migrate()).toEqual(TAIL_FROM_026);
       expect(await app.migrate()).toEqual([]);
       expect(await pendingMigrationIds(app.db)).toEqual([]);
 

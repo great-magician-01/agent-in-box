@@ -8,6 +8,13 @@ export type IsoTimestamp = string;
 export type OsFamily = "linux" | "windows";
 export const OS_FAMILIES = ["linux", "windows"] as const;
 
+/** "desktop" ships a graphical session; "server" is a headless guest without Computer Use. */
+export const VM_EDITIONS = ["desktop", "server"] as const;
+export type VmEdition = (typeof VM_EDITIONS)[number];
+export function isVmEdition(value: unknown): value is VmEdition {
+  return typeof value === "string" && (VM_EDITIONS as readonly string[]).includes(value);
+}
+
 export type ImageStatus =
   "not_downloaded" | "downloading" | "verifying" | "available" | "cancelled" | "failed";
 
@@ -39,6 +46,8 @@ export const TASK_STATUSES = [
   "waiting_approval",
   "waiting_human",
   "blocked",
+  "disconnected",
+  "awaiting_acceptance",
   "completed",
   "failed",
   "cancelled",
@@ -53,6 +62,8 @@ export const ACTIVE_TASK_STATUSES = [
   "waiting_approval",
   "waiting_human",
   "blocked",
+  "disconnected",
+  "awaiting_acceptance",
 ] as const satisfies readonly TaskStatus[];
 
 export const WORKER_STATUSES = [

@@ -146,6 +146,7 @@ export class RouterToolBrokerService implements OnModuleInit, OnModuleDestroy {
     const id = randomUUID();
     let args: Record<string, unknown> = {};
     let requestController: AbortController | null = null;
+    let turnId: string | null = null;
     try {
       args = await this.body(request);
       const rawToolCallId = request.headers["x-agent-in-box-tool-call-id"];
@@ -160,10 +161,11 @@ export class RouterToolBrokerService implements OnModuleInit, OnModuleDestroy {
         .select("active_turn_id")
         .where("conversation_id", "=", conversationId)
         .executeTakeFirst();
+      turnId = routedTurn?.active_turn_id ?? null;
       const result = await this.tools.execute(toolName, args, {
         conversationId,
         signal: requestController.signal,
-        ...(routedTurn?.active_turn_id ? { turnId: routedTurn.active_turn_id } : {}),
+        ...(turnId ? { turnId } : {}),
         ...(typeof toolCallId === "string" &&
         toolCallId !== "" &&
         /^[A-Za-z0-9._:-]{1,200}$/.test(toolCallId)
@@ -173,6 +175,7 @@ export class RouterToolBrokerService implements OnModuleInit, OnModuleDestroy {
       await this.audit({
         id,
         conversationId,
+        turnId,
         toolName,
         args,
         result,
@@ -191,6 +194,7 @@ export class RouterToolBrokerService implements OnModuleInit, OnModuleDestroy {
       await this.audit({
         id,
         conversationId,
+        turnId,
         toolName,
         args,
         result: null,
@@ -228,6 +232,7 @@ export class RouterToolBrokerService implements OnModuleInit, OnModuleDestroy {
   private async audit(input: {
     id: string;
     conversationId: string;
+    turnId: string | null;
     toolName: string;
     args: unknown;
     result: unknown;
@@ -245,6 +250,7 @@ export class RouterToolBrokerService implements OnModuleInit, OnModuleDestroy {
       .values({
         id: input.id,
         conversation_id: input.conversationId,
+        turn_id: input.turnId,
         tool_name: input.toolName,
         args_json: capJson(input.args, 16 * 1024),
         result_json: input.result === null ? null : capJson(input.result, 512 * 1024),

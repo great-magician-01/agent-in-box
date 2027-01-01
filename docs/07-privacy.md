@@ -37,11 +37,15 @@ Agent-in-Box 默认在本机运行控制平面、SQLite、VM、Worker、Router �
 - 长期模型 Provider Key 和机器人 Secret 由 Electron Main 通过 OS 安全存储（`safeStorage`）解密；Linux `basic_text` 会被拒绝。
 - 控制平面通过 0600 凭据桥或显式开发凭据文件按需获取 Secret；不写入 SQLite 配置、VM 镜像或普通日志。
 - Guest 只持有短期 Model Broker Token、短期 Computer Use Token、Guest Agent/Worker RPC 令牌；长期 Secret 不进入 VM。
+- **直连（云端离线）档案是显式例外**：当 agent 档案同时开启 `credentialMode=direct` 与 `toolPolicy=native`（仅 SSH 远程目标）时，远端 Worker 的模型请求不再经过本机 Model Broker，而是直连网关。此时远端运行时进程内存里会持有该档案的子密钥（`credentialRef` 指向的 `agent_profile:<ref>`，由宿主 OS 安全存储解密后经凭据桥传入）；档案没有配置子密钥时，持有的是该 Provider 的主密钥。该凭据只在进程内存里：不写远端磁盘、不进会话文件、不进事件日志、不进引擎配置，Worker 进程退出即消失；宿主离线期间由远端按本地策略与离线预算约束。直连档案必须指定自己的网关与模型（`modelSource=custom`），子密钥只会发给该网关。用量不经过本机 Broker，`model_requests` 看不到，只能靠网关侧配额控制。界面会标明档案交出的是子密钥还是主密钥。
 - SSH 远程主机与凭据边界：
   - 连接档案的密码、私钥、私钥口令用 AES-256-GCM 加密存于本机 SQLite，AAD 绑定档案 ID 与字段名，密文格式带版本前缀；接口只返回 `hasPassword/hasPrivateKey/hasPassphrase` 布尔值。主密钥是独立文件 `<配置目录>/ssh-credentials.key`（可用 `AGENT_IN_BOX_SSH_MASTER_KEY_FILE` 覆盖），POSIX 下强制 `0600` 非符号链接检查，**不使用** Electron `safeStorage`（与模型 Key 相互独立），因此也不随数据根或 SQLite 备份一起被复制。
   - 远端 Worker 只持有短期 `audience='workspace'` 的 Workspace Broker 令牌（通过 0600 环境/进程环境传给 Pi，不落 `session.json`）与指向远端回环转发端口的 Model Broker 令牌；`audience` 隔离保证 workspace 令牌无法调用桌面 Computer Use Broker（反之亦然）。
   - 人工 SSH 交互终端的按键输入与终端回显**不持久化到 SQLite、不进 Trace、不发模型**（除非你或 Worker 主动把相关文件读进上下文）；终端只占用 `vm_leases` 的租约元数据。
   - 所有 SSH 网络连接都从本机出站发起；Workspace Broker、Model Broker、Worker 本地转发端口全部只监听 `127.0.0.1`（远端监听也只绑远端 `127.0.0.1`）。不存在对本网段开放的 SSH 代理或命令执行端口。
+- 浏览器工具与 Claude Code 适配器的数据边界：
+  - 浏览器工具在目标内启动已装的 Chrome / Chromium / Edge（无头、独立 profile），以 Worker 用户权限访问你让 Worker 打开的网页；不经过宿主、不携带宿主凭据，不新增安装；截图写入目标工作区，与其它工作区文件同级的持久数据。
+  - Claude Code 适配器的离线 MCP 配置（`mcp-offline.json`，位于会话状态目录、0600）包含该会话的 sink 令牌；该令牌同时是 Worker 会话的 RPC bearer，CLI 进程环境里可读，因此与 Pi 离线同等暴露。模型请求仍经目标内回环模型代理，代理令牌只用于该会话。
 - 日志和诊断报告对 `aib_`、`sk-`、Bearer/QQBot、URL token、Secret 键值、会话 Cookie、PEM 私钥块以及已知 SSH 密码/口令子串做脱敏/替换。脱敏是尽力而为，分享前仍需人工检查（例如任务命令行里手写的密码仍可能出现在 AI `bash` 命令 Trace 中）。
 - 访问密钥只写入配置目录的 0600 `web-access-key`，不写入日志、SQLite 或诊断报告；诊断只报告文件是否存在。
 - 日志和诊断报告对 `aib_`、`sk-`、Bearer/QQBot、URL token、Secret 键值和会话 Cookie 做形状脱敏。脱敏是尽力而为，分享前仍需人工检查。
@@ -51,7 +55,7 @@ Agent-in-Box 默认在本机运行控制平面、SQLite、VM、Worker、Router �
 - 截图、Computer Use Trace 和 SSH 远程工作区动作 Trace（`bash`/`write`/`edit`/`push_file` 的命令、路径与脱敏预览）保存在本机数据根；只能通过需要登录的本机 API 读取。
 - SSH 远程主机场景下，以下数据会离开本机：
   - **发往远端 SSH 主机**：远端 Worker 运行目录/会话日志（包含模型对话上下文与工作区文件内容）、经 `push_file` 或任务附件上传的文件、经审批/自动放行的远端命令与文件写入内容，以及远端 Worker 运行产物与运行时二进制包。这些通过 SSH 加密传输，存储在你连接的远端机器磁盘上，受远端机器管理员与系统权限约束；连接档案里的长期密码/私钥**不会**写入远端磁盘、进程命令行或环境变量，也不做 SSH Agent 转发。
-  - **发往模型 Provider**：远端 Worker 的模型请求经 SSH 反向隧道回到本机 Model Broker，再由本机转发给你配置的 Provider；Provider API Key 只留在本机。模型上下文包含远端命令输出、远端文件读取内容、任务描述与附件文本，因此**远端文件内容会作为模型上下文发送给你选择的第三方模型 Provider**（除非该 Provider 也在本机/内网）。图片附件只在模型声明支持图片输入时发送；纯文本模型不会收到图片 base64。
+  - **发往模型 Provider**：远端 Worker 的模型请求经 SSH 反向隧道回到本机 Model Broker，再由本机转发给你配置的 Provider；Provider API Key 只留在本机。直连（云端离线）档案例外：模型请求从远端直接发往 Provider，密钥在远端进程内存（见第 3 节）。模型上下文包含远端命令输出、远端文件读取内容、任务描述与附件文本，因此**远端文件内容会作为模型上下文发送给你选择的第三方模型 Provider**（除非该 Provider 也在本机/内网）。图片附件只在模型声明支持图片输入时发送；纯文本模型不会收到图片 base64。
 - 文件投递保存在宿主 `inbox/`，不会仅因上传就复制进 Guest；用户显式附加到任务后，文件会在任务认领时传入该任务 Guest 输入目录。删除投递文件会先隐藏记录再删除字节；字节删除失败会在后台清理任务中持续重试，即使历史任务仍保留其附件元数据引用。
 - 项目备份和 Worker 归档保存在本机；归档恢复只读取允许根目录内的普通文件。
 - Worker 声明的产物从项目策略允许的 Guest 根目录拉回宿主，先写入私有暂存目录，校验并提交完成状态后才放入产物目录；失败、取消或校验不通过会清理暂存/已落位文件。Guest 与宿主均核对实际大小和 SHA-256；机器人只发送已校验且符合平台大小上限的产物。

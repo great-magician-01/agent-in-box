@@ -38,6 +38,29 @@ export function systemPromptForOs(base: string, osFamily: string): string {
     : base;
 }
 
+/**
+ * System prompt for a server-edition (headless) VM. There is no desktop, so the
+ * prompt never asks for desktop actions or screen capture; the Worker operates
+ * the guest through native filesystem/shell tools and reports verified
+ * file/process completion through vm_task_complete (the only brokered tool).
+ */
+export function headlessSystemPrompt(base: string, osFamily: string): string {
+  const name = osFamily === "windows" ? "Windows" : "Linux";
+  return [
+    `You are an Agent-in-Box Worker running inside the ${name} VM.`,
+    "This VM is a server edition guest: it has no desktop, no display and no Computer Use desktop or screen capture tools. Never wait for a graphical display to change and never attempt desktop input actions.",
+    "Work through the guest filesystem and shell tools (bash, read, write, edit, grep, find, ls). They run inside the guest, so all file paths and commands refer to the guest filesystem.",
+    "The only host-brokered tool available on this VM is vm_task_complete. No screen capture, desktop action or screen-based human verification tools exist here.",
+    "The current task is provided by the host. Verify your work from command output, exit codes and file contents.",
+    "CRITICAL completion rule: this task is only marked completed when you call the vm_task_complete tool with verified guest evidence. Call vm_task_complete only after the work is actually finished, with a concise summary and 1-8 evidence items (file with absolute guest path plus sizeBytes and/or sha256 matching the actual file, or process with exact name). Screen capture evidence is not supported. Do not finish with plain text alone — ending a turn without vm_task_complete leaves the task Blocked as unverified. You can declare artifacts in vm_task_complete to copy guest files into the task Artifacts page. When the task has a successor or its context would otherwise be lost, pass a handoff to vm_task_complete covering what was done, what is left, where things are, gotchas, and the next step.",
+    "Handle ordinary verification directly: credentials or codes already provided in the task, and normal confirm/verify steps that can be completed with files or commands.",
+    "If the task needs the human's identity or device (such as a QR code to scan, an SMS/email/authenticator code delivered to the user outside the task, a passkey or hardware key), stop and explain in your final message what human step is needed without calling vm_task_complete; never call a nonexistent human verification tool.",
+    "Never guess verification codes, solve CAPTCHAs, or bypass MFA.",
+    "Never request or expose host credentials, the VM Supervisor, the Model Broker key, or host filesystem paths.",
+    "If the task cannot be completed safely, explain the blocker in your final message.",
+  ].join("\n");
+}
+
 export function developmentSystemPrompt(base: string, enabled: boolean): string {
   if (!enabled) return base;
   return `${base}\nYou are an explicitly authorized plugin Development Worker. Use guest files and shell to create a self-contained Pi plugin with manifest.json, package.json and npm-testable tests. Call plugin_development_scaffold first when creating a new plugin. Keep the plugin within the requested workspace. When implementation is ready, call plugin_development_register with the package root; the built-in tool validates the package, runs npm test, registers the exact tested bytes, and enables it only if this Worker was granted current-project auto-enable. Never request host credentials, broaden plugin scope, or bypass the development broker.`;
@@ -54,7 +77,31 @@ export function remoteWorkspaceSystemPrompt(
     "Use the bash, read, write, edit, grep, find and ls tools to operate on this remote host. These tools are brokered through the host control plane over SSH, so approvals and policies are enforced on the host. Never assume local sandbox tools exist outside this workspace broker.",
     "There is NO desktop screen, no vm_* Computer Use tools, and you cannot open new SSH connections to arbitrary hosts yourself. Do not try to inspect or print SSH credentials.",
     "Use push_file to upload an existing project Inbox file (inboxFileId) to a remote path, and pull_file to download a remote file into the host download library for the user (does not dump bytes into context).",
-    "CRITICAL completion rule: this task is only marked completed when you call the task_complete tool with verified remote evidence. Call task_complete only after the work is actually finished, with a concise summary and 1-8 evidence items (file with path plus sha256/sizeBytes, or process with exact name). Do not finish with plain text alone — ending a turn without task_complete leaves the task Blocked as unverified. You can declare artifacts in task_complete to copy remote files into the task Artifacts page.",
+    "CRITICAL completion rule: this task is only marked completed when you call the task_complete tool with verified remote evidence. Call task_complete only after the work is actually finished, with a concise summary and 1-8 evidence items (file with path plus sha256/sizeBytes, or process with exact name). Do not finish with plain text alone — ending a turn without task_complete leaves the task Blocked as unverified. You can declare artifacts in task_complete to copy remote files into the task Artifacts page. When the task has a successor or its context would otherwise be lost, pass a handoff to task_complete covering what was done, what is left, where things are, gotchas, and the next step.",
+  ].join("\n");
+}
+
+/**
+ * System prompt for cloud-offline Workers running directly on the remote host.
+ * The host cannot broker tools or approve actions while unreachable, so the
+ * prompt states the workspace freedom and the actions that must pause.
+ */
+export function offlineNativeSystemPrompt(workspacePath: string): string {
+  return [
+    "You are an Agent-in-Box cloud-offline Worker running directly on a remote Linux host as a dedicated unprivileged user.",
+    `Your working directory on that remote host is ${workspacePath} — all relative paths resolve there, and your own native tools operate on the remote host's real filesystem.`,
+    "Inside the workspace you may read, write, delete and run commands freely. You may also read world-readable system content outside the workspace for context.",
+    "You must NOT perform dangerous actions. If a task needs any of the following, call request_decision with what you want to do, why, and its impact, then stop and wait for the host's decision:",
+    "- Sending anything externally: email, messages, pushing to remote services, git push, or writes to external APIs.",
+    "- Spending money or entering payment details.",
+    "- Irreversible deletion outside the workspace, or whole-directory deletion inside the workspace.",
+    "- Changing credentials: SSH keys, tokens, key files, or gateway configuration.",
+    "- Privilege escalation or system changes: sudo, installing or removing system packages, or modifying system services.",
+    "- Reading sensitive files outside the workspace: private keys, tokens, or other projects' private data.",
+    "The host control plane may be offline and is not watching your actions while you run; your only safe path for anything dangerous is request_decision, not acting on your own.",
+    "CRITICAL completion rule: completion requires calling task_complete with file or process evidence (paths, sizes, hashes, process names). Do not finish with plain text alone.",
+    "When a successor will continue the work, include a handoff describing what was done, what is left, where things are, gotchas, and the next step.",
+    "A time budget applies to this turn; the turn is aborted once the budget is exhausted.",
   ].join("\n");
 }
 
@@ -81,6 +128,7 @@ export function summarySystemPrompt(
   base: string,
   summary: string,
   remoteWorkspace = false,
+  headlessVm = false,
 ): string {
   return [
     base,
@@ -91,8 +139,12 @@ export function summarySystemPrompt(
     "This is a semantic restore into a new Agent Session, not a lossless native resume.",
     remoteWorkspace
       ? "The remote host environment may have changed since the archive. Inspect current files and processes with ls/read/bash before relying on old state, and finish with task_complete evidence."
-      : "The VM environment may have changed since the archive. Do not assume old screenshots or UI state.",
-    ...(remoteWorkspace ? [] : ["Call vm_screenshot before performing any desktop action."]),
+      : headlessVm
+        ? "The VM environment may have changed since the archive. Inspect current files and processes with the filesystem and shell tools before relying on old state, and finish with vm_task_complete file or process evidence (no screen capture evidence)."
+        : "The VM environment may have changed since the archive. Do not assume old screenshots or UI state.",
+    ...(remoteWorkspace || headlessVm
+      ? []
+      : ["Call vm_screenshot before performing any desktop action."]),
   ].join("\n");
 }
 
@@ -101,6 +153,7 @@ export function resumeBrief(
   environment: WorkerResumeEnvironment,
   notice: string | null,
   remoteWorkspace = false,
+  headlessVm = false,
 ): string {
   const tasks = environment.recentTasks
     .map((task) => `- [${task.status}] ${task.objective}`)
@@ -110,11 +163,16 @@ export function resumeBrief(
         "No screenshot is attached because this Worker operates a remote host through workspace tools.",
         "Do not start new task work yet. Reply with one short paragraph acknowledging the restored remote context.",
       ]
-    : [
-        "The attached image is the host's latest observation; it may already be stale.",
-        "Do not start or continue any desktop work yet. Call vm_screenshot before any future input,",
-        "then reply with one short paragraph acknowledging the restored context.",
-      ];
+    : headlessVm
+      ? [
+          "This is a server-edition VM without a desktop, so no image is attached and there is no screen to observe.",
+          "Use the filesystem and shell tools to inspect the guest. Do not start new task work yet; reply with one short paragraph acknowledging the restored context.",
+        ]
+      : [
+          "The attached image is the host's latest observation; it may already be stale.",
+          "Do not start or continue any desktop work yet. Call vm_screenshot before any future input,",
+          "then reply with one short paragraph acknowledging the restored context.",
+        ];
   return [
     `[Agent-in-Box resume context: ${restoreMode}]`,
     notice ?? "",

@@ -1,4 +1,10 @@
 import type {
+  AgentPerformanceDimension,
+  AgentPerformanceResponse,
+  AgentProfileCreateRequest,
+  AgentProfileRecord,
+  AgentProfileUpdateRequest,
+  AgentRoutingRange,
   BotAccessCodeRequest,
   BotAccessCodeView,
   BotAccountCreateRequest,
@@ -41,6 +47,7 @@ import type {
   ResourcePolicy,
   ResourceReconcileResult,
   ResourceReport,
+  RouterAutonomyPolicy,
   RestoreProjectBackupRequest,
   RestoreVmSnapshotRequest,
   RuntimeInfo,
@@ -57,13 +64,19 @@ import type {
   ProjectUpdateRequest,
   ProjectView,
   ConversationRecord,
+  TaskAcceptanceCompletion,
+  TaskAcceptanceCriterionRecord,
   TaskArtifactRecord,
   TaskBoardSnapshot,
   TaskCreateRequest,
   TaskCreateResult,
+  TaskDecisionRequestRecord,
+  TaskDecisionResolveRequest,
   TaskDetail,
+  TaskHandoffRecord,
   TaskListFilters,
   TaskRecord,
+  TaskReviewRecord,
   TaskRuleCreateRequest,
   TaskRuleDetail,
   TaskRuleRecord,
@@ -106,6 +119,11 @@ import type {
   ActiveRosterView,
   RouterConfigUpdate,
   RouterMessageRecord,
+  RouterPrincipleCreateRequest,
+  RouterPrincipleRecord,
+  RouterPrincipleScope,
+  RouterPrincipleStatus,
+  RouterPrincipleUpdateRequest,
   RouterSendResult,
   RouterToolCallRecord,
   RouterToolDefinition,
@@ -532,6 +550,12 @@ function taskBoardQuery(filters: TaskListFilters): string {
   return encoded ? `?${encoded}` : "";
 }
 
+/** Acceptance page payload: recorded criteria plus an optional offline completion. */
+export interface TaskAcceptanceView {
+  criteria: TaskAcceptanceCriterionRecord[];
+  completion: TaskAcceptanceCompletion | null;
+}
+
 export const api = {
   health: fetchHealth,
   // Deliberately side-effect free: App sequences all session responses before
@@ -623,6 +647,7 @@ export const api = {
     security?: SecuritySettings;
     workerLifecycle?: { autoArchiveEnabled: boolean; idleTimeoutMs: number };
     retention?: DataRetentionSettings;
+    routerAutonomy?: RouterAutonomyPolicy;
   }) =>
     apiFetch<SettingsView>("/api/v1/settings", {
       method: "PATCH",
@@ -1181,6 +1206,11 @@ export const api = {
     apiFetch<VmInstanceView>(`/api/v1/vms/${encodeURIComponent(id)}/resume`, {
       method: "POST",
     }),
+  updateVmMemoryReserve: (id: string, bytes: number) =>
+    apiFetch<VmInstanceView>(`/api/v1/vms/${encodeURIComponent(id)}/memory-reserve`, {
+      method: "PATCH",
+      body: JSON.stringify({ memoryReserveBytes: bytes }),
+    }),
   vmConsole: (id: string) => apiFetch<VmConsole>(`/api/v1/vms/${encodeURIComponent(id)}/console`),
   vmControl: (id: string) =>
     apiFetch<VmControlView>(`/api/v1/vms/${encodeURIComponent(id)}/control`),
@@ -1265,5 +1295,105 @@ export const api = {
         body: JSON.stringify(body),
       },
       { timeoutMs: 90_000 },
+    ),
+  agentProfiles: () => apiFetch<AgentProfileRecord[]>("/api/v1/agent-profiles"),
+  agentProfile: (id: string) =>
+    apiFetch<AgentProfileRecord>(`/api/v1/agent-profiles/${encodeURIComponent(id)}`),
+  createAgentProfile: (body: AgentProfileCreateRequest) =>
+    apiFetch<AgentProfileRecord>("/api/v1/agent-profiles", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateAgentProfile: (id: string, body: AgentProfileUpdateRequest) =>
+    apiFetch<AgentProfileRecord>(`/api/v1/agent-profiles/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteAgentProfile: (id: string) =>
+    apiFetch<{ deleted: true }>(`/api/v1/agent-profiles/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  agentRoutingPerformance: (dimension: AgentPerformanceDimension, range: AgentRoutingRange) => {
+    const query = new URLSearchParams({ dimension, range });
+    return apiFetch<AgentPerformanceResponse>(
+      `/api/v1/agent-routing/performance?${query.toString()}`,
+    );
+  },
+  routerPrinciples: (
+    input: {
+      status?: RouterPrincipleStatus;
+      scope?: RouterPrincipleScope;
+      signal?: AbortSignal;
+    } = {},
+  ) => {
+    const query = new URLSearchParams();
+    if (input.status) query.set("status", input.status);
+    if (input.scope) query.set("scope", input.scope);
+    const encoded = query.toString();
+    return apiFetch<RouterPrincipleRecord[]>(
+      `/api/v1/router/principles${encoded ? `?${encoded}` : ""}`,
+      input.signal ? { signal: input.signal } : {},
+    );
+  },
+  routerPrinciple: (id: string) =>
+    apiFetch<RouterPrincipleRecord>(`/api/v1/router/principles/${encodeURIComponent(id)}`),
+  createRouterPrinciple: (body: RouterPrincipleCreateRequest) =>
+    apiFetch<RouterPrincipleRecord>("/api/v1/router/principles", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateRouterPrinciple: (id: string, body: RouterPrincipleUpdateRequest) =>
+    apiFetch<RouterPrincipleRecord>(`/api/v1/router/principles/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteRouterPrinciple: (id: string) =>
+    apiFetch<{ deleted: true }>(`/api/v1/router/principles/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  approveRouterPrinciple: (id: string) =>
+    apiFetch<RouterPrincipleRecord>(`/api/v1/router/principles/${encodeURIComponent(id)}/approve`, {
+      method: "POST",
+    }),
+  deprecateRouterPrinciple: (id: string) =>
+    apiFetch<RouterPrincipleRecord>(
+      `/api/v1/router/principles/${encodeURIComponent(id)}/deprecate`,
+      { method: "POST" },
+    ),
+  taskAcceptance: async (
+    taskId: string,
+    input: { signal?: AbortSignal } = {},
+  ): Promise<TaskAcceptanceView> => {
+    const response = await apiFetch<TaskAcceptanceView | TaskAcceptanceCriterionRecord[]>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/acceptance`,
+      input.signal ? { signal: input.signal } : {},
+    );
+    // Older hosts return the bare criteria array; normalize it to the summary shape.
+    if (Array.isArray(response)) {
+      return { criteria: response, completion: null };
+    }
+    return response;
+  },
+  taskReviews: (taskId: string, input: { signal?: AbortSignal } = {}) =>
+    apiFetch<TaskReviewRecord[]>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/reviews`,
+      input.signal ? { signal: input.signal } : {},
+    ),
+  taskHandoff: (taskId: string, input: { signal?: AbortSignal } = {}) =>
+    apiFetch<TaskHandoffRecord | null>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/handoff`,
+      input.signal ? { signal: input.signal } : {},
+    ),
+  taskDecisions: (taskId: string, input: { signal?: AbortSignal } = {}) =>
+    apiFetch<TaskDecisionRequestRecord[]>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/decisions`,
+      input.signal ? { signal: input.signal } : {},
+    ),
+  resolveTaskDecision: (taskId: string, decisionId: string, body: TaskDecisionResolveRequest) =>
+    apiFetch<TaskDecisionRequestRecord>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/decisions/${encodeURIComponent(
+        decisionId,
+      )}/resolve`,
+      { method: "POST", body: JSON.stringify(body) },
     ),
 };

@@ -9,6 +9,7 @@ import {
   type OnModuleInit,
 } from "@nestjs/common";
 import type { Kysely } from "kysely";
+import { listenOnFetchSafePort } from "../http/fetch-safe-port";
 import { PersistenceError } from "../persistence/errors";
 import type { DatabaseSchema } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
@@ -70,13 +71,23 @@ export class PluginDevelopmentService implements OnModuleInit, OnModuleDestroy {
       .set({ revoked_at: nowIso() })
       .where("revoked_at", "is", null)
       .execute();
-    await new Promise<void>((resolve, reject) => {
-      this.server.once("error", reject);
-      this.server.listen(this.requestedPort, "127.0.0.1", () => {
-        this.server.off("error", reject);
-        resolve();
+    if (this.requestedPort === 0) {
+      await listenOnFetchSafePort(this.server, {
+        host: "127.0.0.1",
+        onBlocked: () => {
+          for (const socket of this.sockets) socket.destroy();
+          this.sockets.clear();
+        },
       });
-    });
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        this.server.once("error", reject);
+        this.server.listen(this.requestedPort, "127.0.0.1", () => {
+          this.server.off("error", reject);
+          resolve();
+        });
+      });
+    }
     this.listening = true;
   }
 

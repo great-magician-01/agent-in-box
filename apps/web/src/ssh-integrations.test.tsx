@@ -324,73 +324,81 @@ describe("workspace trace and approvals", () => {
   });
 });
 
+function sshObserverView(): VmInstanceView {
+  return {
+    vm: vmRecord({ id: "ssh-obs", name: "远端观察", targetKind: "ssh", powerState: "stopped" }),
+    runtime: null,
+    ssh: {
+      targetId: "ssh-obs",
+      profileId: "sp1",
+      profileName: "观察档案",
+      host: "10.1.2.3",
+      port: 22,
+      username: "ops",
+      defaultWorkspacePath: "/home/ops",
+      remoteRuntimeRoot: null,
+      additionalAllowedRoots: [],
+      maxToolCalls: 100,
+      maxDurationMs: 60000,
+      maxTransferBytes: 1024,
+      desiredState: "disconnected",
+      connectionPhase: "disconnected",
+      progressMessage: null,
+      lastError: null,
+      workerRpcHealthy: false,
+      remoteArch: "x86_64",
+      libc: "glibc",
+      shellPath: "/bin/bash",
+      installedBundleSha256: null,
+      lastConnectedAt: null,
+      capabilities: {
+        shellWorkspace: true,
+        interactiveTerminal: true,
+        computerUse: false,
+        snapshots: false,
+        suspend: false,
+        powerOff: false,
+        projectBackup: false,
+      },
+    },
+    diskUsageBytes: 0,
+    boundProjects: [],
+    currentTask: null,
+    queue: [],
+    activeWorkers: [],
+    sharing: { shared: false, projectCount: 0, projects: [], warning: null },
+    scheduling: {
+      autoStartPolicy: "manual",
+      canAutoStart: false,
+      blockedReason: null,
+      idleSuspendEnabled: false,
+      idleSuspendEligibleAt: null,
+      idleSuspendBlockers: [],
+      warnings: [],
+    },
+  } as unknown as VmInstanceView;
+}
+
+function sshTerminalSession(): SshTerminalSession {
+  return {
+    vmId: "ssh-obs",
+    webSocketUrl: "/api/v1/ssh/term/ticket-1",
+    lease: { id: "lease-ssh", vmId: "ssh-obs" },
+    viewOnly: false,
+    ticketExpiresAt: "2026-01-01T00:01:00.000Z",
+    protocol: "ssh",
+  } as SshTerminalSession;
+}
+
 describe("ObserverSidebar SSH host", () => {
   it("never auto-opens VNC for SSH targets and opens terminal only after explicit confirm", async () => {
-    const sshView = {
-      vm: vmRecord({ id: "ssh-obs", name: "远端观察", targetKind: "ssh", powerState: "stopped" }),
-      runtime: null,
-      ssh: {
-        targetId: "ssh-obs",
-        profileId: "sp1",
-        profileName: "观察档案",
-        host: "10.1.2.3",
-        port: 22,
-        username: "ops",
-        defaultWorkspacePath: "/home/ops",
-        remoteRuntimeRoot: null,
-        additionalAllowedRoots: [],
-        maxToolCalls: 100,
-        maxDurationMs: 60000,
-        maxTransferBytes: 1024,
-        desiredState: "disconnected",
-        connectionPhase: "disconnected",
-        progressMessage: null,
-        lastError: null,
-        workerRpcHealthy: false,
-        remoteArch: "x86_64",
-        libc: "glibc",
-        shellPath: "/bin/bash",
-        installedBundleSha256: null,
-        lastConnectedAt: null,
-        capabilities: {
-          shellWorkspace: true,
-          interactiveTerminal: true,
-          computerUse: false,
-          snapshots: false,
-          suspend: false,
-          powerOff: false,
-          projectBackup: false,
-        },
-      },
-      diskUsageBytes: 0,
-      boundProjects: [],
-      currentTask: null,
-      queue: [],
-      activeWorkers: [],
-      sharing: { shared: false, projectCount: 0, projects: [], warning: null },
-      scheduling: {
-        autoStartPolicy: "manual",
-        canAutoStart: false,
-        blockedReason: null,
-        idleSuspendEnabled: false,
-        idleSuspendEligibleAt: null,
-        idleSuspendBlockers: [],
-        warnings: [],
-      },
-    } as unknown as VmInstanceView;
+    const sshView = sshObserverView();
 
     mocks.vms.mockResolvedValue({
       items: [sshView],
       supervisor: { available: true, message: null },
     });
-    mocks.openSshTerminal.mockResolvedValue({
-      vmId: "ssh-obs",
-      webSocketUrl: "/api/v1/ssh/term/ticket-1",
-      lease: { id: "lease-ssh", vmId: "ssh-obs" },
-      viewOnly: false,
-      ticketExpiresAt: "2026-01-01T00:01:00.000Z",
-      protocol: "ssh",
-    } as SshTerminalSession);
+    mocks.openSshTerminal.mockResolvedValue(sshTerminalSession());
 
     render(
       <ObserverSidebar
@@ -421,5 +429,44 @@ describe("ObserverSidebar SSH host", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "释放终端" }));
     await waitFor(() => expect(mocks.releaseVmLease).toHaveBeenCalledWith("ssh-obs", "lease-ssh"));
+  });
+
+  it("keeps the takeover confirmation when clicked before the target-selection effects flush", async () => {
+    const sshView = sshObserverView();
+
+    mocks.vms.mockResolvedValue({
+      items: [sshView],
+      supervisor: { available: true, message: null },
+    });
+
+    render(
+      <ObserverSidebar
+        open
+        tab="vm"
+        workerId={null}
+        preferredVmId="ssh-obs"
+        revision={0}
+        modal={false}
+        onTabChange={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+
+    // Regression: a click that lands before the effects of the commit which
+    // rendered the button have flushed must not be undone by those effects.
+    // Clicking from a MutationObserver reproduces that ordering deterministically.
+    await new Promise<void>((resolve) => {
+      const observer = new MutationObserver(() => {
+        const button = screen.queryByRole("button", { name: "接管远程终端" });
+        if (!button) return;
+        observer.disconnect();
+        fireEvent.click(button);
+        resolve();
+      });
+      observer.observe(document.body, { subtree: true, childList: true });
+    });
+
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.textContent).toContain("独占控制");
   });
 });

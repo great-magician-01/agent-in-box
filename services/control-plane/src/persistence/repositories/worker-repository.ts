@@ -16,6 +16,14 @@ export interface CreateWorkerInput {
   capabilitySet: string[];
   developmentMode?: boolean;
   developmentAutoEnable?: boolean;
+  agentProfileId?: string | null;
+}
+
+export interface ReusableWorkerMatch {
+  engineType?: string;
+  providerId?: string;
+  modelId?: string;
+  agentProfileId?: string | null;
 }
 
 export class WorkerRepository {
@@ -48,6 +56,7 @@ export class WorkerRepository {
       lastErrorMessage: null,
       providerId: null,
       modelId: null,
+      agentProfileId: input.agentProfileId ?? null,
     };
 
     await this.db
@@ -78,6 +87,7 @@ export class WorkerRepository {
         broker_token_id: null,
         provider_id: null,
         model_id: null,
+        agent_profile_id: input.agentProfileId ?? null,
       })
       .execute();
 
@@ -160,17 +170,33 @@ export class WorkerRepository {
     projectId: string,
     vmId: string,
     conversationId: string,
+    match?: ReusableWorkerMatch,
   ): Promise<WorkerRecord | undefined> {
-    const row = await this.db
+    let query = this.db
       .selectFrom("workers")
       .selectAll()
       .where("project_id", "=", projectId)
       .where("vm_id", "=", vmId)
       .where("conversation_id", "=", conversationId)
-      .where("status", "in", ["starting", "running", "idle"])
-      .orderBy("created_at", "desc")
-      .limit(1)
-      .executeTakeFirst();
+      .where("status", "in", ["starting", "running", "idle"]);
+    if (match?.engineType !== undefined) {
+      query = query.where("engine_type", "=", match.engineType);
+    }
+    // SQL equality excludes rows whose provider_id/model_id are still NULL
+    // (not yet persisted by updateRuntime), which must never be reused.
+    if (match?.providerId !== undefined) {
+      query = query.where("provider_id", "=", match.providerId);
+    }
+    if (match?.modelId !== undefined) {
+      query = query.where("model_id", "=", match.modelId);
+    }
+    if (match && "agentProfileId" in match && match.agentProfileId !== undefined) {
+      query =
+        match.agentProfileId === null
+          ? query.where("agent_profile_id", "is", null)
+          : query.where("agent_profile_id", "=", match.agentProfileId);
+    }
+    const row = await query.orderBy("created_at", "desc").limit(1).executeTakeFirst();
     return row ? toWorkerRecord(row) : undefined;
   }
 

@@ -116,23 +116,33 @@ type VersionInfo struct {
 	CompatibilityError       string `json:"compatibilityError,omitempty"`
 }
 
+// MemoryStats reports guest memory capacity and availability. Zero values with
+// Source == "unavailable" mean collection failed; the heartbeat stays healthy
+// and never fails because memory information is missing.
+type MemoryStats struct {
+	TotalBytes     int64  `json:"totalBytes"`
+	AvailableBytes int64  `json:"availableBytes"`
+	Source         string `json:"source"`
+}
+
 // Heartbeat reports that the agent loop is alive and whether the desktop
 // driver is currently usable. It deliberately does not fail when the desktop
 // is broken: callers need liveness and version information even then.
 type Heartbeat struct {
-	Status                   string `json:"status"`
-	AgentVersion             string `json:"agentVersion"`
-	ProtocolVersion          string `json:"protocolVersion"`
-	Compatible               bool   `json:"compatible"`
-	RequestedProtocolVersion string `json:"requestedProtocolVersion,omitempty"`
-	CompatibilityError       string `json:"compatibilityError,omitempty"`
-	DesktopAvailable         bool   `json:"desktopAvailable"`
-	Platform                 string `json:"platform"`
-	DisplayServer            string `json:"displayServer,omitempty"`
-	SessionState             string `json:"sessionState,omitempty"`
-	DesktopError             string `json:"desktopError,omitempty"`
-	UptimeSeconds            int64  `json:"uptimeSeconds"`
-	Now                      string `json:"now"`
+	Status                   string      `json:"status"`
+	AgentVersion             string      `json:"agentVersion"`
+	ProtocolVersion          string      `json:"protocolVersion"`
+	Compatible               bool        `json:"compatible"`
+	RequestedProtocolVersion string      `json:"requestedProtocolVersion,omitempty"`
+	CompatibilityError       string      `json:"compatibilityError,omitempty"`
+	DesktopAvailable         bool        `json:"desktopAvailable"`
+	Platform                 string      `json:"platform"`
+	DisplayServer            string      `json:"displayServer,omitempty"`
+	SessionState             string      `json:"sessionState,omitempty"`
+	DesktopError             string      `json:"desktopError,omitempty"`
+	UptimeSeconds            int64       `json:"uptimeSeconds"`
+	Now                      string      `json:"now"`
+	Memory                   MemoryStats `json:"memory"`
 }
 
 // UpdateManifest describes a guest-agent build that may be staged. The size

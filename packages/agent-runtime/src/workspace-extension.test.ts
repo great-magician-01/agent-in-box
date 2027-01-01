@@ -318,9 +318,63 @@ describe("registerWorkspace", () => {
     expect(complete.details).toMatchObject({ ok: true, taskId: "task-42" });
     const completeBody = brokerCalls.find((c) => c.url === "/v1/complete")?.body;
     expect(completeBody?.requestId).toBe(actionIdFor("tc-1"));
+    // Without a handoff the completion payload is unchanged.
+    expect(completeBody).not.toHaveProperty("handoff");
     const completeTool = pi.tools.get("task_complete")!;
     expect(completeTool.parameters.additionalProperties).toBe(false);
     expect(completeTool.parameters.required).toEqual(["summary", "evidence"]);
+    expect(completeTool.description).toContain("handoff");
+
+    const completeProperties = (
+      completeTool.parameters as {
+        properties: Record<
+          string,
+          {
+            type?: string;
+            required?: string[];
+            additionalProperties?: boolean;
+            properties?: Record<string, { type?: string; minLength?: number; maxLength?: number }>;
+          }
+        >;
+      }
+    ).properties;
+    expect(completeProperties.handoff).toMatchObject({
+      type: "object",
+      required: ["done"],
+      additionalProperties: false,
+    });
+    expect(Object.keys(completeProperties.handoff?.properties ?? {}).sort()).toEqual(
+      ["done", "gotchas", "left", "next", "where"].sort(),
+    );
+    for (const field of ["done", "left", "where", "gotchas", "next"]) {
+      expect(completeProperties.handoff?.properties?.[field]).toMatchObject({
+        type: "string",
+        maxLength: 4000,
+      });
+    }
+    expect(completeProperties.handoff?.properties?.done?.minLength).toBe(1);
+
+    // A handoff is forwarded verbatim in the completion payload.
+    brokerCalls.length = 0;
+    await pi.tools.get("task_complete")!.execute("tc-handoff", {
+      summary: "half-finished work",
+      evidence: [{ type: "file", path: "/ws/out.txt", sizeBytes: 10 }],
+      handoff: {
+        done: "wrote out.txt",
+        left: "verify checksum",
+        where: "/ws/out.txt",
+        gotchas: "offset is 4",
+        next: "download artifact",
+      },
+    });
+    const handoffBody = brokerCalls.find((c) => c.url === "/v1/complete")?.body;
+    expect(handoffBody?.handoff).toEqual({
+      done: "wrote out.txt",
+      left: "verify checksum",
+      where: "/ws/out.txt",
+      gotchas: "offset is 4",
+      next: "download artifact",
+    });
 
     const push = await pi.tools.get("push_file")!.execute("pf-1", {
       inboxFileId: "inbox-file-1",
@@ -437,11 +491,32 @@ describe("registerWorkspace", () => {
       expect(() =>
         validateToolArguments(completeTool, { name: "task_complete", arguments: validArgs }),
       ).not.toThrow();
+      expect(() =>
+        validateToolArguments(completeTool, {
+          name: "task_complete",
+          arguments: {
+            ...validArgs,
+            handoff: {
+              done: "created hello.txt",
+              left: "not deployed",
+              where: "/remote/workspace/hello.txt",
+              gotchas: "none",
+              next: "deploy",
+            },
+          },
+        }),
+      ).not.toThrow();
       for (const bad of [
         { summary: "done", evidence: [] },
         { summary: "done", evidence: [{ type: "screenshot" }] },
         { summary: "done", evidence: [{ type: "file" }], extra: true },
         { summary: "done", evidence: validArgs.evidence, unknownTop: 1 },
+        { summary: "done", evidence: validArgs.evidence, handoff: { left: "x" } },
+        { summary: "done", evidence: validArgs.evidence, handoff: { done: { value: "x" } } },
+        { summary: "done", evidence: validArgs.evidence, handoff: { done: "x", left: ["y"] } },
+        { summary: "done", evidence: validArgs.evidence, handoff: { done: "x", unknown: "y" } },
+        { summary: "done", evidence: validArgs.evidence, handoff: { done: "x".repeat(4001) } },
+        { summary: "done", evidence: validArgs.evidence, handoff: "not-an-object" },
       ]) {
         expect(() =>
           validateToolArguments(completeTool, { name: "task_complete", arguments: bad }),

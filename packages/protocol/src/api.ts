@@ -31,6 +31,7 @@ export type ApiErrorCode =
   | "forbidden"
   | "not_found"
   | "conflict"
+  | "desktop_unavailable"
   | "validation_failed"
   | "idempotency_conflict"
   | "lease_conflict"

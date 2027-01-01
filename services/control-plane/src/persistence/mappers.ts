@@ -105,6 +105,7 @@ export function toVmInstanceRecord(row: Selectable<VmInstancesTable>): VmInstanc
     id: row.id,
     name: row.name,
     targetKind: row.target_kind === "ssh" ? "ssh" : "vm",
+    edition: row.edition === "server" ? "server" : "desktop",
     imageId: row.image_id,
     osFamily: asOsFamily(row.os_family),
     cpuCount: row.cpu_count,
@@ -120,6 +121,7 @@ export function toVmInstanceRecord(row: Selectable<VmInstancesTable>): VmInstanc
       message: row.provisioning_message,
       startedAt: row.provisioning_started_at,
     },
+    memoryReserveBytes: row.memory_reserve_bytes,
   };
 }
 
@@ -263,6 +265,7 @@ export function toWorkerRecord(row: Selectable<WorkersTable>): WorkerRecord {
     lastErrorMessage: row.last_error_message,
     providerId: row.provider_id,
     modelId: row.model_id,
+    agentProfileId: row.agent_profile_id,
   };
 }
 

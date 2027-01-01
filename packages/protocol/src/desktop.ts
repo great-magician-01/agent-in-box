@@ -100,7 +100,7 @@ export interface VmRuntimeStatus {
   qemu: QemuToolchainStatus;
 }
 
-export type CredentialKind = "model" | "bot";
+export type CredentialKind = "model" | "bot" | "agent_profile";
 
 export interface DesktopCredentialProvider {
   kind: CredentialKind;

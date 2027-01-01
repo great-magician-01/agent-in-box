@@ -1,6 +1,7 @@
 import net from "node:net";
 import { Inject, Injectable, Logger, Optional, type OnModuleDestroy } from "@nestjs/common";
 import type { Channel, Client } from "ssh2";
+import { listenOnFetchSafePort } from "../http/fetch-safe-port";
 import { PersistenceError } from "../persistence/errors";
 import { SSH_OPTIONS, type SshCoreOptions } from "./tokens";
 
@@ -121,16 +122,25 @@ export class SshTunnelService implements OnModuleDestroy {
         });
       });
 
+    const listenEphemeral = (): Promise<number> =>
+      listenOnFetchSafePort(server, {
+        host: "127.0.0.1",
+        onBlocked: () => {
+          for (const s of sockets) s.destroy();
+          sockets.clear();
+        },
+      });
+
     try {
       if (input.preferredLocalWorkerPort) {
         try {
           await listenOnce(input.preferredLocalWorkerPort);
         } catch (err) {
           if ((err as NodeJS.ErrnoException).code !== "EADDRINUSE") throw err;
-          await listenOnce(0);
+          await listenEphemeral();
         }
       } else {
-        await listenOnce(0);
+        await listenEphemeral();
       }
     } catch (error) {
       destroyAll();

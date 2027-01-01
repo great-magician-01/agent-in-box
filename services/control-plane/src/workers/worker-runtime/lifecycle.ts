@@ -1,10 +1,21 @@
+import { randomUUID } from "node:crypto";
 import {
   PI_ENGINE_VERSION,
   PI_SESSION_FORMAT_VERSION,
+  type WorkerCompletionRequest,
+  type WorkerDecisionRequest,
   type WorkerEngineEvent,
   type WorkerSessionHandle,
 } from "@agent-in-box/agent-runtime";
-import type { WorkerRecord } from "@agent-in-box/protocol";
+import type {
+  CuaArtifactInput,
+  CuaEvidenceResult,
+  OfflineCompletionResult,
+  TaskDecisionRequestRecord,
+  TaskHandoffContent,
+  WorkerRecord,
+} from "@agent-in-box/protocol";
+import { PersistenceError } from "../../persistence/errors";
 import { nowIso } from "../../persistence/time";
 import { appendMessage, markInputs } from "./messages";
 import {
@@ -15,7 +26,58 @@ import {
   stopWorkerTimerIfIdle,
   touchWorker,
 } from "./shared";
-import type { ActiveWorker, WorkerGuestConnection, WorkerRuntimeContext } from "./types";
+import type {
+  ActiveWorker,
+  OfflineCredentialSource,
+  WorkerGuestConnection,
+  WorkerRuntimeContext,
+} from "./types";
+
+export interface AttachOptions {
+  offline?: boolean;
+  credentialSource?: OfflineCredentialSource | null;
+  after?: number;
+  recovering?: boolean;
+  /** Execution context restored before the first replayed event arrives. */
+  taskId?: string | null;
+  executionAttempt?: number | null;
+  turnId?: string | null;
+  leaseId?: string | null;
+}
+
+/** Lease TTL covering the whole offline budget plus a grace period; capped below 24h. */
+const MAX_LEASE_TTL_MS = 24 * 60 * 60 * 1000 - 1000;
+const OFFLINE_LEASE_MARGIN_MS = 60_000;
+const DEFAULT_OFFLINE_BUDGET_MS = 7_200_000;
+export function offlineLeaseTtlMs(budgetMs: number): number {
+  const budget = Number.isFinite(budgetMs) ? Math.max(0, budgetMs) : 0;
+  // Clamp the budget so the 60s grace margin can never push the TTL past the
+  // lease service ceiling.
+  const capped = Math.min(budget, MAX_LEASE_TTL_MS - OFFLINE_LEASE_MARGIN_MS);
+  return Math.min(
+    MAX_LEASE_TTL_MS,
+    Math.max(OFFLINE_LEASE_MARGIN_MS, capped + OFFLINE_LEASE_MARGIN_MS),
+  );
+}
+
+/**
+ * Reads the offline execution budget persisted for an SSH target. Works while
+ * the target is unreachable (no bridge RPC), falling back to the default.
+ */
+export async function offlineBudgetMs(ctx: WorkerRuntimeContext, vmId: string): Promise<number> {
+  if (!vmId) return DEFAULT_OFFLINE_BUDGET_MS;
+  try {
+    const row = await ctx.db
+      .selectFrom("ssh_target_configs")
+      .select("offline_budget_ms")
+      .where("vm_id", "=", vmId)
+      .executeTakeFirst();
+    const budget = Number(row?.offline_budget_ms ?? 0);
+    return Number.isFinite(budget) && budget > 0 ? budget : DEFAULT_OFFLINE_BUDGET_MS;
+  } catch {
+    return DEFAULT_OFFLINE_BUDGET_MS;
+  }
+}
 
 export function attach(
   ctx: WorkerRuntimeContext,
@@ -23,7 +85,8 @@ export function attach(
   connection: WorkerGuestConnection,
   handle: WorkerSessionHandle,
   tokenId: string,
-  cuaTokenId: string,
+  cuaTokenId: string | null,
+  options: AttachOptions = {},
 ): void {
   const previous = ctx.state.active.get(workerId);
   previous?.unsubscribe();
@@ -35,10 +98,10 @@ export function attach(
     unsubscribe: () => undefined,
     tokenId,
     cuaTokenId,
-    leaseId: null,
-    taskId: null,
-    executionAttempt: null,
-    turnId: null,
+    leaseId: options.leaseId ?? null,
+    taskId: options.taskId ?? null,
+    executionAttempt: options.executionAttempt ?? null,
+    turnId: options.turnId ?? null,
     eventQueue: Promise.resolve(),
     textBuffer: "",
     aborting: false,
@@ -52,16 +115,45 @@ export function attach(
     lastRenewAt: Date.now(),
     lastLeaseRenewAt: Date.now(),
     completedTaskAt: null,
+    offline: options.offline === true,
+    disconnected: false,
+    disconnectedAt: null,
+    lastEventId: options.after ?? 0,
+    recovering: options.recovering === true,
+    decisionPending: false,
+    pausedAt: null,
+    completionRequestId: null,
+    offlineCredentialSource: options.credentialSource ?? null,
+    recordedStreamEventIds: new Set<number>(),
+    streamEventIdsLoaded: false,
+    checkedTextSummaryTurns: new Set<string>(),
+    persistedSummaryTurns: new Set<string>(),
   };
-  active.unsubscribe = connection.subscribe(handle.sessionId, (event) => {
-    active.eventQueue = active.eventQueue.then(() =>
-      handleEvent(ctx, workerId, active, event).catch((error: unknown) => {
-        ctx.logger.error(`Worker event handling failed: ${errorMessage(error)}`);
-      }),
-    );
-  });
+  // Publish the active entry before subscribing: a transport replay may
+  // deliver events synchronously, and handleEvent must see the full context.
   ctx.state.active.set(workerId, active);
+  subscribeActive(ctx, workerId, active, active.lastEventId);
   ensureWorkerTimer(ctx);
+}
+
+/** (Re)subscribes the active Worker session from the given event cursor. */
+export function subscribeActive(
+  ctx: WorkerRuntimeContext,
+  workerId: string,
+  active: ActiveWorker,
+  after: number,
+): void {
+  active.unsubscribe = active.connection.subscribe(
+    active.sessionId,
+    (event, eventId) => {
+      active.eventQueue = active.eventQueue.then(() =>
+        handleEvent(ctx, workerId, active, event, eventId).catch((error: unknown) => {
+          ctx.logger.error(`Worker event handling failed: ${errorMessage(error)}`);
+        }),
+      );
+    },
+    { after },
+  );
 }
 
 export function detachActive(ctx: WorkerRuntimeContext, workerId: string): void {
@@ -77,9 +169,30 @@ export async function handleEvent(
   workerId: string,
   expectedActive: ActiveWorker,
   event: WorkerEngineEvent,
+  eventId: number | null,
 ): Promise<void> {
   const active = ctx.state.active.get(workerId);
   if (!active || active !== expectedActive) return;
+  if (eventId !== null) {
+    // Deduplicate and advance the cursor before any turn validation: an event
+    // rejected as stale for the current turn must still not be replayed by a
+    // later journal backfill.
+    if (eventId <= active.lastEventId) return;
+    active.lastEventId = eventId;
+  }
+  if (
+    active.recovering &&
+    active.turnId === null &&
+    event.turn &&
+    !TIMELINE_EVENT_TYPES.has(event.type) &&
+    event.turn.taskId === active.taskId &&
+    event.turn.executionAttempt === active.executionAttempt
+  ) {
+    // Only adopt a replayed turn when the recovered context has no turn yet.
+    // Older turns of a multi-turn task must be dropped instead of rewinding
+    // the active turn to a previously finished one.
+    active.turnId = event.turn.turnId;
+  }
   const turnEvent = [
     "text_delta",
     "tool_started",
@@ -125,34 +238,71 @@ export async function handleEvent(
   active.lastHeartbeatAt = Date.now();
   switch (event.type) {
     case "text_delta":
+      if (
+        active.recovering &&
+        active.taskId &&
+        active.turnId &&
+        (await turnSummaryAlreadyPersisted(
+          ctx,
+          active,
+          active.taskId,
+          active.turnId,
+          active.executionAttempt,
+        ))
+      ) {
+        return;
+      }
+      if (ctx.state.active.get(workerId) !== active) return;
       active.textBuffer = `${active.textBuffer}${event.delta}`.slice(-100_000);
       return;
     case "tool_started":
       if (active.taskId) {
+        if (await streamEventAlreadyRecorded(ctx, active, eventId)) return;
+        if (ctx.state.active.get(workerId) !== active) return;
         await ctx.tasks.recordWorkerEvent(active.taskId, "worker.tool_started", {
           toolName: event.toolName,
+          turnId: active.turnId,
+          sessionId: active.sessionId,
+          ...(eventId !== null ? { eventId } : {}),
         });
+        rememberStreamEventId(active, eventId);
       }
       return;
     case "tool_finished":
       if (active.taskId) {
+        if (await streamEventAlreadyRecorded(ctx, active, eventId)) return;
+        if (ctx.state.active.get(workerId) !== active) return;
         await ctx.tasks.recordWorkerEvent(active.taskId, "worker.tool_finished", {
           toolName: event.toolName,
           isError: event.isError,
+          turnId: active.turnId,
+          sessionId: active.sessionId,
+          ...(eventId !== null ? { eventId } : {}),
         });
+        rememberStreamEventId(active, eventId);
       }
       return;
     case "waiting_approval":
       if (active.taskId) {
+        if (await streamEventAlreadyRecorded(ctx, active, eventId)) return;
+        if (ctx.state.active.get(workerId) !== active) return;
         await ctx.tasks.recordWorkerEvent(active.taskId, "worker.waiting_approval", {
           reason: event.reason,
+          turnId: active.turnId,
+          sessionId: active.sessionId,
+          ...(eventId !== null ? { eventId } : {}),
         });
+        rememberStreamEventId(active, eventId);
       }
       return;
     case "turn_finished":
       // An explicit abort owns the resulting state; the engine's cancelled
       // turn event must not race it.
       if (active.aborting) return;
+      if (active.offline && active.decisionPending && active.taskId) {
+        await pauseForDecision(ctx, workerId, active);
+        return;
+      }
       await finishTurn(ctx, workerId, active);
       return;
     case "session_failed":
@@ -163,11 +313,715 @@ export async function handleEvent(
         ctx,
         workerId,
         active,
-        event.reason === "failed" ? "worker_rpc_exited" : undefined,
+        active.offline
+          ? "offline_turn_ended"
+          : event.reason === "failed"
+            ? "worker_rpc_exited"
+            : undefined,
       );
       return;
+    case "stream_gap":
+      ctx.logger.warn(
+        `Worker ${workerId} 事件流出现缺口（${event.oldestEventId}..${event.latestEventId}），从会话日志补拉`,
+      );
+      await backfillJournal(ctx, workerId, active);
+      return;
+    case "completion_requested":
+      if (!active.offline || !active.taskId) {
+        ctx.logger.warn(`Worker ${workerId} 收到非离线完成请求，已忽略`);
+        return;
+      }
+      await handleOfflineCompletion(ctx, workerId, active, event.request);
+      return;
+    case "decision_requested": {
+      if (!active.offline || !active.taskId) {
+        ctx.logger.warn(`Worker ${workerId} 收到非离线决策请求，已忽略`);
+        return;
+      }
+      const record = await handleOfflineDecision(ctx, workerId, active, event.request);
+      // A replayed decision may already be resolved; only a pending record
+      // should make the offline turn wait for a host decision.
+      active.decisionPending = record ? record.status === "pending" : true;
+      return;
+    }
     default:
       return;
+  }
+}
+
+const TIMELINE_EVENT_TYPES = new Set([
+  "text_delta",
+  "tool_started",
+  "tool_finished",
+  "waiting_approval",
+]);
+const STREAM_EVENT_TASK_TYPES = [
+  "worker.tool_started",
+  "worker.tool_finished",
+  "worker.waiting_approval",
+];
+
+function turnSummaryIdempotencyKey(taskId: string, turnId: string, attempt: number | null): string {
+  return `turn-summary:${taskId}:${turnId}:${attempt ?? 0}`;
+}
+
+function turnPauseIdempotencyKey(taskId: string, turnId: string, attempt: number | null): string {
+  return `turn-pause:${taskId}:${turnId}:${attempt ?? 0}`;
+}
+
+/**
+ * Remembers which journal/stream event ids were already written to task_events
+ * before a restart so replaying the session journal from id 0 never writes a
+ * second copy of the same tool event.
+ */
+async function streamEventAlreadyRecorded(
+  ctx: WorkerRuntimeContext,
+  active: ActiveWorker,
+  eventId: number | null,
+): Promise<boolean> {
+  if (eventId === null || !active.taskId) return false;
+  const seen = active.recordedStreamEventIds ?? (active.recordedStreamEventIds = new Set<number>());
+  if (!active.streamEventIdsLoaded) {
+    active.streamEventIdsLoaded = true;
+    const rows = await ctx.db
+      .selectFrom("task_events")
+      .select("payload_json")
+      .where("task_id", "=", active.taskId)
+      .where("type", "in", STREAM_EVENT_TASK_TYPES)
+      .execute();
+    for (const row of rows) {
+      try {
+        const payload = JSON.parse(row.payload_json) as {
+          eventId?: unknown;
+          sessionId?: unknown;
+        };
+        // Stream/journal ids are per session: never dedupe across sessions.
+        if (typeof payload.sessionId === "string" && payload.sessionId !== active.sessionId) {
+          continue;
+        }
+        if (typeof payload.eventId === "number") seen.add(payload.eventId);
+      } catch {
+        // Ignore malformed historical payloads.
+      }
+    }
+  }
+  return seen.has(eventId);
+}
+
+function rememberStreamEventId(active: ActiveWorker, eventId: number | null): void {
+  if (eventId === null) return;
+  const seen = active.recordedStreamEventIds ?? (active.recordedStreamEventIds = new Set<number>());
+  seen.add(eventId);
+}
+
+/** True when the turn's summary was already persisted (e.g. before a restart). */
+async function turnSummaryAlreadyPersisted(
+  ctx: WorkerRuntimeContext,
+  active: ActiveWorker,
+  taskId: string,
+  turnId: string,
+  attempt: number | null,
+): Promise<boolean> {
+  const key = `${taskId}:${turnId}:${attempt ?? 0}`;
+  if (active.persistedSummaryTurns?.has(key)) return true;
+  if (active.checkedTextSummaryTurns?.has(key)) return false;
+  const existing = await ctx.db
+    .selectFrom("conversation_messages")
+    .select("id")
+    .where("idempotency_key", "in", [
+      turnSummaryIdempotencyKey(taskId, turnId, attempt),
+      turnPauseIdempotencyKey(taskId, turnId, attempt),
+    ])
+    .limit(1)
+    .executeTakeFirst();
+  const checked = active.checkedTextSummaryTurns ?? (active.checkedTextSummaryTurns = new Set());
+  checked.add(key);
+  if (existing) {
+    const persisted = active.persistedSummaryTurns ?? (active.persistedSummaryTurns = new Set());
+    persisted.add(key);
+    return true;
+  }
+  return false;
+}
+
+const BACKFILL_PAGE_SIZE = 500;
+
+/** Pulls missed events from the remote session journal in id order. */
+export async function backfillJournal(
+  ctx: WorkerRuntimeContext,
+  workerId: string,
+  active: ActiveWorker,
+): Promise<void> {
+  for (;;) {
+    if (ctx.state.stopped) return;
+    if (ctx.state.active.get(workerId) !== active) return;
+    const requestedAfter = active.lastEventId;
+    const page = await active.connection.journal(
+      active.sessionId,
+      requestedAfter,
+      BACKFILL_PAGE_SIZE,
+    );
+    const records = page?.records ?? [];
+    if (records.length === 0) {
+      const latest = page?.latestId ?? 0;
+      if (latest > active.lastEventId) active.lastEventId = latest;
+      return;
+    }
+    if (page.oldestId > active.lastEventId + 1) {
+      ctx.logger.warn(
+        `Worker ${workerId} 会话日志已轮转：期望事件 ${active.lastEventId + 1}，最旧保留 ${page.oldestId}，跳过已丢失区间`,
+      );
+      active.lastEventId = page.oldestId - 1;
+    }
+    for (const record of records) {
+      if (ctx.state.active.get(workerId) !== active) return;
+      if (record.id <= active.lastEventId) continue;
+      if (record.kind === "event") {
+        await handleEvent(ctx, workerId, active, record.data as WorkerEngineEvent, record.id);
+      } else {
+        active.lastEventId = record.id;
+      }
+    }
+    if (records.length < BACKFILL_PAGE_SIZE) {
+      // Reached the end of the retained journal; any remaining ids are
+      // non-event records (or already applied) and can be skipped safely.
+      const latest = page.latestId ?? 0;
+      if (latest > active.lastEventId) active.lastEventId = latest;
+      return;
+    }
+    if (active.lastEventId <= requestedAfter) {
+      // No progress was made despite a full page; stop instead of spinning.
+      return;
+    }
+  }
+}
+
+interface VerificationOutcome {
+  verified: boolean;
+  /** True when the evidence could not be checked because target/verifier was unreachable. */
+  unreachable: boolean;
+  detail: string | null;
+  evidence: CuaEvidenceResult[];
+  artifacts: CuaArtifactInput[];
+  artifactsPulled: boolean;
+  artifactError: string | null;
+  handoff: unknown;
+}
+
+interface StoredOfflineCompletionResult extends OfflineCompletionResult {
+  unreachable?: boolean;
+  verificationAttempts?: number;
+}
+
+const VERIFICATION_SCHEDULE_EVENT_TYPES = [
+  "worker.offline_verification_pending",
+  "worker.offline_verification_retry",
+];
+
+/** State errors that retrying cannot change; everything else is retried with backoff. */
+const DEFINITIVE_VERIFICATION_CODES = new Set<string>([
+  "bad_request",
+  "validation_failed",
+  "conflict",
+  "not_found",
+  "forbidden",
+  "unauthorized",
+  "idempotency_conflict",
+  "lease_conflict",
+  "desktop_unavailable",
+]);
+
+function isUnreachableVerificationError(error: unknown): boolean {
+  return !(error instanceof PersistenceError && DEFINITIVE_VERIFICATION_CODES.has(error.code));
+}
+
+async function performOfflineVerification(
+  ctx: WorkerRuntimeContext,
+  input: {
+    workerId: string;
+    vmId: string;
+    sessionId: string;
+    taskId: string;
+    executionAttempt: number;
+    request: WorkerCompletionRequest;
+  },
+): Promise<VerificationOutcome> {
+  const base = {
+    evidence: [] as CuaEvidenceResult[],
+    artifacts: [] as CuaArtifactInput[],
+    artifactsPulled: false,
+    artifactError: null as string | null,
+    handoff: null as unknown,
+  };
+  if (!ctx.offlineVerifier) {
+    return {
+      ...base,
+      verified: false,
+      unreachable: true,
+      detail: "宿主未配置离线完成核验器，无法核验完成证据",
+    };
+  }
+  try {
+    const verification = await ctx.offlineVerifier.verify(input);
+    const evidence = [...verification.evidence];
+    const verified = evidence.length > 0 && evidence.every((item) => item.verified);
+    return {
+      evidence,
+      artifacts: [...verification.artifacts],
+      artifactsPulled: verification.artifactsPulled,
+      artifactError: verification.artifactError,
+      handoff: verification.handoff,
+      verified,
+      unreachable: false,
+      detail: verified
+        ? null
+        : evidence.length === 0
+          ? "Worker 未提供可核验的完成证据"
+          : verification.summary?.trim() || "完成证据未通过宿主核验",
+    };
+  } catch (error) {
+    return {
+      ...base,
+      verified: false,
+      unreachable: isUnreachableVerificationError(error),
+      detail: `离线完成核验失败：${errorMessage(error)}`,
+    };
+  }
+}
+
+function offlineVerificationBackoffMs(ctx: WorkerRuntimeContext, attempt: number): number {
+  const base = Math.max(1, ctx.offlineVerificationRetryMs ?? 5_000);
+  return base * 2 ** Math.min(Math.max(0, attempt - 1), 4);
+}
+
+async function writeOfflineHandoffIfVerified(
+  ctx: WorkerRuntimeContext,
+  taskId: string,
+  workerId: string,
+  outcome: VerificationOutcome,
+): Promise<void> {
+  if (!outcome.verified || outcome.handoff === null || outcome.handoff === undefined) return;
+  await bestEffort(ctx, "upsert offline handoff", async () => {
+    if (!ctx.handoffs) return;
+    await ctx.handoffs.upsert(taskId, workerId, outcome.handoff as TaskHandoffContent);
+  });
+}
+
+async function handleOfflineCompletion(
+  ctx: WorkerRuntimeContext,
+  workerId: string,
+  active: ActiveWorker,
+  request: WorkerCompletionRequest,
+): Promise<void> {
+  const taskId = active.taskId;
+  if (!taskId) return;
+  if (active.completionRequestId === request.requestId) {
+    ctx.logger.log(`Worker ${workerId} 完成请求 ${request.requestId} 已处理，忽略重复投递`);
+    return;
+  }
+  active.completionRequestId = request.requestId;
+  const worker = await ctx.workers.getWorker(workerId);
+  if (!worker) return;
+  const task = await ctx.tasks.get(taskId).catch(() => null);
+  if (!task) return;
+  const executionAttempt = active.executionAttempt ?? task.attemptCount;
+  const outcome = await performOfflineVerification(ctx, {
+    workerId,
+    vmId: worker.vmId,
+    sessionId: active.sessionId,
+    taskId,
+    executionAttempt,
+    request,
+  });
+  // The handoff only lands when host verification passed and produced a
+  // validated value; the raw Worker payload is never written directly.
+  await writeOfflineHandoffIfVerified(ctx, taskId, workerId, outcome);
+  const result: StoredOfflineCompletionResult = {
+    requestId: request.requestId,
+    offline: true,
+    verified: outcome.verified,
+    verifiedAt: nowIso(),
+    detail: outcome.detail,
+    evidence: outcome.evidence,
+    artifacts: outcome.artifacts,
+    artifactsPulled: outcome.artifactsPulled,
+    artifactError: outcome.artifactError,
+    workerId,
+    ...(outcome.unreachable ? { unreachable: true, verificationAttempts: 1 } : {}),
+  };
+  try {
+    await ctx.tasks.markAwaitingAcceptance(taskId, request.summary, result);
+  } catch (error) {
+    const current = await ctx.tasks.get(taskId).catch(() => null);
+    // A duplicate delivery after the task already moved on is not an error.
+    if (!current || (current.status !== "running" && current.status !== "disconnected")) {
+      return;
+    }
+    throw error;
+  }
+  await bestEffort(ctx, "record offline completion event", () =>
+    ctx.tasks.recordWorkerEvent(taskId, "worker.offline_completion", {
+      requestId: request.requestId,
+      verified: outcome.verified,
+      detail: outcome.detail,
+      ...(outcome.unreachable ? { unreachable: true } : {}),
+    }),
+  );
+  if (outcome.unreachable) {
+    // Persist the original request and first retry schedule so verification
+    // survives Worker detachment and control-plane restarts. The task stays
+    // awaiting_acceptance until evidence actually becomes reachable.
+    try {
+      await ctx.tasks.recordWorkerEvent(taskId, "worker.offline_verification_pending", {
+        requestId: request.requestId,
+        workerId,
+        vmId: worker.vmId,
+        sessionId: active.sessionId,
+        executionAttempt,
+        request,
+        attempt: 1,
+        nextRetryAt: new Date(Date.now() + offlineVerificationBackoffMs(ctx, 1)).toISOString(),
+        detail: outcome.detail,
+      });
+    } catch (error) {
+      ctx.logger.warn(`记录待重试离线完成核验失败：${errorMessage(error)}`);
+    }
+  }
+}
+
+type VerificationScheduleRow = {
+  attempt: number;
+  nextRetryAt: number | null;
+  job: {
+    workerId: string;
+    sessionId: string;
+    executionAttempt: number;
+    request: WorkerCompletionRequest;
+  };
+};
+
+function parseVerificationScheduleRow(
+  payloadJson: string,
+  requestId: string,
+): VerificationScheduleRow | null {
+  try {
+    const payload = JSON.parse(payloadJson) as Record<string, unknown>;
+    if (!payload || payload.requestId !== requestId) return null;
+    const request = payload.request as WorkerCompletionRequest | undefined;
+    if (
+      !request ||
+      typeof request !== "object" ||
+      typeof request.summary !== "string" ||
+      !Array.isArray(request.evidence)
+    ) {
+      return null;
+    }
+    if (typeof payload.workerId !== "string" || typeof payload.sessionId !== "string") return null;
+    const attempt =
+      typeof payload.attempt === "number" && payload.attempt > 0 ? payload.attempt : 1;
+    const nextRetryAtMs =
+      typeof payload.nextRetryAt === "string" ? Date.parse(payload.nextRetryAt) : NaN;
+    return {
+      attempt,
+      nextRetryAt: Number.isFinite(nextRetryAtMs) ? nextRetryAtMs : null,
+      job: {
+        workerId: payload.workerId,
+        sessionId: payload.sessionId,
+        executionAttempt:
+          typeof payload.executionAttempt === "number" ? payload.executionAttempt : 0,
+        request,
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+const unreachableRetryInFlight = new Set<string>();
+
+/**
+ * Retries offline completion evidence verification for tasks whose target or
+ * verifier was unreachable. Tasks stay in awaiting_acceptance (never approved
+ * on unverified evidence) and retry with durable exponential backoff until
+ * evidence is actually verified or definitively rejected.
+ */
+export async function retryUnreachableOfflineVerifications(
+  ctx: WorkerRuntimeContext,
+  options: { targetId?: string; force?: boolean } = {},
+): Promise<void> {
+  if (ctx.state.stopped) return;
+  const rows = await ctx.db
+    .selectFrom("tasks")
+    .select(["id", "vm_id", "result_json"])
+    .where("status", "=", "awaiting_acceptance")
+    .orderBy("updated_at", "asc")
+    .limit(50)
+    .execute();
+  for (const row of rows) {
+    if (ctx.state.stopped) return;
+    if (options.targetId && row.vm_id !== options.targetId) continue;
+    if (!row.result_json || unreachableRetryInFlight.has(row.id)) continue;
+    let result: StoredOfflineCompletionResult | null = null;
+    try {
+      const parsed: unknown = JSON.parse(row.result_json);
+      if (
+        typeof parsed === "object" &&
+        parsed !== null &&
+        (parsed as { offline?: unknown }).offline === true
+      ) {
+        result = parsed as StoredOfflineCompletionResult;
+      }
+    } catch {
+      continue;
+    }
+    if (!result || result.verified !== false || result.unreachable !== true) continue;
+    unreachableRetryInFlight.add(row.id);
+    try {
+      await retryOneUnreachableCompletion(ctx, row.id, row.vm_id, result, options.force === true);
+    } catch (error) {
+      ctx.logger.warn(`重试离线完成核验失败（任务 ${row.id}）：${errorMessage(error)}`);
+    } finally {
+      unreachableRetryInFlight.delete(row.id);
+    }
+  }
+}
+
+async function retryOneUnreachableCompletion(
+  ctx: WorkerRuntimeContext,
+  taskId: string,
+  vmId: string,
+  result: StoredOfflineCompletionResult,
+  force = false,
+): Promise<void> {
+  const scheduleRows = await ctx.db
+    .selectFrom("task_events")
+    .select("payload_json")
+    .where("task_id", "=", taskId)
+    .where("type", "in", VERIFICATION_SCHEDULE_EVENT_TYPES)
+    .orderBy("id", "desc")
+    .limit(30)
+    .execute();
+  let schedule: VerificationScheduleRow | null = null;
+  for (const row of scheduleRows) {
+    schedule = parseVerificationScheduleRow(row.payload_json, result.requestId);
+    if (schedule) break;
+  }
+  if (!schedule) return;
+  const now = Date.now();
+  if (!force && schedule.nextRetryAt !== null && now < schedule.nextRetryAt) return;
+
+  const outcome = await performOfflineVerification(ctx, {
+    workerId: schedule.job.workerId,
+    vmId,
+    sessionId: schedule.job.sessionId,
+    taskId,
+    executionAttempt: schedule.job.executionAttempt,
+    request: schedule.job.request,
+  });
+  const attempt = schedule.attempt + 1;
+  if (outcome.unreachable) {
+    const nextRetryAt = new Date(now + offlineVerificationBackoffMs(ctx, attempt)).toISOString();
+    try {
+      await ctx.tasks.recordWorkerEvent(taskId, "worker.offline_verification_retry", {
+        requestId: result.requestId,
+        workerId: schedule.job.workerId,
+        vmId,
+        sessionId: schedule.job.sessionId,
+        executionAttempt: schedule.job.executionAttempt,
+        request: schedule.job.request,
+        attempt,
+        nextRetryAt,
+        detail: outcome.detail,
+      });
+    } catch (error) {
+      ctx.logger.warn(`记录离线核验重试计划失败（任务 ${taskId}）：${errorMessage(error)}`);
+    }
+    const nextResult: StoredOfflineCompletionResult = {
+      ...result,
+      verified: false,
+      unreachable: true,
+      verificationAttempts: attempt,
+      verifiedAt: nowIso(),
+      detail: outcome.detail,
+    };
+    await ctx.db
+      .updateTable("tasks")
+      .set({ result_json: JSON.stringify(nextResult) })
+      .where("id", "=", taskId)
+      .where("status", "=", "awaiting_acceptance")
+      .execute();
+    return;
+  }
+
+  await writeOfflineHandoffIfVerified(ctx, taskId, schedule.job.workerId, outcome);
+  const nextResult: StoredOfflineCompletionResult = {
+    ...result,
+    verified: outcome.verified,
+    unreachable: false,
+    verificationAttempts: attempt,
+    verifiedAt: nowIso(),
+    detail: outcome.detail,
+    evidence: outcome.evidence,
+    artifacts: outcome.artifacts,
+    artifactsPulled: outcome.artifactsPulled,
+    artifactError: outcome.artifactError,
+  };
+  await ctx.db
+    .updateTable("tasks")
+    .set({ result_json: JSON.stringify(nextResult) })
+    .where("id", "=", taskId)
+    .where("status", "=", "awaiting_acceptance")
+    .execute();
+  await bestEffort(ctx, "record retried offline completion event", () =>
+    ctx.tasks.recordWorkerEvent(taskId, "worker.offline_completion", {
+      requestId: result.requestId,
+      verified: outcome.verified,
+      detail: outcome.detail,
+      retried: true,
+      attempts: attempt,
+    }),
+  );
+}
+
+async function handleOfflineDecision(
+  ctx: WorkerRuntimeContext,
+  workerId: string,
+  active: ActiveWorker,
+  request: WorkerDecisionRequest,
+): Promise<TaskDecisionRequestRecord | null> {
+  const taskId = active.taskId;
+  if (!taskId) return null;
+  const task = await ctx.tasks.get(taskId).catch(() => null);
+  if (!task) return null;
+  let decisionRequestId: string | null = null;
+  let record: TaskDecisionRequestRecord | null = null;
+  if (ctx.decisionRequests) {
+    try {
+      record = await ctx.decisionRequests.record(taskId, workerId, {
+        requestId: request.requestId,
+        what: request.what,
+        why: request.why,
+        impact: request.impact,
+      });
+      decisionRequestId = record.id;
+    } catch (error) {
+      ctx.logger.warn(`Worker ${workerId} 决策请求记录失败：${errorMessage(error)}`);
+    }
+  }
+  if (ctx.routerEvents) {
+    try {
+      await ctx.routerEvents.enqueue({
+        conversationId: task.originConversationId,
+        kind: "decision_requested",
+        payload: {
+          taskId,
+          workerId,
+          decisionRequestId,
+          requestId: request.requestId,
+          what: request.what,
+          why: request.why,
+          impact: request.impact,
+        },
+        dedupeKey: `decision_requested:${taskId}:${request.requestId}`,
+      });
+    } catch (error) {
+      ctx.logger.warn(`Worker ${workerId} 决策事件入队失败：${errorMessage(error)}`);
+    }
+  }
+  await bestEffort(ctx, "record decision requested event", () =>
+    ctx.tasks.recordWorkerEvent(taskId, "worker.decision_requested", {
+      requestId: request.requestId,
+      what: request.what,
+      why: request.why,
+      impact: request.impact,
+    }),
+  );
+  return record;
+}
+
+/**
+ * Offline Worker turn ended while waiting for a host decision: pause the turn
+ * locally instead of finishing it. The task, lease, tokens and Worker row stay
+ * live so a resolved decision can start a new turn on the same session.
+ */
+async function pauseForDecision(
+  ctx: WorkerRuntimeContext,
+  workerId: string,
+  active: ActiveWorker,
+): Promise<void> {
+  const taskId = active.taskId;
+  let task = taskId ? await ctx.tasks.get(taskId).catch(() => null) : null;
+  if (taskId && task?.status === "disconnected") {
+    await bestEffort(ctx, "resume disconnected task for pause", () =>
+      ctx.tasks.resumeFromDisconnected(taskId),
+    );
+    task = await ctx.tasks.get(taskId).catch(() => null);
+  }
+  if (!taskId || !task || task.status !== "running") {
+    await finishTurn(ctx, workerId, active);
+    return;
+  }
+  const summary = active.textBuffer.trim().slice(0, 4000);
+  const worker = await ctx.workers.getWorker(workerId).catch(() => undefined);
+  const pausedTurnId = active.turnId;
+  if (summary && worker) {
+    await bestEffort(ctx, "append paused turn summary", () =>
+      appendMessage(
+        ctx,
+        worker,
+        taskId,
+        "assistant",
+        "event",
+        summary,
+        pausedTurnId
+          ? turnPauseIdempotencyKey(taskId, pausedTurnId, active.executionAttempt)
+          : randomUUID(),
+      ),
+    );
+  }
+  if (active.executionAttempt !== null) {
+    const executionAttempt = active.executionAttempt;
+    await bestEffort(ctx, "extend CUA deadline for decision pause", () =>
+      ctx.cua.extendDeadline(taskId, executionAttempt, ctx.decisionPauseTimeoutMs),
+    );
+  }
+  active.textBuffer = "";
+  active.turnId = null;
+  active.pausedAt = Date.now();
+  active.completedTaskAt = null;
+  await bestEffort(ctx, "record paused turn finished", () =>
+    ctx.tasks.recordWorkerEvent(taskId, "worker.turn_finished", {
+      summary: summary || null,
+      pausedForDecision: true,
+    }),
+  );
+}
+
+/** Marks an offline Worker disconnected while its remote turn keeps running. */
+export async function markOfflineDisconnected(
+  ctx: WorkerRuntimeContext,
+  workerId: string,
+  active: ActiveWorker,
+): Promise<void> {
+  if (active.disconnected) return;
+  active.disconnected = true;
+  active.disconnectedAt = Date.now();
+  active.heartbeatFailures = 0;
+  active.unsubscribe();
+  active.unsubscribe = () => undefined;
+  const worker = await ctx.workers.getWorker(workerId).catch(() => undefined);
+  if (active.leaseId) {
+    const leaseId = active.leaseId;
+    // The remote turn keeps running within the offline budget; extend the
+    // execution lease so nobody else can take the target while disconnected.
+    const ttlMs = offlineLeaseTtlMs(await offlineBudgetMs(ctx, worker?.vmId ?? ""));
+    await bestEffort(ctx, "extend offline lease", () => ctx.leases.renew(leaseId, ttlMs));
+  }
+  if (active.taskId) {
+    const taskId = active.taskId;
+    await bestEffort(ctx, "mark task disconnected", () =>
+      ctx.tasks.markDisconnected(taskId, "宿主与目标失去联系；Worker 回合在离线预算内继续执行"),
+    );
   }
 }
 
@@ -182,9 +1036,11 @@ export async function finishTurn(
   // claim could have replaced.
   const taskId = active.taskId;
   const executionAttempt = active.executionAttempt;
+  const turnId = active.turnId;
   const leaseId = active.leaseId;
   const tokenId = active.tokenId;
   const cuaTokenId = active.cuaTokenId;
+  const offline = active.offline;
   const summary = active.textBuffer.trim().slice(0, 4000);
   if (active.finishing) return active.finishingPromise ?? Promise.resolve();
   active.finishing = true;
@@ -195,12 +1051,15 @@ export async function finishTurn(
   active.executionAttempt = null;
   active.turnId = null;
   active.completedTaskAt = null;
+  active.pausedAt = null;
+  active.decisionPending = false;
+  active.completionRequestId = null;
   active.finishingPromise = (async () => {
     try {
       await finishTurnCleanup(
         ctx,
         workerId,
-        { taskId, executionAttempt, leaseId, tokenId, cuaTokenId, summary },
+        { taskId, executionAttempt, turnId, leaseId, tokenId, cuaTokenId, summary, offline },
         interruptedCode,
       );
     } finally {
@@ -217,10 +1076,12 @@ async function finishTurnCleanup(
   snapshot: {
     taskId: string | null;
     executionAttempt: number | null;
+    turnId: string | null;
     leaseId: string | null;
     tokenId: string;
-    cuaTokenId: string;
+    cuaTokenId: string | null;
     summary: string;
+    offline: boolean;
   },
   interruptedCode?: string,
 ): Promise<void> {
@@ -228,8 +1089,19 @@ async function finishTurnCleanup(
   const worker = await ctx.workers.getWorker(workerId);
   if (!worker) return;
   if (summary) {
+    const summaryTurnId = snapshot.turnId;
     await bestEffort(ctx, "append turn summary", () =>
-      appendMessage(ctx, worker, taskId, "assistant", "event", summary),
+      appendMessage(
+        ctx,
+        worker,
+        taskId,
+        "assistant",
+        "event",
+        summary,
+        taskId && summaryTurnId
+          ? turnSummaryIdempotencyKey(taskId, summaryTurnId, executionAttempt)
+          : randomUUID(),
+      ),
     );
   }
   if (snapshot.leaseId) {
@@ -245,10 +1117,11 @@ async function finishTurnCleanup(
         : Promise.resolve(),
     );
   }
-  if (snapshot.cuaTokenId) {
+  const cuaTokenId = snapshot.cuaTokenId;
+  if (cuaTokenId) {
     await bestEffort(ctx, "unbind cua token", () =>
       taskId && executionAttempt !== null
-        ? ctx.cuaTokens.clearTask(snapshot.cuaTokenId, taskId, executionAttempt)
+        ? ctx.cuaTokens.clearTask(cuaTokenId, taskId, executionAttempt)
         : Promise.resolve(),
     );
   }
@@ -282,13 +1155,22 @@ async function finishTurnCleanup(
           summary: summary || null,
         }),
       );
+      const offlineEnded =
+        snapshot.offline &&
+        (interruptedCode === undefined || interruptedCode === "offline_turn_ended");
+      const code = offlineEnded
+        ? "offline_turn_ended"
+        : (interruptedCode ?? "awaiting_verification");
+      const message = offlineEnded
+        ? "离线 Worker 回合已结束但没有提交完成结果，需要 Router 决定重试或恢复"
+        : interruptedCode
+          ? "Worker 回合异常结束，需要重新观察 VM 后再重试"
+          : "Worker 回合结束但没有通过独立完成校验，任务保持 Blocked";
       await bestEffort(ctx, "block unverified task", () =>
         ctx.tasks.block(
           taskId,
-          interruptedCode ?? "awaiting_verification",
-          interruptedCode
-            ? "Worker 回合异常结束，需要重新观察 VM 后再重试"
-            : "Worker 回合结束但没有通过独立完成校验，任务保持 Blocked",
+          code,
+          message,
           summary || undefined,
           executionAttempt === null ? undefined : { workerId, executionAttempt },
         ),
@@ -296,7 +1178,7 @@ async function finishTurnCleanup(
       await bestEffort(ctx, "finish cua execution", () =>
         ctx.cua.finishExecution(
           taskId,
-          interruptedCode ? "failed" : "blocked",
+          offlineEnded ? "blocked" : interruptedCode ? "failed" : "blocked",
           executionAttempt ?? undefined,
         ),
       );
@@ -328,7 +1210,17 @@ export async function abortTurn(
   if (active.textBuffer.trim()) {
     const partial = active.textBuffer.trim().slice(0, 4000);
     await bestEffort(ctx, "append aborted turn", () =>
-      appendMessage(ctx, worker, taskId, "assistant", "event", partial),
+      appendMessage(
+        ctx,
+        worker,
+        taskId,
+        "assistant",
+        "event",
+        partial,
+        taskId && turn
+          ? turnSummaryIdempotencyKey(taskId, turn.turnId, executionAttempt)
+          : randomUUID(),
+      ),
     );
   }
   if (taskId && executionAttempt !== null) {
@@ -380,12 +1272,16 @@ export async function failWorker(
   await markInputs(ctx, workerId, "cancelled");
   if (active.leaseId) await ctx.leases.release(worker.vmId, active.leaseId);
   if (active.tokenId) await ctx.tokens.revoke(active.tokenId, code);
-  await ctx.cuaTokens.revoke(active.cuaTokenId, code);
+  if (active.cuaTokenId) await ctx.cuaTokens.revoke(active.cuaTokenId, code);
   active.leaseId = null;
   active.taskId = null;
   active.executionAttempt = null;
   active.turnId = null;
   active.aborting = false;
+  active.pausedAt = null;
+  active.decisionPending = false;
+  active.completionRequestId = null;
+  active.disconnectedAt = null;
   if (taskId) {
     const task = await ctx.tasks.get(taskId);
     if (task && (task.status === "running" || task.status === "waiting_approval")) {

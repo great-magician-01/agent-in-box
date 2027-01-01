@@ -230,6 +230,8 @@ function completionInput(body: Record<string, unknown>): CuaCompleteRequest {
     ...(Array.isArray(body.artifacts)
       ? { artifacts: body.artifacts as NonNullable<CuaCompleteRequest["artifacts"]> }
       : {}),
+    // Passed through unvalidated; the completion handler validates the shape.
+    ...(body.handoff !== undefined ? { handoff: body.handoff } : {}),
   };
 }
 
@@ -257,6 +259,7 @@ function statusFor(code: string): number {
     case "not_found":
       return 404;
     case "conflict":
+    case "desktop_unavailable":
     case "lease_conflict":
     case "idempotency_conflict":
       return 409;

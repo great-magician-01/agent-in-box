@@ -510,7 +510,16 @@ export class TaskService {
    * The task keeps its history and evidence; a new Worker turn must observe the
    * VM again, and old desktop actions are never replayed.
    */
-  async requeue(taskId: string): Promise<TaskRecord> {
+  async requeue(
+    taskId: string,
+    options?: { reworkInstruction?: string } | string,
+  ): Promise<TaskRecord> {
+    const rawInstruction =
+      typeof options === "string" ? options : (options?.reworkInstruction ?? "");
+    const reworkInstruction = rawInstruction.trim();
+    if (reworkInstruction.length > 4000) {
+      throw new PersistenceError("validation_failed", "返工说明不能超过 4000 个字符");
+    }
     return this.db.transaction().execute(async (trx) => {
       const current = await this.tasks.getTask(taskId, trx);
       if (!current) throw new NotFoundError(`任务不存在：${taskId}`);
@@ -548,16 +557,18 @@ export class TaskService {
         : vm.power_state === "running"
           ? "queued"
           : "waiting_vm";
-      return this.transitionInTransaction(
+      const baseSummary = !dependenciesReady
+        ? "等待依赖任务完成"
+        : target === "queued"
+          ? "等待 Worker 重新观察 VM"
+          : "等待目标 VM 启动";
+      const summary = reworkInstruction
+        ? `已重新排队返工：${reworkInstruction.slice(0, 200)}（${baseSummary}）`
+        : `已重新排队，${baseSummary}`;
+      const updated = await this.transitionInTransaction(
         taskId,
         target,
-        {
-          summary: !dependenciesReady
-            ? "已重新排队，等待依赖任务完成"
-            : target === "queued"
-              ? "已重新排队，等待 Worker 重新观察 VM"
-              : "已重新排队，等待目标 VM 启动",
-        },
+        { summary },
         {
           assignedWorkerId: null,
           targetWorkerId: null,
@@ -569,7 +580,101 @@ export class TaskService {
         },
         trx,
       );
+      if (reworkInstruction) {
+        const now = nowIso();
+        const payload = {
+          taskId,
+          previousAttempt: current.attemptCount,
+          reworkInstruction,
+          to: target,
+        };
+        await this.tasks.appendEvent(taskId, "task.rework_requested", payload, now, trx);
+        await this.outbox.append("task.rework_requested", payload, now, trx);
+        await this.appendActivity(
+          current.projectId,
+          "task.rework_requested",
+          { taskId, previousAttempt: current.attemptCount },
+          now,
+          trx,
+        );
+      }
+      return updated;
     });
+  }
+
+  /**
+   * The host lost contact with the target while the Worker turn keeps running
+   * within its offline budget. The task stays untouched until it reconnects.
+   */
+  async markDisconnected(taskId: string, reason: string): Promise<TaskRecord> {
+    const detail = typeof reason === "string" && reason.trim() ? reason.trim() : "与目标失去联系";
+    return this.transitionFromStatuses(
+      taskId,
+      ["running", "waiting_approval"],
+      "disconnected",
+      { summary: detail, errorCode: "host_disconnected", errorMessage: detail },
+      {},
+      (current) => `任务当前状态 ${current} 不能标记为失联`,
+    );
+  }
+
+  /** The host reconnected; the offline Worker turn continues as running. */
+  async resumeFromDisconnected(taskId: string): Promise<TaskRecord> {
+    return this.transitionFromStatuses(
+      taskId,
+      ["disconnected"],
+      "running",
+      { summary: "连接已恢复，继续执行" },
+      { errorCode: null, errorMessage: null },
+      (current) => `任务当前状态 ${current} 不能从失联恢复`,
+    );
+  }
+
+  /**
+   * The Worker reported completion and the host verified the evidence. Only
+   * acceptance makes the task completed.
+   */
+  async markAwaitingAcceptance(
+    taskId: string,
+    summary: string,
+    result?: unknown,
+  ): Promise<TaskRecord> {
+    const detail = typeof summary === "string" ? summary.trim() : "";
+    return this.transitionFromStatuses(
+      taskId,
+      ["running", "disconnected"],
+      "awaiting_acceptance",
+      { summary: detail },
+      { ...(result === undefined ? {} : { result }), errorCode: null, errorMessage: null },
+      (current) => `任务当前状态 ${current} 不能进入待验收`,
+    );
+  }
+
+  /** Router or user accepted the verified result; the task is completed. */
+  async acceptTask(taskId: string): Promise<TaskRecord> {
+    return this.db.transaction().execute(async (trx) => {
+      const current = await this.tasks.getTask(taskId, trx);
+      if (!current) throw new NotFoundError(`任务不存在：${taskId}`);
+      if (current.status !== "awaiting_acceptance") {
+        throw new InvalidTransitionError(`任务当前状态 ${current.status} 不能验收通过`);
+      }
+      const updated = await this.transitionInTransaction(taskId, "completed", {}, {}, trx);
+      await this.reconcileDependentsInTransaction(taskId, trx);
+      return (await this.tasks.getTask(taskId, trx)) ?? updated;
+    });
+  }
+
+  /** Router or user rejected the verified result; the task becomes blocked and retryable. */
+  async rejectTask(taskId: string, reason: string): Promise<TaskRecord> {
+    const detail = typeof reason === "string" && reason.trim() ? reason.trim() : "验收未通过";
+    return this.transitionFromStatuses(
+      taskId,
+      ["awaiting_acceptance"],
+      "blocked",
+      { summary: detail, errorCode: "acceptance_rejected", errorMessage: detail },
+      {},
+      (current) => `任务当前状态 ${current} 不能验收拒绝`,
+    );
   }
 
   /**
@@ -927,7 +1032,7 @@ export class TaskService {
         {
           status: "queued",
           assignedWorkerId: null,
-          targetWorkerId: null,
+          // Keep targetWorkerId: a rolled-back claim stays pinned to its target Worker.
           startedAt: null,
           latestSummary: "执行位被占用，任务已保留在队列中",
           updatedAt: nowIso(),
@@ -1175,18 +1280,8 @@ export class TaskService {
     if (current.status !== "running") {
       throw new InvalidTransitionError("只有运行中的任务可以提交完成结果");
     }
-    const verified: VerifiedArtifact[] = [];
-    const seenPaths = new Set<string>();
-    for (const artifact of input.artifacts ?? []) {
-      const item = await this.verifyArtifactFile(artifact);
-      if (seenPaths.has(item.relativePath)) {
-        throw new PersistenceError("validation_failed", "完成结果包含重复产物路径");
-      }
-      seenPaths.add(item.relativePath);
-      verified.push(item);
-    }
-
     return this.db.transaction().execute(async (trx) => {
+      await this.recordArtifacts(taskId, input.artifacts ?? [], expected, trx);
       const updated = await this.transitionInTransaction(
         taskId,
         "completed",
@@ -1202,14 +1297,66 @@ export class TaskService {
         { result: input.result ?? null, errorCode: null, errorMessage: null },
         trx,
       );
-      if (verified.length > 0) {
-        const now = nowIso();
-        for (const artifact of verified) {
+      await this.reconcileDependentsInTransaction(taskId, trx);
+      return (await this.tasks.getTask(taskId, trx)) ?? updated;
+    });
+  }
+
+  /**
+   * Verifies and records task artifacts without changing task status. Allowed
+   * while a Worker or the recovering host owns completion (running, disconnected)
+   * and while the task awaits acceptance. Artifact rows, the event and the Outbox
+   * row commit in one transaction. The optional executor lets complete() reuse
+   * this inside its completion transaction. Rows are upserted by
+   * (task_id, relative_path) so a replayed completion never duplicates artifacts,
+   * and the event is appended only when a row is new or its content changed.
+   */
+  async recordArtifacts(
+    taskId: string,
+    artifacts: TaskArtifactInput[],
+    expected?: ExecutionIdentity,
+    executor?: DatabaseExecutor,
+  ): Promise<void> {
+    const run = async (trx: DatabaseExecutor): Promise<void> => {
+      const current = await this.tasks.getTask(taskId, trx);
+      if (!current) throw new NotFoundError(`任务不存在：${taskId}`);
+      if (!["running", "disconnected", "awaiting_acceptance"].includes(current.status)) {
+        throw new InvalidTransitionError(`任务状态 ${current.status} 不能记录产物`);
+      }
+      if (
+        expected &&
+        (current.assignedWorkerId !== expected.workerId ||
+          current.attemptCount !== expected.executionAttempt)
+      ) {
+        throw new PersistenceError("conflict", "任务 Worker 或执行代际已变化，拒绝记录产物");
+      }
+      const list = Array.isArray(artifacts) ? artifacts : [];
+      if (list.length === 0) return;
+      const verified: VerifiedArtifact[] = [];
+      const seenPaths = new Set<string>();
+      for (const artifact of list) {
+        const item = await this.verifyArtifactFile(artifact);
+        if (seenPaths.has(item.relativePath)) {
+          throw new PersistenceError("validation_failed", "完成结果包含重复产物路径");
+        }
+        seenPaths.add(item.relativePath);
+        verified.push(item);
+      }
+      const now = nowIso();
+      const recorded: VerifiedArtifact[] = [];
+      for (const artifact of verified) {
+        const existing = await trx
+          .selectFrom("task_artifacts")
+          .select(["id", "name", "media_type", "size_bytes", "sha256"])
+          .where("task_id", "=", taskId)
+          .where("relative_path", "=", artifact.relativePath)
+          .executeTakeFirst();
+        if (!existing) {
           await trx
             .insertInto("task_artifacts")
             .values({
               id: randomUUID(),
-              project_id: updated.projectId,
+              project_id: current.projectId,
               task_id: taskId,
               name: artifact.name,
               relative_path: artifact.relativePath,
@@ -1220,21 +1367,44 @@ export class TaskService {
               verified_at: now,
             })
             .execute();
+          recorded.push(artifact);
+          continue;
         }
-        const payload = {
-          taskId,
-          artifacts: verified.map((item) => ({
-            relativePath: item.relativePath,
-            sizeBytes: item.sizeBytes,
-            sha256: item.sha256,
-          })),
-        };
-        await this.tasks.appendEvent(taskId, "task.artifacts_verified", payload, now, trx);
-        await this.outbox.append("task.artifacts_verified", payload, now, trx);
+        const contentChanged =
+          existing.sha256 !== artifact.sha256 ||
+          existing.size_bytes !== artifact.sizeBytes ||
+          existing.media_type !== artifact.mediaType ||
+          existing.name !== artifact.name;
+        await trx
+          .updateTable("task_artifacts")
+          .set({
+            name: artifact.name,
+            media_type: artifact.mediaType,
+            size_bytes: artifact.sizeBytes,
+            sha256: artifact.sha256,
+            verified_at: now,
+          })
+          .where("id", "=", existing.id)
+          .execute();
+        if (contentChanged) recorded.push(artifact);
       }
-      await this.reconcileDependentsInTransaction(taskId, trx);
-      return (await this.tasks.getTask(taskId, trx)) ?? updated;
-    });
+      if (recorded.length === 0) return;
+      const payload = {
+        taskId,
+        artifacts: recorded.map((item) => ({
+          relativePath: item.relativePath,
+          sizeBytes: item.sizeBytes,
+          sha256: item.sha256,
+        })),
+      };
+      await this.tasks.appendEvent(taskId, "task.artifacts_verified", payload, now, trx);
+      await this.outbox.append("task.artifacts_verified", payload, now, trx);
+    };
+    if (executor) {
+      await run(executor);
+      return;
+    }
+    await this.db.transaction().execute(run);
   }
 
   async verifyArtifact(artifactId: string, expectedTaskId?: string): Promise<TaskArtifactRecord> {
@@ -1462,6 +1632,25 @@ export class TaskService {
           eventsNextOffset: eventPage.hasMore ? eventOffset + eventLimit : null,
         };
       });
+  }
+
+  /** Validates the source status inside one transaction, then writes the transition. */
+  private async transitionFromStatuses(
+    taskId: string,
+    allowed: readonly TaskStatus[],
+    to: TaskStatus,
+    options: TransitionOptions,
+    extraPatch: TaskUpdatePatch,
+    message: (current: TaskStatus) => string,
+  ): Promise<TaskRecord> {
+    return this.db.transaction().execute(async (trx) => {
+      const current = await this.tasks.getTask(taskId, trx);
+      if (!current) throw new NotFoundError(`任务不存在：${taskId}`);
+      if (!allowed.includes(current.status)) {
+        throw new InvalidTransitionError(message(current.status));
+      }
+      return this.transitionInTransaction(taskId, to, options, extraPatch, trx);
+    });
   }
 
   private async transitionInTransaction(

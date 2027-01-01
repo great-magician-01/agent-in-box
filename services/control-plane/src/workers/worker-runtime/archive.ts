@@ -12,12 +12,10 @@ import {
 import { PI_SESSION_FORMAT_VERSION } from "@agent-in-box/agent-runtime";
 import { PersistenceError } from "../../persistence/errors";
 import { nowIso } from "../../persistence/time";
-import {
-  assertImageCapableWorkerModel,
-  combineWorkerArchiveSummary,
-} from "../worker-runtime.policy";
+import { combineWorkerArchiveSummary } from "../worker-runtime.policy";
 import { createWorker } from "./create";
-import { errorMessage, requireWorker, stopWorkerTimerIfIdle, view } from "./shared";
+import { errorMessage, requireVm, requireWorker, stopWorkerTimerIfIdle, view } from "./shared";
+import { assertWorkerModelForVm } from "./vm-capabilities";
 import type { WorkerRuntimeContext } from "./types";
 
 export async function archiveWorker(
@@ -79,7 +77,7 @@ export async function archiveWorker(
     const summary = await combineArchiveSummary(ctx, worker, archived.summary, restorePoint);
     await Promise.all([
       ctx.tokens.revoke(active.tokenId, "worker_archived"),
-      ctx.cuaTokens.revoke(active.cuaTokenId, "worker_archived"),
+      ...(active.cuaTokenId ? [ctx.cuaTokens.revoke(active.cuaTokenId, "worker_archived")] : []),
       ctx.development?.revokeWorker(workerId) ?? Promise.resolve(),
     ]);
     if (active.leaseId) await ctx.leases.release(worker.vmId, active.leaseId);
@@ -163,7 +161,8 @@ export async function switchWorkerModel(
   // Validate the target before archiving so an invalid selection cannot stop
   // the current Worker.
   const model = await ctx.providers.resolve(input.providerId.trim(), input.model.trim(), "worker");
-  assertImageCapableWorkerModel(model);
+  const vm = await requireVm(ctx, worker.vmId);
+  if (vm.targetKind !== "ssh") assertWorkerModelForVm(vm.edition, model);
   await archiveWorker(ctx, workerId, { source: "manual", reason: "model_switch" });
   try {
     return await createWorker(ctx, {
@@ -173,6 +172,9 @@ export async function switchWorkerModel(
       providerId: model.provider.id,
       model: model.model.id,
       forceNew: true,
+      // Keep the original Agent profile (engine, tool policy and profile
+      // identity); explicit providerId/model override the profile's model.
+      ...(worker.agentProfileId ? { agentProfileId: worker.agentProfileId } : {}),
     });
   } catch (error) {
     throw new PersistenceError(

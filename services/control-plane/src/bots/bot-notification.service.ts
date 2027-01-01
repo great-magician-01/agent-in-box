@@ -25,6 +25,8 @@ const NOTIFY_STATUSES = new Set([
   "running",
   "waiting_approval",
   "blocked",
+  "disconnected",
+  "awaiting_acceptance",
   "completed",
   "failed",
   "cancelled",
@@ -307,6 +309,10 @@ export class BotNotificationService implements OnModuleInit, OnModuleDestroy {
       lines.push(`原因：${truncate(task?.errorMessage ?? task?.latestSummary ?? "—", 500)}`);
     } else if (to === "waiting_approval") {
       lines.push("请在 Web 或使用 /approve <审批ID> 处理待审批动作。");
+    } else if (to === "disconnected") {
+      lines.push("宿主与目标暂时失联，任务会保持当前进度，重新连接后继续。");
+    } else if (to === "awaiting_acceptance") {
+      lines.push("执行证据已通过校验，等待 Router 或用户验收确认。");
     }
     await this.sendToLink(link, {
       text: lines.join("\n"),

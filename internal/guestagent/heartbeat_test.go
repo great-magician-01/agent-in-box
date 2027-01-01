@@ -74,6 +74,21 @@ func TestHeartbeatAndVersionHandshake(t *testing.T) {
 	if heartbeat.Now != current.Format(time.RFC3339Nano) {
 		t.Fatalf("unexpected heartbeat timestamp: %s", heartbeat.Now)
 	}
+	if !strings.Contains(recorder.Body.String(), `"memory":{`) {
+		t.Fatalf("heartbeat must always include the memory block: %s", recorder.Body.String())
+	}
+	switch heartbeat.Memory.Source {
+	case MemorySourceProcMeminfo, MemorySourceGlobalMemoryStatus, MemorySourceUnavailable:
+	default:
+		t.Fatalf("unexpected memory source: %+v", heartbeat.Memory)
+	}
+	if heartbeat.Memory.Source != MemorySourceUnavailable && heartbeat.Memory.TotalBytes <= 0 {
+		t.Fatalf("available memory source must report a total: %+v", heartbeat.Memory)
+	}
+	if heartbeat.Memory.AvailableBytes < 0 ||
+		heartbeat.Memory.AvailableBytes > heartbeat.Memory.TotalBytes {
+		t.Fatalf("heartbeat memory values are out of range: %+v", heartbeat.Memory)
+	}
 
 	recorder = performRequest(t, handler, http.MethodGet, "/v1/heartbeat?protocolVersion=1.0.0", "", "secret-token", "")
 	heartbeat = decodeJSON[Heartbeat](t, recorder)
@@ -151,6 +166,33 @@ func TestHeartbeatSurvivesDesktopInfoFailure(t *testing.T) {
 	}
 	if heartbeat.AgentVersion != "0.1.0-test" || !heartbeat.Compatible {
 		t.Fatalf("degraded heartbeat lost version information: %+v", heartbeat)
+	}
+}
+
+func TestHeartbeatSurvivesMemoryCollectionFailure(t *testing.T) {
+	previous := collectMemoryStats
+	collectMemoryStats = func() MemoryStats { return unavailableMemoryStats() }
+	t.Cleanup(func() { collectMemoryStats = previous })
+
+	server := NewServerWithOptions(ServerOptions{
+		Token:        "secret-token",
+		AgentVersion: "0.1.0-test",
+		Desktop:      &fakeDesktop{},
+	})
+	recorder := performRequest(t, server.Handler(), http.MethodGet, "/v1/heartbeat", "", "secret-token", "")
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("heartbeat must not fail when memory collection fails: %d %s", recorder.Code, recorder.Body)
+	}
+	heartbeat := decodeJSON[Heartbeat](t, recorder)
+	if heartbeat.Status != "ok" || !heartbeat.DesktopAvailable {
+		t.Fatalf("memory collection failure degraded the heartbeat: %+v", heartbeat)
+	}
+	want := MemoryStats{TotalBytes: 0, AvailableBytes: 0, Source: MemorySourceUnavailable}
+	if heartbeat.Memory != want {
+		t.Fatalf("expected unavailable memory with zero values, got %+v", heartbeat.Memory)
+	}
+	if !strings.Contains(recorder.Body.String(), `"memory":{"totalBytes":0,"availableBytes":0,"source":"unavailable"}`) {
+		t.Fatalf("unavailable memory block missing from response: %s", recorder.Body.String())
 	}
 }
 

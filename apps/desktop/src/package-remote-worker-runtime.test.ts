@@ -188,7 +188,7 @@ function sampleBundleManifest(): BundleManifest {
 }
 
 describe("package-worker-runtime staging helper", () => {
-  it("lays out dist, all four built-in extensions, plugin template and plugin-runtime without tarring", async () => {
+  it("lays out dist, all five built-in extensions, plugin template and plugin-runtime without tarring", async () => {
     const fakeRepository = await createFakeRepository();
     const stagingDirectory = path.join(await temporaryDirectory(), "worker-stage");
 

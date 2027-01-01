@@ -1,10 +1,15 @@
 import { lstat, readFile } from "node:fs/promises";
 import path from "node:path";
-import type { CredentialKind } from "@agent-in-box/protocol";
+import { isAgentCredentialRef, type CredentialKind } from "@agent-in-box/protocol";
 import { PersistenceError } from "../persistence/errors";
 
 export interface ModelCredentialProvider {
   getSecret(providerId: string): Promise<string>;
+  /**
+   * Resolves an agent profile sub-key (`agent_profile:<ref>`) from the host
+   * credential store. Optional so model-only test doubles stay valid.
+   */
+  getProfileSecret?(credentialRef: string): Promise<string>;
 }
 
 interface BridgeDescriptor {
@@ -51,7 +56,11 @@ export class HostCredentialProvider implements ModelCredentialProvider {
     }
     if (this.descriptorPath) {
       try {
-        return await this.fromBridge(providerId);
+        return await this.fromBridge(providerId, {
+          kind: this.kind,
+          notFoundCode: "validation_failed",
+          notFoundMessage: `系统安全存储中没有 Provider ${providerId} 的凭据`,
+        });
       } catch (error) {
         if (this.developmentCredentialsFile && isMissing(error)) {
           return this.fromDevelopmentFile(providerId);
@@ -66,7 +75,41 @@ export class HostCredentialProvider implements ModelCredentialProvider {
     );
   }
 
-  private async fromBridge(providerId: string): Promise<string> {
+  async getProfileSecret(credentialRef: string): Promise<string> {
+    if (!isAgentCredentialRef(credentialRef)) {
+      throw new PersistenceError("validation_failed", "档案凭据引用无效");
+    }
+    if (this.descriptorPath) {
+      try {
+        return await this.fromBridge(credentialRef, {
+          kind: "agent_profile",
+          notFoundCode: "not_found",
+          notFoundMessage: `档案子密钥不存在：${credentialRef}`,
+        });
+      } catch (error) {
+        if (this.developmentCredentialsFile && isMissing(error)) {
+          throw new PersistenceError("unavailable", "开发兜底凭据文件不提供档案子密钥");
+        }
+        throw error;
+      }
+    }
+    if (this.developmentCredentialsFile) {
+      throw new PersistenceError("unavailable", "开发兜底凭据文件不提供档案子密钥");
+    }
+    throw new PersistenceError(
+      "unavailable",
+      `${this.purpose}凭据桥未配置。请从 Electron 启动，或仅在开发环境设置开发凭据文件。`,
+    );
+  }
+
+  private async fromBridge(
+    providerId: string,
+    request: {
+      kind: CredentialKind;
+      notFoundCode: "validation_failed" | "not_found";
+      notFoundMessage: string;
+    },
+  ): Promise<string> {
     const descriptor = await readJsonFile<BridgeDescriptor>(this.descriptorPath!, true);
     const url = new URL(descriptor.url);
     const hostname = url.hostname.replace(/^\[|\]$/g, "");
@@ -89,7 +132,7 @@ export class HostCredentialProvider implements ModelCredentialProvider {
           "content-type": "application/json",
           authorization: `Bearer ${descriptor.token}`,
         },
-        body: JSON.stringify({ kind: this.kind, providerId }),
+        body: JSON.stringify({ kind: request.kind, providerId }),
         redirect: "error",
         signal: AbortSignal.timeout(5000),
       });
@@ -102,9 +145,9 @@ export class HostCredentialProvider implements ModelCredentialProvider {
     if (!response.ok) {
       await response.arrayBuffer();
       throw new PersistenceError(
-        response.status === 404 ? "validation_failed" : "unavailable",
+        response.status === 404 ? request.notFoundCode : "unavailable",
         response.status === 404
-          ? `系统安全存储中没有 Provider ${providerId} 的凭据`
+          ? request.notFoundMessage
           : `Electron 凭据桥返回 HTTP ${response.status}`,
       );
     }

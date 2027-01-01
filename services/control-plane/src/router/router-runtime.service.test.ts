@@ -14,6 +14,8 @@ import { WorkerRepository } from "../persistence/repositories/worker-repository"
 import { TaskService } from "../persistence/services/task-service";
 import { createTestContext, type TestContext } from "../persistence/testing/fixtures";
 import { SettingsService } from "../settings/settings.service";
+import { PrincipleService } from "../governance/principle.service";
+import { RouterPrincipleRepository } from "../persistence/repositories/router-principle-repository";
 import { ModelBrokerService } from "../models/model-broker.service";
 import { ModelProviderService } from "../models/model-provider.service";
 import { ModelTokenService } from "../models/model-token.service";
@@ -139,6 +141,7 @@ async function createHarness(
     {} as unknown as WorkerRuntimeService,
   );
   const settings = new SettingsService(ctx.app.db);
+  const principles = new PrincipleService(ctx.app.db, new RouterPrincipleRepository(ctx.app.db));
   const providers = new ModelProviderService(ctx.app.db, settings);
   if (options.withProvider !== false) {
     await providers.upsert("mock", {
@@ -164,6 +167,7 @@ async function createHarness(
     { port: 6721, cancel: () => undefined } as unknown as RouterToolBrokerService,
     tools,
     outbox,
+    principles,
     {
       dataRoot: ctx.dir,
       connectionFactory: () => engine as WorkerEngine,
@@ -197,6 +201,10 @@ describe("RouterRuntimeService", () => {
     );
     expect(harness.engine.prompts).toEqual(["Plan a report task"]);
     expect(harness.engine.specs[0]?.capabilities).toEqual([]);
+    expect(harness.engine.specs[0]?.systemPrompt).toContain("## 决策原则");
+    expect(harness.engine.specs[0]?.systemPrompt).toContain("[builtin-irreversible]");
+    expect(await harness.service.mainConversationId()).toBe(sent.conversationId);
+    expect(harness.service.isBusy()).toBe(false);
     expect(harness.engine.specs[0]?.modelBroker?.baseUrl).toBe("http://127.0.0.1:6719");
     const messages = await harness.service.messages();
     expect(messages.map((message) => `${message.role}:${message.content}`)).toEqual([
@@ -343,6 +351,7 @@ describe("RouterRuntimeService", () => {
     );
     expect(restarted.engine.startCalls).toBeGreaterThanOrEqual(1);
     expect(restarted.engine.specs.at(-1)?.systemPrompt).toContain("Recovered Router conversation");
+    expect(restarted.engine.specs.at(-1)?.systemPrompt).toContain("## 决策原则");
     expect(restarted.engine.specs.at(-1)?.systemPrompt).toContain(
       "First turn before incompatibility",
     );
@@ -358,6 +367,49 @@ describe("RouterRuntimeService", () => {
     expect(harness.engine.abortCalls).toBe(1);
     expect((await harness.service.view()).lastError).toContain("超过最大时长");
   }, 10_000);
+
+  it("passes pending acceptance tasks bounded into the Router system prompt", async () => {
+    const harness = await createHarness();
+    const tasks = new TaskService(
+      harness.ctx.app.db,
+      new TaskRepository(harness.ctx.app.db),
+      new OutboxRepository(harness.ctx.app.db),
+    );
+    const createdIds: string[] = [];
+    for (let index = 0; index < 21; index += 1) {
+      const { task } = await tasks.create({
+        projectId: harness.ctx.projectId,
+        vmId: harness.ctx.vmId,
+        originConversationId: harness.ctx.conversationId,
+        objective: index === 20 ? "长目标" + "甲".repeat(300) : "待验收任务 " + index,
+        idempotencyKey: "pending-acceptance-" + index,
+      });
+      createdIds.push(task.id);
+      await harness.ctx.app.db
+        .updateTable("tasks")
+        .set({
+          status: "awaiting_acceptance",
+          updated_at: new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString(),
+        })
+        .where("id", "=", task.id)
+        .execute();
+    }
+
+    await harness.service.send("Check pending acceptance");
+    await waitFor(
+      async () => (await harness.service.view()).status === "idle",
+      "router idle after pending acceptance prompt",
+    );
+    const promptText = harness.engine.specs[0]?.systemPrompt ?? "";
+    expect(promptText).toContain("## 待验收任务");
+    expect(promptText).toContain(createdIds[20]!);
+    expect(promptText).toContain("长目标" + "甲".repeat(196) + "…");
+    expect(promptText).not.toContain("甲".repeat(250));
+    expect(promptText).not.toContain(createdIds[0]!);
+    const section = promptText.split("## 待验收任务")[1]?.split("\n\n##")[0] ?? "";
+    const taskLines = section.split("\n").filter((line) => line.startsWith("- ["));
+    expect(taskLines).toHaveLength(20);
+  });
 
   it("fails clearly when no model Provider is configured", async () => {
     const harness = await createHarness({ withProvider: false });

@@ -31,9 +31,15 @@ import {
   validatePayload,
 } from "../remote/verify-evidence.mjs";
 import {
+  MAX_PROC_CHILDREN,
   MAX_RESTARTS_PER_WINDOW,
   buildWorkerEnv,
+  collectResourceTelemetry,
+  createSupervisorStatus,
   nextRestartPlan,
+  parseHostMemInfo,
+  readHostMemory,
+  readWorkerRssBytes,
   restartDelayMs,
   rotateLogIfNeeded,
   validateConfig,
@@ -809,6 +815,137 @@ describe("supervisor helpers", () => {
     });
     expect(readdirSync(dir)).toEqual(["status.json"]);
   });
+
+  it("createSupervisorStatus adds nullable memory fields and keeps existing fields", () => {
+    const { config } = makeSupervisorFixture();
+    const status = createSupervisorStatus(validateConfig(config), {
+      supervisorPid: 4242,
+      startedAt: "2026-01-01T00:00:00.000Z",
+    });
+    expect(status).toEqual({
+      supervisorPid: 4242,
+      workerPid: null,
+      port: config.port,
+      bundleSha256: "a".repeat(64),
+      versionDir: config.versionDir,
+      state: "starting",
+      startedAt: "2026-01-01T00:00:00.000Z",
+      restartCount: 0,
+      lastExitCode: null,
+      lastError: null,
+      memory: null,
+      workerRssBytes: null,
+    });
+  });
+
+  it("parses /proc/meminfo and reports null when unavailable", () => {
+    expect(
+      parseHostMemInfo(
+        "MemTotal:        4096000 kB\nMemFree: 200000 kB\nMemAvailable: 3072000 kB\n",
+      ),
+    ).toEqual({
+      totalBytes: 4096000 * 1024,
+      availableBytes: 3072000 * 1024,
+    });
+    expect(parseHostMemInfo("MemTotal: 100 kB\nMemAvailable: 200 kB\n")).toEqual({
+      totalBytes: 100 * 1024,
+      availableBytes: 100 * 1024,
+    });
+    expect(parseHostMemInfo("MemTotal: 4096000 kB\nMemFree: 200000 kB\n")).toBeNull();
+    expect(parseHostMemInfo("MemTotal: nope kB\nMemAvailable: 100 kB\n")).toBeNull();
+    expect(parseHostMemInfo("MemTotal: 100 kB\nMemAvailable: -5 kB\n")).toBeNull();
+    expect(parseHostMemInfo("")).toBeNull();
+
+    const hostMemory = readHostMemory();
+    if (process.platform === "linux") {
+      expect(hostMemory).not.toBeNull();
+      expect(hostMemory?.totalBytes).toBeGreaterThan(0);
+      expect(hostMemory?.availableBytes).toBeGreaterThanOrEqual(0);
+      expect(hostMemory?.availableBytes).toBeLessThanOrEqual(hostMemory?.totalBytes ?? 0);
+    } else {
+      expect(hostMemory).toBeNull();
+    }
+  });
+
+  it("sums worker and direct child RSS from /proc with a bounded child scan", () => {
+    if (process.platform !== "linux") {
+      expect(readWorkerRssBytes(process.pid)).toBeNull();
+    } else {
+      const ownRss = readWorkerRssBytes(process.pid);
+      expect(ownRss).not.toBeNull();
+      expect(ownRss).toBeGreaterThan(0);
+    }
+    expect(readWorkerRssBytes(0)).toBeNull();
+    expect(readWorkerRssBytes(1.5)).toBeNull();
+
+    const procRoot = makeTempDir("sup-proc");
+    mkdirSync(path.join(procRoot, "100"), { recursive: true });
+    writeFileSync(path.join(procRoot, "100", "status"), "Name:\tnode\nVmRSS:\t  100 kB\n");
+    writeFileSync(path.join(procRoot, "100", "stat"), "100 (node) S 1 100 100 0 -1\n");
+    const childCount = MAX_PROC_CHILDREN + 20;
+    for (let index = 0; index < childCount; index += 1) {
+      const childPid = 200 + index;
+      mkdirSync(path.join(procRoot, String(childPid)), { recursive: true });
+      writeFileSync(
+        path.join(procRoot, String(childPid), "status"),
+        "Name:\tworker\nVmRSS:\t   10 kB\n",
+      );
+      writeFileSync(
+        path.join(procRoot, String(childPid), "stat"),
+        `${childPid} (worker) S 100 1 1 0 -1\n`,
+      );
+    }
+    // Unrelated process with a different parent must be excluded.
+    mkdirSync(path.join(procRoot, "900"), { recursive: true });
+    writeFileSync(path.join(procRoot, "900", "status"), "Name:\tother\nVmRSS:\t 5000 kB\n");
+    writeFileSync(path.join(procRoot, "900", "stat"), "900 (other) S 1 1 1 0 -1\n");
+
+    const expected = 100 * 1024 + Math.min(childCount, MAX_PROC_CHILDREN) * 10 * 1024;
+    expect(readWorkerRssBytes(100, { procRoot })).toBe(expected);
+    expect(readWorkerRssBytes(999, { procRoot })).toBeNull();
+  });
+
+  it("collectResourceTelemetry normalizes nullable field shapes", () => {
+    const memory = { totalBytes: 2048, availableBytes: 1024 };
+    expect(
+      collectResourceTelemetry(321, {
+        readMemory: () => memory,
+        readWorkerRssBytes: (pid) => (pid === 321 ? 4096 : null),
+      }),
+    ).toEqual({ memory, workerRssBytes: 4096 });
+
+    expect(
+      collectResourceTelemetry(null, {
+        readMemory: () => memory,
+        readWorkerRssBytes: () => 4096,
+      }),
+    ).toEqual({ memory, workerRssBytes: null });
+
+    expect(
+      collectResourceTelemetry(321, {
+        readMemory: () => null,
+        readWorkerRssBytes: () => null,
+      }),
+    ).toEqual({ memory: null, workerRssBytes: null });
+
+    expect(
+      collectResourceTelemetry(321, {
+        readMemory: () => {
+          throw new Error("boom");
+        },
+        readWorkerRssBytes: () => {
+          throw new Error("boom");
+        },
+      }),
+    ).toEqual({ memory: null, workerRssBytes: null });
+
+    expect(
+      collectResourceTelemetry(321, {
+        readMemory: () => ({ totalBytes: 1.5, availableBytes: Number.NaN }),
+        readWorkerRssBytes: () => -1,
+      }),
+    ).toEqual({ memory: null, workerRssBytes: null });
+  });
 });
 
 describe("supervisor subprocess lifecycle", () => {
@@ -935,6 +1072,17 @@ describe("supervisor subprocess lifecycle", () => {
         versionDir: root,
         restartCount: 1,
       });
+      if (process.platform === "linux") {
+        expect(runningStatus.memory).toMatchObject({
+          totalBytes: expect.any(Number),
+          availableBytes: expect.any(Number),
+        });
+        expect(runningStatus.workerRssBytes).toEqual(expect.any(Number));
+        expect(runningStatus.workerRssBytes as number).toBeGreaterThan(0);
+      } else {
+        expect(runningStatus.memory).toBeNull();
+        expect(runningStatus.workerRssBytes).toBeNull();
+      }
 
       const readSpawns = (): Array<Record<string, unknown>> => {
         try {

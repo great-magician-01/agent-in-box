@@ -8,6 +8,7 @@ import {
   type WorkerSessionSpec,
   type WorkerTurnContext,
 } from "./index";
+import type { SessionJournalPage } from "./session-journal";
 
 const WORKER_RPC_LONG_TIMEOUT_MS = 180_000;
 
@@ -19,9 +20,27 @@ export interface WorkerRpcClientOptions {
   requestTimeoutMs?: number;
 }
 
+export interface WorkerEventSubscriptionOptions {
+  /** Resume after this event id; defaults to 0, which replays what the server still holds. */
+  after?: number;
+}
+
 export interface WorkerSessionView extends WorkerSessionHandle {
   workerId: string;
   status: "active" | "archived" | "failed";
+  /** True while at least one /v1/events subscriber is attached. */
+  connected?: boolean;
+  /** True while a prompt turn is in flight. */
+  turnActive?: boolean;
+}
+
+export interface WorkerRpcMetrics {
+  capturedAt: string;
+  memoryTotalBytes: number | null;
+  memoryAvailableBytes: number | null;
+  processRssBytes: number;
+  childRssBytes: number | null;
+  sessions: number;
 }
 
 interface WorkerEventEnvelope {
@@ -72,6 +91,7 @@ export class WorkerRpcClient {
     compatible: boolean;
     compatibilityError?: string;
     features?: string[];
+    engines?: Array<{ engineType: string; engineVersion: string; sessionVersion: string }>;
   }> {
     // A protocol mismatch is a structured 409, not a transport failure. Keep
     // its body so the host can report the exact incompatible versions.
@@ -83,12 +103,22 @@ export class WorkerRpcClient {
     );
   }
 
+  /** Memory usage of the execution target and the agent process tree. */
+  metrics(): Promise<WorkerRpcMetrics> {
+    return this.request("GET", "/v1/metrics");
+  }
+
   startSession(spec: WorkerSessionSpec): Promise<WorkerSessionView> {
     return this.request("POST", "/v1/sessions", { spec }, [], WORKER_RPC_LONG_TIMEOUT_MS);
   }
 
   session(sessionId: string): Promise<WorkerSessionView> {
     return this.request("GET", `/v1/sessions/${encodeURIComponent(sessionId)}`);
+  }
+
+  journal(sessionId: string, after = 0, limit = 200): Promise<SessionJournalPage> {
+    const query = `after=${encodeURIComponent(String(after))}&limit=${encodeURIComponent(String(limit))}`;
+    return this.request("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/journal?${query}`);
   }
 
   prompt(sessionId: string, input: WorkerInput): Promise<void> {
@@ -144,9 +174,15 @@ export class WorkerRpcClient {
     );
   }
 
-  subscribe(sessionId: string, listener: (event: WorkerEngineEvent) => void): () => void {
+  subscribe(
+    sessionId: string,
+    /** `eventId` is null for client-detected failures that are not part of the server's event sequence. */
+    listener: (event: WorkerEngineEvent, eventId: number | null) => void,
+    options: WorkerEventSubscriptionOptions = {},
+  ): () => void {
     const controller = new AbortController();
-    let after = 0;
+    const requestedAfter = options.after ?? 0;
+    let after = Number.isSafeInteger(requestedAfter) && requestedAfter >= 0 ? requestedAfter : 0;
     let stopped = false;
     const run = async (): Promise<void> => {
       let retryMs = 200;
@@ -167,7 +203,7 @@ export class WorkerRpcClient {
           if (!response.ok) {
             const error = await this.responseError(response);
             if (response.status === 401 || response.status === 404) {
-              listener({ type: "session_failed", message: error.message });
+              listener({ type: "session_failed", message: error.message }, null);
               return;
             }
             throw error;
@@ -188,16 +224,10 @@ export class WorkerRpcClient {
               const parsed = parseSseBlock(block);
               if (parsed) {
                 after = Math.max(after, parsed.id);
-                if (parsed.event.type === "stream_gap") {
-                  listener({
-                    type: "session_failed",
-                    message: "Worker 事件流出现缺口，Worker 会话需要重新同步",
-                  });
-                  controller.abort();
-                  return;
-                }
                 if (parsed.sessionId === sessionId) {
-                  listener(parsed.event);
+                  // A stream_gap is delivered as-is: the host backfills the
+                  // missing range from the session journal and keeps reading.
+                  listener(parsed.event, parsed.id);
                   if (parsed.event.type === "session_ended") {
                     // A normal end is terminal. Reconnecting here would turn
                     // the expected EOF into a 404 and a fabricated failure.
@@ -216,7 +246,7 @@ export class WorkerRpcClient {
         } catch (error) {
           if (stopped || controller.signal.aborted) return;
           if (error instanceof WorkerRpcError && !error.retryable) {
-            listener({ type: "session_failed", message: error.message });
+            listener({ type: "session_failed", message: error.message }, null);
             return;
           }
         }

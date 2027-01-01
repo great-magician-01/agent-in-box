@@ -10,7 +10,9 @@ import type {
 } from "@agent-in-box/protocol";
 import {
   Activity,
+  Bot,
   Database,
+  ListChecks,
   MessageSquare,
   Palette,
   Plug,
@@ -69,6 +71,12 @@ const ModelAnalytics = lazy(() =>
 const SshSettings = lazy(() =>
   import("./SshSettings").then((module) => ({ default: module.SshSettings })),
 );
+const AgentProfiles = lazy(() =>
+  import("./AgentProfiles").then((module) => ({ default: module.AgentProfiles })),
+);
+const DecisionPrinciples = lazy(() =>
+  import("./DecisionPrinciples").then((module) => ({ default: module.DecisionPrinciples })),
+);
 
 const SETTINGS_NAV_GROUPS: Array<{
   label: string;
@@ -78,6 +86,8 @@ const SETTINGS_NAV_GROUPS: Array<{
     label: "AI",
     items: [
       { id: "models", label: "模型", icon: Sparkles },
+      { id: "agents", label: "Agent 档案", icon: Bot },
+      { id: "principles", label: "决策原则", icon: ListChecks },
       { id: "plugins", label: "插件", icon: Plug },
       { id: "bots", label: "机器人", icon: MessageSquare },
     ],
@@ -301,6 +311,14 @@ export function Dashboard({
                   </Suspense>
                 </div>
               )}
+
+              {settingsSection === "agents" || settingsSection === "principles" ? (
+                <div className="set-panel">
+                  <Suspense fallback={<LoadingState />}>
+                    {settingsSection === "agents" ? <AgentProfiles /> : <DecisionPrinciples />}
+                  </Suspense>
+                </div>
+              ) : null}
 
               {settingsSection === "plugins" && (
                 <div className="set-panel">

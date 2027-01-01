@@ -147,6 +147,63 @@ func TestBuildQemuArgs(t *testing.T) {
 	}
 }
 
+func TestBuildQemuArgsServerEditionIsHeadless(t *testing.T) {
+	metadata := &vmMetadata{
+		Spec: VmSpec{
+			ID:             "vm-server",
+			BaseImagePath:  "/images/server.qcow2",
+			CPUCount:       2,
+			MemoryMB:       2048,
+			Desktop:        false,
+			QMPPort:        14445,
+			SSHHostPort:    10023,
+			GuestHostPort:  17611,
+			WorkerHostPort: 17612,
+			VNCDisplay:     1,
+		},
+		State: VmState{DiskPath: "/vms/vm-server/disk.qcow2"},
+	}
+	qemuArgs, err := buildQemuArgs(metadata, "whpx", "qemu64")
+	if err != nil {
+		t.Fatalf("build args: %v", err)
+	}
+	args := strings.Join(qemuArgs, " ")
+	for _, expected := range []string{
+		"-display none",
+		"file=/vms/vm-server/disk.qcow2,if=virtio,format=qcow2",
+		"virtio-net-pci,netdev=n0",
+		"hostfwd=tcp:127.0.0.2:10023-:22",
+	} {
+		if !strings.Contains(args, expected) {
+			t.Fatalf("server args missing %q: %s", expected, args)
+		}
+	}
+	for _, unexpected := range []string{
+		"-vga", "virtio-gpu", "usb-tablet", "virtio-tablet", "qemu-xhci", "-vnc",
+	} {
+		if strings.Contains(args, unexpected) {
+			t.Fatalf("server args must not contain %q: %s", unexpected, args)
+		}
+	}
+
+	// A headless Windows guest also skips the display, xHCI and usb-tablet
+	// devices that the desktop profile attaches.
+	metadata.Spec.OsFamily = OsWindows
+	windowsArgs, err := buildQemuArgs(metadata, "whpx", "qemu64")
+	if err != nil {
+		t.Fatalf("build windows args: %v", err)
+	}
+	joinedWindows := strings.Join(windowsArgs, " ")
+	if !strings.Contains(joinedWindows, "-display none") {
+		t.Fatalf("Windows server args missing -display none: %s", joinedWindows)
+	}
+	for _, unexpected := range []string{"-vga", "usb-tablet", "qemu-xhci", "virtio-gpu", "-vnc"} {
+		if strings.Contains(joinedWindows, unexpected) {
+			t.Fatalf("Windows server args must not contain %q: %s", unexpected, joinedWindows)
+		}
+	}
+}
+
 func TestBuildQemuArgsAddsNoCloudNetProvisioningForLinux(t *testing.T) {
 	metadata := &vmMetadata{
 		Spec: VmSpec{
@@ -345,7 +402,7 @@ func TestBuildQemuArgsUsesSecureTransports(t *testing.T) {
 	base := vmMetadata{
 		Spec: VmSpec{
 			ID: "vm-transport", UUID: testVMUUID, BaseImagePath: "/images/base.qcow2",
-			CPUCount: 2, MemoryMB: 2048, QMPPort: 14445, VNCDisplay: 2,
+			CPUCount: 2, MemoryMB: 2048, Desktop: true, QMPPort: 14445, VNCDisplay: 2,
 		},
 		State: VmState{DiskPath: filepath.Join(vmDir, "disk.qcow2")},
 	}

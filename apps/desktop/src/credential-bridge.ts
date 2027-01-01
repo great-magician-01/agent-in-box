@@ -2,8 +2,8 @@ import fs from "node:fs";
 import http, { type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import path from "node:path";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import type { AddressInfo } from "node:net";
 import type { CredentialKind } from "@agent-in-box/protocol";
+import { listenOnFetchSafePort } from "./fetch-safe-port";
 import type { LoggerLike } from "./logger";
 
 export interface CredentialDecryptor {
@@ -46,18 +46,11 @@ export class CredentialBridge {
 
   async start(): Promise<void> {
     if (this.started) throw new Error("Credential bridge is already started");
-    await new Promise<void>((resolve, reject) => {
-      this.server.once("error", reject);
-      this.server.listen(0, "127.0.0.1", () => {
-        this.server.off("error", reject);
-        resolve();
-      });
-    });
+    const port = await listenOnFetchSafePort(this.server, { host: "127.0.0.1" });
     this.started = true;
-    const address = this.server.address() as AddressInfo;
     const descriptor = {
       version: 1,
-      url: `http://127.0.0.1:${address.port}`,
+      url: `http://127.0.0.1:${port}`,
       token: this.token,
       createdAt: new Date().toISOString(),
     };
@@ -76,7 +69,7 @@ export class CredentialBridge {
     } catch {
       // Windows does not use POSIX modes.
     }
-    this.logger?.info("模型凭据桥已启动", { port: address.port });
+    this.logger?.info("模型凭据桥已启动", { port });
   }
 
   stop(): void {
@@ -122,7 +115,7 @@ export class CredentialBridge {
       return;
     }
     if (
-      (kind !== "model" && kind !== "bot") ||
+      (kind !== "model" && kind !== "bot" && kind !== "agent_profile") ||
       typeof providerId !== "string" ||
       !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(providerId)
     ) {

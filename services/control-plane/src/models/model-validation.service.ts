@@ -1,6 +1,10 @@
 import { Inject, Injectable, Optional } from "@nestjs/common";
 import type {
+  DiscoveredModel,
   ModelDefinition,
+  ModelDiscoveryErrorCode,
+  ModelDiscoveryRequest,
+  ModelDiscoveryResult,
   ModelValidationCategory,
   ModelValidationError,
   ModelValidationErrorCode,
@@ -12,7 +16,14 @@ import { PersistenceError } from "../persistence/errors";
 import { nowIso } from "../persistence/time";
 import { assertSafeOutboundUrl, fetchSafeOutbound } from "../security/outbound";
 import type { ModelCredentialProvider } from "./credential-provider";
-import { ModelProviderService, type ResolvedModel } from "./model-provider.service";
+import {
+  MODEL_UPSTREAM_SECURITY,
+  ModelProviderService,
+  normalizeApi,
+  normalizeBaseUrl,
+  normalizeModelCredentialId,
+  type ResolvedModel,
+} from "./model-provider.service";
 import { MODEL_CREDENTIAL_PROVIDER } from "./tokens";
 
 export const MODEL_VALIDATION_OPTIONS = Symbol("AGENT_IN_BOX_MODEL_VALIDATION_OPTIONS");
@@ -25,11 +36,15 @@ export interface ModelValidationOptions {
   maxResponseBytes?: number;
   /** Maximum upstream error-body bytes inspected for classification hints. */
   maxErrorBodyBytes?: number;
+  /** Maximum model-list bytes read during discovery. */
+  maxDiscoveryBytes?: number;
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024;
 const DEFAULT_MAX_ERROR_BODY_BYTES = 8 * 1024;
+const DEFAULT_MAX_DISCOVERY_BYTES = 1024 * 1024;
+const MAX_DISCOVERED_MODELS = 1000;
 const VALIDATION_PROMPT = "ping";
 const VALIDATION_MAX_OUTPUT_TOKENS = 16;
 const ANTHROPIC_VERSION = "2023-06-01";
@@ -89,11 +104,30 @@ const ERROR_DETAILS: Record<
 };
 
 /**
+ * Discovery reuses the upstream classification above; only these codes need a
+ * wording of their own. Every failure still tells the operator to type IDs.
+ */
+function discoveryMessage(code: ModelDiscoveryErrorCode): string {
+  switch (code) {
+    case "credential_missing":
+      return "未找到该服务商的有效凭据，请重新填写 API Key 后拉取";
+    case "provider_response_too_large":
+      return "模型列表超出读取上限，请手动填写模型 ID";
+    case "models_endpoint_unsupported":
+      return "服务商未提供模型列表接口（GET /models），请手动填写模型 ID";
+    case "models_response_invalid":
+      return "模型列表格式无法识别，请手动填写模型 ID";
+    default:
+      return ERROR_DETAILS[code].message;
+  }
+}
+
+/**
  * Performs one minimal, non-streaming upstream request so an operator can tell
- * whether the stored credential and declared model actually work. It reuses
- * ModelProviderService.resolve for provider/model normalization and the same
- * host credential bridge as the Model Broker. The secret is only ever placed
- * in an authentication header; it is never returned, stored, or logged.
+ * whether the stored credential and declared model actually work, and lists the
+ * models a provider offers. Both reuse ModelProviderService normalization and
+ * the same host credential bridge as the Model Broker. The secret is only ever
+ * placed in an authentication header; it is never returned, stored, or logged.
  */
 @Injectable()
 export class ModelValidationService {
@@ -101,6 +135,7 @@ export class ModelValidationService {
   private readonly timeoutMs: number;
   private readonly maxResponseBytes: number;
   private readonly maxErrorBodyBytes: number;
+  private readonly maxDiscoveryBytes: number;
 
   constructor(
     private readonly providers: ModelProviderService,
@@ -111,12 +146,16 @@ export class ModelValidationService {
   ) {
     this.fetchImpl =
       options.fetchImpl ??
-      ((input, init) => fetchSafeOutbound(String(input), init ?? {}, { allowLoopback: true }));
+      ((input, init) => fetchSafeOutbound(String(input), init ?? {}, MODEL_UPSTREAM_SECURITY));
     this.timeoutMs = positiveInteger(options.timeoutMs, DEFAULT_TIMEOUT_MS);
     this.maxResponseBytes = positiveInteger(options.maxResponseBytes, DEFAULT_MAX_RESPONSE_BYTES);
     this.maxErrorBodyBytes = positiveInteger(
       options.maxErrorBodyBytes,
       DEFAULT_MAX_ERROR_BODY_BYTES,
+    );
+    this.maxDiscoveryBytes = positiveInteger(
+      options.maxDiscoveryBytes,
+      DEFAULT_MAX_DISCOVERY_BYTES,
     );
   }
 
@@ -151,7 +190,7 @@ export class ModelValidationService {
 
     const startedAt = Date.now();
     try {
-      await assertSafeOutboundUrl(resolved.provider.baseUrl, { allowLoopback: true });
+      await assertSafeOutboundUrl(resolved.provider.baseUrl, MODEL_UPSTREAM_SECURITY);
     } catch (error) {
       return this.failure(
         resolved,
@@ -245,6 +284,146 @@ export class ModelValidationService {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * Lists the models a provider offers with one `GET {baseUrl}/models`
+   * request. The key is either typed in the editor or read from the host
+   * credential store; either way it only ever goes into an auth header.
+   */
+  async discover(
+    request: ModelDiscoveryRequest = {} as ModelDiscoveryRequest,
+  ): Promise<ModelDiscoveryResult> {
+    const baseUrl = normalizeBaseUrl(request?.baseUrl);
+    const api = normalizeApi(request?.api);
+    const secretOverride = normalizeDiscoverySecret(request?.secret);
+    const credentialProviderId =
+      request?.credentialProviderId === undefined
+        ? undefined
+        : normalizeModelCredentialId(request.credentialProviderId);
+
+    let secret: string | null = null;
+    if (secretOverride !== undefined) {
+      secret = secretOverride;
+    } else if (credentialProviderId !== undefined) {
+      try {
+        secret = await this.credentials.getSecret(credentialProviderId);
+      } catch (error) {
+        return this.discoveryFailure(
+          error instanceof PersistenceError && error.code === "unavailable"
+            ? "credential_unavailable"
+            : "credential_missing",
+          null,
+          null,
+        );
+      }
+    }
+
+    const startedAt = Date.now();
+    try {
+      await assertSafeOutboundUrl(baseUrl, MODEL_UPSTREAM_SECURITY);
+    } catch (error) {
+      return {
+        ok: false,
+        models: [],
+        checkedAt: nowIso(),
+        latencyMs: null,
+        upstreamStatus: null,
+        error: {
+          code: "provider_unreachable",
+          message: error instanceof Error ? error.message : "Provider 地址不安全",
+        },
+      };
+    }
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, this.timeoutMs);
+    try {
+      let response: Response;
+      try {
+        response = await this.fetchImpl(`${baseUrl}/models`, {
+          method: "GET",
+          headers: requestHeaders(api, secret),
+          redirect: "error",
+          signal: controller.signal,
+        });
+      } catch {
+        return this.discoveryFailure(
+          timedOut ? "provider_timeout" : "provider_unreachable",
+          null,
+          Date.now() - startedAt,
+        );
+      }
+
+      if (!response.ok) {
+        // Same bounded, never-returned classification hint as validate().
+        let hint = "";
+        try {
+          hint = await readErrorHint(response, this.maxErrorBodyBytes);
+        } catch {
+          // The status code alone still yields a stable classification.
+        }
+        return this.discoveryFailure(
+          discoveryCode(classifyUpstreamStatus(response.status, hint)),
+          response.status,
+          Date.now() - startedAt,
+        );
+      }
+
+      let body: Buffer | null;
+      try {
+        body = await readBoundedBody(response, this.maxDiscoveryBytes);
+      } catch {
+        return this.discoveryFailure(
+          timedOut ? "provider_timeout" : "provider_unavailable",
+          response.status,
+          Date.now() - startedAt,
+        );
+      }
+      if (body === null) {
+        return this.discoveryFailure(
+          "provider_response_too_large",
+          response.status,
+          Date.now() - startedAt,
+        );
+      }
+      const models = parseDiscoveredModels(body);
+      if (models === null) {
+        return this.discoveryFailure(
+          "models_response_invalid",
+          response.status,
+          Date.now() - startedAt,
+        );
+      }
+      return {
+        ok: true,
+        models,
+        checkedAt: nowIso(),
+        latencyMs: Date.now() - startedAt,
+        upstreamStatus: response.status,
+        error: null,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private discoveryFailure(
+    code: ModelDiscoveryErrorCode,
+    upstreamStatus: number | null,
+    latencyMs: number | null,
+  ): ModelDiscoveryResult {
+    return {
+      ok: false,
+      models: [],
+      checkedAt: nowIso(),
+      latencyMs,
+      upstreamStatus,
+      error: { code, message: discoveryMessage(code) },
+    };
   }
 
   private failure(
@@ -425,4 +604,126 @@ async function readErrorHint(response: Response, maxBytes: number): Promise<stri
     reader.releaseLock();
   }
   return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString("utf8");
+}
+
+/** A typed key follows the same length rule as the credential bridge. */
+function normalizeDiscoverySecret(value: unknown): string | undefined {
+  if (value === undefined || value === "") return undefined;
+  if (typeof value !== "string") {
+    throw new PersistenceError("validation_failed", "API Key 必须是字符串");
+  }
+  const secret = value.trim();
+  if (secret.length < 8 || secret.length > 16_384) {
+    throw new PersistenceError("validation_failed", "API Key 长度应为 8 至 16384 个字符");
+  }
+  return secret;
+}
+
+function discoveryCode(code: ModelValidationErrorCode): ModelDiscoveryErrorCode {
+  switch (code) {
+    case "model_not_configured":
+    case "model_not_found":
+    case "model_invalid_request":
+      // 404 and other client errors mean this base URL has no models listing.
+      return "models_endpoint_unsupported";
+    default:
+      return code;
+  }
+}
+
+/** Parses an OpenAI- or Anthropic-shaped model list; null when unrecognizable. */
+function parseDiscoveredModels(body: Buffer): DiscoveredModel[] | null {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(body.toString("utf8"));
+  } catch {
+    return null;
+  }
+  const list = Array.isArray(payload) ? payload : (payload as { data?: unknown } | null)?.data;
+  if (!Array.isArray(list)) return null;
+  const seen = new Set<string>();
+  const models: DiscoveredModel[] = [];
+  for (const item of list) {
+    const model = discoveredModel(item);
+    if (!model || seen.has(model.id)) continue;
+    seen.add(model.id);
+    models.push(model);
+    if (models.length >= MAX_DISCOVERED_MODELS) break;
+  }
+  return models;
+}
+
+function discoveredModel(item: unknown): DiscoveredModel | null {
+  if (typeof item !== "object" || item === null) return null;
+  const record = item as Record<string, unknown>;
+  if (typeof record.id !== "string") return null;
+  const id = record.id.trim();
+  if (!id || id.length > 200) return null;
+  const name = displayText(record.display_name) ?? displayText(record.name);
+  const contextWindow =
+    positiveCount(record.context_length) ??
+    positiveCount(record.context_window) ??
+    positiveCount(record.contextWindow) ??
+    positiveCount(record.max_model_len);
+  // Only fields that name output explicitly: a bare max_tokens may be a
+  // mislabelled context length, and too large a value breaks real requests.
+  const topProvider =
+    typeof record.top_provider === "object" && record.top_provider !== null
+      ? (record.top_provider as Record<string, unknown>)
+      : {};
+  const maxTokens =
+    positiveCount(record.max_completion_tokens) ??
+    positiveCount(record.max_output_tokens) ??
+    positiveCount(topProvider.max_completion_tokens);
+  return {
+    id,
+    ...(name && name !== id ? { name } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    // Keep the pair valid for ModelDefinition, which caps output at the window.
+    ...(maxTokens !== undefined && (contextWindow === undefined || maxTokens <= contextWindow)
+      ? { maxTokens }
+      : {}),
+  };
+}
+
+function displayText(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const text = value.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+  return text ? text.slice(0, 200) : undefined;
+}
+
+function positiveCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+/** Reads a whole upstream body, or null once it exceeds maxBytes. */
+async function readBoundedBody(response: Response, maxBytes: number): Promise<Buffer | null> {
+  const declaredLength = response.headers.get("content-length");
+  if (declaredLength !== null) {
+    const length = Number(declaredLength);
+    if (Number.isFinite(length) && length > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      return null;
+    }
+  }
+  if (!response.body) return Buffer.alloc(0);
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)));
 }

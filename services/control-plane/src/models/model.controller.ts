@@ -13,6 +13,8 @@ import type {
   ModelAnalyticsResponse,
   ModelConfigurationUpdate,
   ModelConfigurationView,
+  ModelDiscoveryRequest,
+  ModelDiscoveryResult,
   ModelProviderUpsert,
   ModelProviderView,
   ModelRequestRecord,
@@ -30,6 +32,8 @@ import { ModelValidationService } from "./model-validation.service";
 /**
  * Provider configuration contains no secret. The long-lived key stays in the
  * Electron safeStorage credential bridge and is never returned by this route.
+ * Discover alone accepts a key typed in the editor, which is only forwarded
+ * upstream in an authentication header.
  */
 @Controller("/api/v1/models")
 export class ModelController {
@@ -107,6 +111,20 @@ export class ModelController {
   @HttpCode(HttpStatus.OK)
   validateModel(@Body() body: unknown): Promise<ModelValidationResult> {
     return this.validation.validate(validationRequest(body));
+  }
+
+  /**
+   * Lists the models an endpoint offers so the editor can offer them as
+   * choices. The key is a credential reference or a value typed in the editor;
+   * it is only forwarded upstream and never returned by this route.
+   */
+  @Post("discover")
+  @HttpCode(HttpStatus.OK)
+  discoverModels(@Body() body: unknown): Promise<ModelDiscoveryResult> {
+    if (typeof body !== "object" || body === null || Array.isArray(body)) {
+      throw new PersistenceError("validation_failed", "请求体必须是 JSON 对象");
+    }
+    return this.validation.discover(body as ModelDiscoveryRequest);
   }
 
   @Put("providers/:id")

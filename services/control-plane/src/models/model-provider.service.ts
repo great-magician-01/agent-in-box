@@ -22,6 +22,13 @@ export interface ResolvedModel {
   model: ModelDefinition;
 }
 
+/**
+ * Model providers are operator-configured endpoints like SSH targets: intranet
+ * and Tailscale gateways or local model servers are valid upstreams, while
+ * link-local metadata, multicast and reserved destinations stay blocked.
+ */
+export const MODEL_UPSTREAM_SECURITY = { allowLoopback: true, allowPrivate: true } as const;
+
 @Injectable()
 export class ModelProviderService {
   constructor(
@@ -192,7 +199,7 @@ function normalizeProviderId(value: unknown): string {
   return value;
 }
 
-function normalizeModelCredentialId(value: unknown): string {
+export function normalizeModelCredentialId(value: unknown): string {
   const id = normalizeProviderId(value);
   if (id.startsWith("bot-")) {
     throw new PersistenceError("validation_failed", "模型不能引用机器人命名空间中的凭据");
@@ -200,7 +207,9 @@ function normalizeModelCredentialId(value: unknown): string {
   return id;
 }
 
-function normalizeBaseUrl(value: unknown): string {
+// Both normalizers are shared with the editor's model discovery, which probes
+// the same endpoint shape before a provider is saved.
+export function normalizeBaseUrl(value: unknown): string {
   if (typeof value !== "string" || !value.trim()) {
     throw new PersistenceError("validation_failed", "Provider baseUrl 不能为空");
   }
@@ -210,10 +219,10 @@ function normalizeBaseUrl(value: unknown): string {
   } catch {
     throw new PersistenceError("validation_failed", "Provider baseUrl 无效");
   }
-  const hostname = url.hostname.replace(/^\[|\]$/g, "");
-  const loopback = ["127.0.0.1", "localhost", "::1"].includes(hostname);
+  // HTTP is allowed on any host: intranet gateways and local model servers
+  // commonly run without TLS, and the operator is the one who typed the URL.
   if (
-    (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) ||
+    (url.protocol !== "https:" && url.protocol !== "http:") ||
     url.username ||
     url.password ||
     url.search ||
@@ -221,13 +230,13 @@ function normalizeBaseUrl(value: unknown): string {
   ) {
     throw new PersistenceError(
       "validation_failed",
-      "Provider 必须使用 HTTPS；仅本机回环地址允许 HTTP，且不能包含凭据、查询或锚点",
+      "Provider baseUrl 只支持 HTTP 或 HTTPS，且不能包含凭据、查询或锚点",
     );
   }
   return value.replace(/\/$/, "");
 }
 
-function normalizeApi(value: unknown): WorkerModelApi {
+export function normalizeApi(value: unknown): WorkerModelApi {
   if (value !== "openai-completions" && value !== "anthropic-messages") {
     throw new PersistenceError("validation_failed", "Provider API 类型不受支持");
   }

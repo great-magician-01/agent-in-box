@@ -30,10 +30,140 @@
   font-weight: 500;
 }
 
+.provider-models .provider-models-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
 /* 覆盖全局 button.sm / body button.secondary 的高度，保持工具栏紧凑。 */
 .provider-models button.provider-models-add {
   height: 32px;
   min-height: 32px;
+}
+
+.provider-models .provider-models-discover-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  color: var(--warn);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.provider-models .provider-models-discover-error > svg {
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  flex: none;
+}
+
+/* 拉取结果：可点选的模型列表，点一次添加一行模型。 */
+.provider-models .provider-models-discovered {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+.provider-models .provider-models-discovered-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.provider-models .provider-models-filter {
+  width: 220px;
+  max-width: 100%;
+  height: 32px;
+  min-height: 32px;
+  font-size: 13px;
+}
+
+.provider-models .provider-models-discovered-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 224px;
+  overflow-y: auto;
+}
+
+.provider-models button.provider-models-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: left;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease;
+}
+
+.provider-models button.provider-models-pick:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.provider-models button.provider-models-pick:disabled {
+  opacity: 1;
+  border-style: dashed;
+  background: transparent;
+  color: var(--muted);
+  cursor: default;
+}
+
+.provider-models .provider-models-pick-id {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.provider-models .provider-models-pick-name,
+.provider-models .provider-models-pick-limit {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.provider-models .provider-models-pick > svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--ok);
+}
+
+.provider-models .provider-models-discovered-empty {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+/* Token 上限快捷选择：复用全局 .chip 的选中态，只缩小尺寸。 */
+.provider-models .provider-models-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.provider-models .chip.provider-models-preset {
+  height: 24px;
+  padding: 0 10px;
+  font-size: 12px;
 }
 
 .provider-models .provider-models-list {
@@ -251,7 +381,8 @@
 @media (max-width: 900px) {
   /* 遵循全局触控目标规范：900px 以下按钮至少 44px。 */
   .provider-models button.provider-models-add,
-  .provider-models .provider-models-item button.provider-models-expand {
+  .provider-models .provider-models-item button.provider-models-expand,
+  .provider-models button.provider-models-pick {
     min-height: 44px;
   }
 
@@ -267,6 +398,10 @@
 @media (max-width: 560px) {
   .provider-models .provider-models-item {
     padding: 12px;
+  }
+
+  .provider-models .provider-models-filter {
+    width: 100%;
   }
 
   .provider-models .provider-models-row {

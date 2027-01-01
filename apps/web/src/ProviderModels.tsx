@@ -1,14 +1,43 @@
 import { useId, useState } from "react";
-import type { ModelDefinition } from "@agent-in-box/protocol";
-import { ChevronDown, ChevronRight, Info, Plus, Trash2 } from "lucide-react";
+import type { DiscoveredModel, ModelDefinition } from "@agent-in-box/protocol";
+import { Check, ChevronDown, ChevronRight, CloudDownload, Info, Plus, Trash2 } from "lucide-react";
 import "./ProviderModels.css";
 
 export interface ProviderModelsProps {
   models: ModelDefinition[];
   onChange(models: ModelDefinition[]): void;
+  /** Live model list of the provider being edited; omitted when it cannot be fetched. */
+  discovery?: ProviderModelsDiscovery;
+}
+
+export interface ProviderModelsDiscovery {
+  /** Null until the provider endpoint has been fetched successfully. */
+  models: DiscoveredModel[] | null;
+  busy: boolean;
+  error: string | null;
+  onFetch(): void;
 }
 
 type TokenLimitField = "contextWindow" | "maxTokens";
+
+// Widely used tiers; anything else is typed. K and M count as 1000 and 1e6.
+const CONTEXT_WINDOW_PRESETS = [
+  { label: "128K", value: 128_000 },
+  { label: "200K", value: 200_000 },
+  { label: "256K", value: 256_000 },
+  { label: "1M", value: 1_000_000 },
+];
+
+const MAX_TOKENS_PRESETS = [
+  { label: "8K", value: 8_000 },
+  { label: "32K", value: 32_000 },
+  { label: "64K", value: 64_000 },
+  { label: "128K", value: 128_000 },
+  { label: "256K", value: 256_000 },
+];
+
+// Providers only expose a filter input once the list is long enough to need one.
+const FILTERABLE_COUNT = 8;
 
 function supportsImageInput(model: ModelDefinition): boolean {
   // 旧配置省略 input 时默认 text+image，与后端 worker-runtime 策略一致。
@@ -32,9 +61,20 @@ function parseTokenLimitInput(rawValue: string): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-export function ProviderModels({ models, onChange }: ProviderModelsProps): React.JSX.Element {
+function formatTokens(value: number): string {
+  if (value >= 1_000_000) return `${Number((value / 1_000_000).toFixed(1))}M`;
+  if (value >= 1000) return `${Math.round(value / 1000)}K`;
+  return String(value);
+}
+
+export function ProviderModels({
+  models,
+  onChange,
+  discovery,
+}: ProviderModelsProps): React.JSX.Element {
   const baseId = useId();
   const [expandedIndexes, setExpandedIndexes] = useState<ReadonlySet<number>>(() => new Set());
+  const [filter, setFilter] = useState("");
 
   function patchModel(index: number, patch: Partial<ModelDefinition>): void {
     onChange(
@@ -63,6 +103,23 @@ export function ProviderModels({ models, onChange }: ProviderModelsProps): React
     onChange([...models, { id: "", input: ["text"] }]);
   }
 
+  function pickDiscovered(model: DiscoveredModel): void {
+    // 与手动添加一致：拉取到的模型先按纯文本声明，图片输入由用户勾选。
+    const picked: ModelDefinition = {
+      id: model.id,
+      input: ["text"],
+      ...(model.name ? { name: model.name } : {}),
+      ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
+      ...(model.maxTokens ? { maxTokens: model.maxTokens } : {}),
+    };
+    const emptyIndex = models.findIndex((item) => item.id.trim() === "");
+    onChange(
+      emptyIndex === -1
+        ? [...models, picked]
+        : models.map((item, modelIndex) => (modelIndex === emptyIndex ? picked : item)),
+    );
+  }
+
   function removeModel(index: number): void {
     setExpandedIndexes((current) => {
       const next = new Set<number>();
@@ -84,6 +141,14 @@ export function ProviderModels({ models, onChange }: ProviderModelsProps): React
     });
   }
 
+  const addedIds = new Set(models.map((model) => model.id.trim()));
+  const discovered = discovery?.models ?? null;
+  const query = filter.trim().toLowerCase();
+  const visibleDiscovered = (discovered ?? []).filter(
+    (item) =>
+      !query || item.id.toLowerCase().includes(query) || item.name?.toLowerCase().includes(query),
+  );
+
   return (
     <section className="provider-models" aria-label="模型列表">
       <div className="provider-models-toolbar">
@@ -91,11 +156,88 @@ export function ProviderModels({ models, onChange }: ProviderModelsProps): React
           <span>模型</span>
           <span className="provider-models-count">{models.length} 个</span>
         </div>
-        <button type="button" className="btn secondary sm provider-models-add" onClick={addModel}>
-          <Plus aria-hidden="true" />
-          添加模型
-        </button>
+        <div className="provider-models-toolbar-actions">
+          {discovery && (
+            <button
+              type="button"
+              className="btn secondary sm provider-models-add"
+              disabled={discovery.busy}
+              onClick={discovery.onFetch}
+            >
+              <CloudDownload aria-hidden="true" />
+              {discovery.busy ? "拉取中…" : discovered ? "重新拉取" : "拉取模型"}
+            </button>
+          )}
+          <button type="button" className="btn secondary sm provider-models-add" onClick={addModel}>
+            <Plus aria-hidden="true" />
+            添加模型
+          </button>
+        </div>
       </div>
+
+      {discovery?.error && (
+        <p className="provider-models-discover-error" role="alert">
+          <Info aria-hidden="true" />
+          <span>没有拉取到模型列表：{discovery.error}。可以继续手动填写模型 ID。</span>
+        </p>
+      )}
+
+      {discovered && (
+        <div className="provider-models-discovered" role="region" aria-label="已拉取的模型">
+          <div className="provider-models-discovered-head">
+            <span>
+              {discovered.length
+                ? `已拉取到 ${discovered.length} 个模型，点击添加`
+                : "服务商返回了空的模型列表，请手动填写模型 ID"}
+            </span>
+            {discovered.length > FILTERABLE_COUNT && (
+              <input
+                type="search"
+                className="input provider-models-filter"
+                aria-label="筛选已拉取的模型"
+                placeholder="筛选模型"
+                value={filter}
+                onChange={(event) => setFilter(event.target.value)}
+              />
+            )}
+          </div>
+          {discovered.length > 0 &&
+            (visibleDiscovered.length ? (
+              <div className="provider-models-discovered-list">
+                {visibleDiscovered.map((item) => {
+                  const added = addedIds.has(item.id);
+                  const limits = [
+                    item.contextWindow ? `${formatTokens(item.contextWindow)} 上下文` : "",
+                    item.maxTokens ? `${formatTokens(item.maxTokens)} 输出` : "",
+                  ].filter(Boolean);
+                  return (
+                    <button
+                      type="button"
+                      key={item.id}
+                      className="provider-models-pick"
+                      disabled={added}
+                      aria-label={added ? `${item.id}（已添加）` : `添加模型 ${item.id}`}
+                      onClick={() => pickDiscovered(item)}
+                    >
+                      <span className="provider-models-pick-id">{item.id}</span>
+                      {item.name && item.name !== item.id && (
+                        <span className="provider-models-pick-name">{item.name}</span>
+                      )}
+                      {limits.length > 0 && (
+                        <span className="provider-models-pick-limit">{limits.join(" · ")}</span>
+                      )}
+                      {added && <Check aria-hidden="true" />}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="provider-models-discovered-empty">
+                没有匹配「{filter.trim()}」的模型。
+              </p>
+            ))}
+        </div>
+      )}
 
       {models.length === 0 ? (
         <div className="provider-models-empty" role="status">
@@ -107,6 +249,8 @@ export function ProviderModels({ models, onChange }: ProviderModelsProps): React
             const imageCapable = supportsImageInput(model);
             const isExpanded = expandedIndexes.has(index);
             const limitsId = `${baseId}-token-limits-${index}`;
+            const contextInputId = `${limitsId}-context`;
+            const maxTokensInputId = `${limitsId}-max-tokens`;
             const trimmedId = model.id.trim();
             const groupLabel = trimmedId ? `模型 ${trimmedId}` : `第 ${index + 1} 个模型`;
             const deleteLabel = `删除模型 ${trimmedId || index + 1}`;
@@ -130,7 +274,7 @@ export function ProviderModels({ models, onChange }: ProviderModelsProps): React
                     <input
                       className="input provider-models-input"
                       value={model.id}
-                      placeholder="例如 deepseek-chat"
+                      placeholder="填写或从已拉取列表中选择"
                       autoComplete="off"
                       spellCheck={false}
                       onChange={(event) => patchModel(index, { id: event.target.value })}
@@ -221,36 +365,52 @@ export function ProviderModels({ models, onChange }: ProviderModelsProps): React
                 {isExpanded && (
                   <div className="provider-models-limits" id={limitsId}>
                     <div className="provider-models-limits-grid">
-                      <label className="field provider-models-field provider-models-limit-field">
-                        <span>上下文窗口（contextWindow）</span>
+                      <div className="field provider-models-field provider-models-limit-field">
+                        <label htmlFor={contextInputId}>上下文窗口（contextWindow）</label>
                         <input
+                          id={contextInputId}
                           type="number"
                           className="input provider-models-input"
                           min={1}
                           step={1}
                           inputMode="numeric"
                           value={limitInputValue(contextWindow)}
-                          placeholder="例如 128000，留空用默认"
+                          placeholder="例如 1000000，留空用默认"
                           onChange={(event) =>
                             updateTokenLimit(index, "contextWindow", event.target.value)
                           }
                         />
-                      </label>
-                      <label className="field provider-models-field provider-models-limit-field">
-                        <span>最大输出（maxTokens）</span>
+                        <TokenPresets
+                          label="上下文窗口快捷选择"
+                          presets={CONTEXT_WINDOW_PRESETS}
+                          value={contextWindow}
+                          onPick={(value) =>
+                            updateTokenLimit(index, "contextWindow", String(value))
+                          }
+                        />
+                      </div>
+                      <div className="field provider-models-field provider-models-limit-field">
+                        <label htmlFor={maxTokensInputId}>最大输出（maxTokens）</label>
                         <input
+                          id={maxTokensInputId}
                           type="number"
                           className="input provider-models-input"
                           min={1}
                           step={1}
                           inputMode="numeric"
                           value={limitInputValue(maxTokens)}
-                          placeholder="例如 8192，留空用默认"
+                          placeholder="例如 128000，留空用默认"
                           onChange={(event) =>
                             updateTokenLimit(index, "maxTokens", event.target.value)
                           }
                         />
-                      </label>
+                        <TokenPresets
+                          label="最大输出快捷选择"
+                          presets={MAX_TOKENS_PRESETS}
+                          value={maxTokens}
+                          onPick={(value) => updateTokenLimit(index, "maxTokens", String(value))}
+                        />
+                      </div>
                     </div>
                     <p className="provider-models-limits-hint">
                       选填正整数（单位
@@ -272,5 +432,33 @@ export function ProviderModels({ models, onChange }: ProviderModelsProps): React
         </span>
       </p>
     </section>
+  );
+}
+
+function TokenPresets({
+  label,
+  presets,
+  value,
+  onPick,
+}: {
+  label: string;
+  presets: ReadonlyArray<{ label: string; value: number }>;
+  value: number | undefined;
+  onPick(value: number): void;
+}): React.JSX.Element {
+  return (
+    <div className="provider-models-presets" role="group" aria-label={label}>
+      {presets.map((preset) => (
+        <button
+          type="button"
+          key={preset.value}
+          className="chip provider-models-preset"
+          aria-pressed={value === preset.value}
+          onClick={() => onPick(preset.value)}
+        >
+          {preset.label}
+        </button>
+      ))}
+    </div>
   );
 }

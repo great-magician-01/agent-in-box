@@ -108,6 +108,8 @@ import type {
   ModelAnalyticsResponse,
   ModelConfigurationUpdate,
   ModelConfigurationView,
+  ModelDiscoveryRequest,
+  ModelDiscoveryResult,
   ModelProviderUpsert,
   ModelProviderView,
   ModelValidationRequest,
@@ -741,6 +743,15 @@ export const api = {
   validateModel: (body: ModelValidationRequest = {}) =>
     apiFetch<ModelValidationResult>(
       "/api/v1/models/validate",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+      { timeoutMs: null },
+    ),
+  discoverModels: (body: ModelDiscoveryRequest) =>
+    apiFetch<ModelDiscoveryResult>(
+      "/api/v1/models/discover",
       {
         method: "POST",
         body: JSON.stringify(body),

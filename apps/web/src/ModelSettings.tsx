@@ -3,10 +3,12 @@ import { useCallback, useEffect, useState } from "react";
 import type {
   DesktopBridge,
   DesktopCredentialStatus,
+  DiscoveredModel,
   ModelConfigurationUpdate,
   ModelConfigurationView,
   ModelCredentialCapability,
   ModelDefinition,
+  ModelDiscoveryRequest,
   ModelProviderView,
   ModelSelection,
   WorkerModelApi,
@@ -16,7 +18,7 @@ import { api } from "./api";
 import { apiErrorMessage } from "./errorMessage";
 import { credentialStatus } from "./desktop";
 import { ProviderModels } from "./ProviderModels";
-import { normalizeProvider } from "./providerDraft";
+import { normalizeProvider, providerBaseUrl } from "./providerDraft";
 import { Select } from "./Select";
 import { CUSTOM_PRESET_ID, PROVIDER_PRESETS } from "./provider-presets";
 import { ConfirmDialog, EmptyState, ErrorState, LoadingState, useToast } from "./ui";
@@ -99,6 +101,10 @@ export function ModelSettings({
   const [presetValue, setPresetValue] = useState<string>(CUSTOM_PRESET_ID);
   const [credentialToRemove, setCredentialToRemove] = useState<string | null>(null);
   const [confirmReplaceCredential, setConfirmReplaceCredential] = useState(false);
+  const [discovered, setDiscovered] = useState<DiscoveredModel[] | null>(null);
+  const [discoverError, setDiscoverError] = useState<string | null>(null);
+  const [discovering, setDiscovering] = useState(false);
+  const [confirmDiscover, setConfirmDiscover] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -143,12 +149,27 @@ export function ModelSettings({
     setSecret("");
     setSecretVisible(false);
   }
+  function resetDiscovery() {
+    setDiscovered(null);
+    setDiscoverError(null);
+    setConfirmDiscover(false);
+  }
   function updateDraft(patch: Partial<ProviderDraft>) {
     setDraft((current) => ({ ...current, ...patch }));
     setProviderError(null);
+    // A fetched list only describes the endpoint and credential it was requested with.
+    if (
+      "baseUrl" in patch ||
+      "api" in patch ||
+      "id" in patch ||
+      "credentialProviderId" in patch ||
+      "credentialCapability" in patch
+    )
+      resetDiscovery();
   }
   function applyPreset(id: string) {
     clearKey();
+    resetDiscovery();
     setPresetValue(id);
     setProviderError(null);
     const preset = PROVIDER_PRESETS.find((item) => item.id === id);
@@ -166,6 +187,7 @@ export function ModelSettings({
   }
   function openEditor(provider?: ModelProviderView) {
     clearKey();
+    resetDiscovery();
     setProviderError(null);
     setEditingId(provider?.id ?? null);
     setPresetValue(CUSTOM_PRESET_ID);
@@ -174,6 +196,7 @@ export function ModelSettings({
   }
   function closeEditor() {
     clearKey();
+    resetDiscovery();
     setEditorOpen(false);
     setEditingId(null);
     setProviderError(null);
@@ -201,6 +224,45 @@ export function ModelSettings({
     selectedProvider?.credentialCapability === "none";
   const newKey = authenticated ? secret.trim() : "";
   const keyImpact = shared.length ? "其他使用该密钥的服务商：" + shared.join("、") + "。" : "";
+  async function discoverModels(confirmed = false): Promise<void> {
+    setDiscoverError(null);
+    setConfirmDiscover(false);
+    let baseUrl: string;
+    try {
+      baseUrl = providerBaseUrl(draft.baseUrl);
+    } catch (cause) {
+      setDiscoverError(apiErrorMessage(cause));
+      return;
+    }
+    const typedKey = authenticated ? newKey : "";
+    // Same credential decision as saveProvider: a typed key wins, a stored key
+    // may exist for the reference, and desktop knows when the reference is new.
+    const storedKeyMayExist = saved || !credentials || Boolean(selectedProvider);
+    if (authenticated && !typedKey && !storedKeyMayExist) {
+      setDiscoverError("请先填写 API Key，或勾选无需 API Key");
+      return;
+    }
+    // A stored key must never be sent to an endpoint the operator has not confirmed.
+    if (!typedKey && storedKeyMayExist && changedTarget && !confirmed) {
+      setConfirmDiscover(true);
+      return;
+    }
+    const request: ModelDiscoveryRequest = { baseUrl, api: draft.api };
+    if (typedKey) request.secret = typedKey;
+    else if (authenticated && storedKeyMayExist) request.credentialProviderId = credentialId;
+    setBusy(true);
+    setDiscovering(true);
+    try {
+      const result = await api.discoverModels(request);
+      if (result.ok) setDiscovered(result.models);
+      else setDiscoverError(result.error?.message ?? "服务商没有返回模型列表");
+    } catch (cause) {
+      setDiscoverError(apiErrorMessage(cause));
+    } finally {
+      setBusy(false);
+      setDiscovering(false);
+    }
+  }
   async function saveProvider(confirmed = false) {
     setProviderError(null);
     setConfirmReplaceCredential(false);
@@ -378,6 +440,8 @@ export function ModelSettings({
   }
 
   const routerLocked = configuration?.routerLockedByEnv === true;
+  const trimmedBaseUrl = draft.baseUrl.trim();
+  const httpBaseUrl = URL.canParse(trimmedBaseUrl) && new URL(trimmedBaseUrl).protocol === "http:";
 
   if (loading && !configuration) {
     return (
@@ -569,7 +633,11 @@ export function ModelSettings({
                   spellCheck={false}
                   onChange={(event) => updateDraft({ baseUrl: event.target.value })}
                 />
-                <small className="muted">使用 HTTPS；仅本机回环地址支持 HTTP。</small>
+                <small className="muted">
+                  {httpBaseUrl
+                    ? "当前使用 HTTP：API Key 与请求内容会明文传输，请只在可信网络中使用。"
+                    : "支持 HTTP 与 HTTPS；HTTP 会明文传输，仅建议在可信网络中使用。"}
+                </small>
                 {draft.baseUrl.includes("{WorkspaceId}") && (
                   <small className="muted">
                     将 {"{WorkspaceId}"} 替换为百炼业务空间 ID；API Key 必须与所选地域一致。
@@ -635,7 +703,16 @@ export function ModelSettings({
                 )}
               </div>
             </div>
-            <ProviderModels models={draft.models} onChange={(models) => updateDraft({ models })} />
+            <ProviderModels
+              models={draft.models}
+              onChange={(models) => updateDraft({ models })}
+              discovery={{
+                models: discovered,
+                busy: discovering,
+                error: discoverError,
+                onFetch: () => void discoverModels(),
+              }}
+            />
             <details className="provider-advanced">
               <summary>高级设置 · 启用状态与凭据</summary>
               <div className="sp-form-grid">
@@ -889,6 +966,23 @@ export function ModelSettings({
         busy={busy}
         onConfirm={() => void saveProvider(true)}
         onCancel={() => setConfirmReplaceCredential(false)}
+      />
+
+      <ConfirmDialog
+        open={confirmDiscover}
+        title="确认拉取模型列表？"
+        description={
+          "将向 " +
+          trimmedBaseUrl +
+          " 发送引用 " +
+          credentialId +
+          " 对应的密钥以读取模型列表。请确认该地址可信。" +
+          keyImpact
+        }
+        confirmLabel="确认拉取"
+        busy={busy}
+        onConfirm={() => void discoverModels(true)}
+        onCancel={() => setConfirmDiscover(false)}
       />
     </div>
   );

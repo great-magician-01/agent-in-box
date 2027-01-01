@@ -369,4 +369,23 @@ describe("ModelValidationService", () => {
     });
     expect(calls).toHaveLength(0);
   });
+
+  it("validates an intranet HTTP gateway like any other provider", async () => {
+    await providers.upsert("lan", {
+      baseUrl: "http://10.0.0.5:8045/v1",
+      api: "openai-completions",
+      credentialProviderId: "lan-key",
+      models: [{ id: "lan-model" }],
+    });
+    const { fetchImpl, calls } = mockFetch(async () => jsonResponse({ choices: [] }));
+    const service = makeService(fetchImpl);
+
+    const result = await service.validate({ providerId: "lan", model: "lan-model" });
+
+    expect(result).toMatchObject({ ok: true, upstreamStatus: 200, error: null });
+    expect(calls[0]?.url).toBe("http://10.0.0.5:8045/v1/chat/completions");
+    expect((calls[0]?.init.headers as Record<string, string>).authorization).toBe(
+      `Bearer ${SECRET}`,
+    );
+  });
 });

@@ -26,7 +26,10 @@ const CHUNK_BUDGETS = {
   "MarkdownRenderer.js": 195_000,
   "VmManager.js": 75_000,
   "BotManager.js": 36_000,
-  "ModelSettings.js": 26_000,
+  // Raised from 26 kB: the provider editor gained model discovery (fetch
+  // /models, filter and pick) and token-limit quick picks. Measured at ~29.6 kB
+  // raw; ~15% headroom.
+  "ModelSettings.js": 34_000,
 };
 
 /** Every chunk without its own budget, including new ones, stays under this. */

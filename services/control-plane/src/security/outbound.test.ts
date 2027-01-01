@@ -34,4 +34,36 @@ describe("assertSafeOutboundUrl", () => {
       assertSafeOutboundUrl("http://127.0.0.1:11434/v1", { allowLoopback: true }),
     ).resolves.toBeUndefined();
   });
+
+  it("allows LAN, Tailscale and ULA destinations only when explicitly requested", async () => {
+    for (const url of [
+      "http://10.0.0.5:8045/v1",
+      "http://172.16.0.9/v1",
+      "http://192.168.1.20:3000/v1",
+      "http://100.64.2.3:11434/v1",
+      "http://[fd00::1]:8080/v1",
+      "http://[::ffff:10.0.0.5]/v1",
+    ]) {
+      await expect(assertSafeOutboundUrl(url, { allowPrivate: true })).resolves.toBeUndefined();
+      await expect(assertSafeOutboundUrl(url, { allowLoopback: true })).rejects.toThrow("私有");
+    }
+    // Loopback keeps needing its own opt-in.
+    await expect(
+      assertSafeOutboundUrl("http://127.0.0.1:11434/v1", { allowPrivate: true }),
+    ).rejects.toThrow("回环");
+  });
+
+  it("keeps link-local metadata, multicast and reserved ranges blocked for private endpoints", async () => {
+    const options = { allowLoopback: true, allowPrivate: true };
+    await expect(
+      assertSafeOutboundUrl("http://169.254.169.254/latest/meta-data", options),
+    ).rejects.toThrow("链路本地");
+    await expect(assertSafeOutboundUrl("http://[fe80::1]/", options)).rejects.toThrow("链路本地");
+    await expect(
+      assertSafeOutboundUrl("http://[::ffff:169.254.169.254]/", options),
+    ).rejects.toThrow("链路本地");
+    await expect(assertSafeOutboundUrl("http://224.0.0.1/", options)).rejects.toThrow("组播");
+    await expect(assertSafeOutboundUrl("http://0.0.0.0/", options)).rejects.toThrow("保留");
+    await expect(assertSafeOutboundUrl("http://192.0.2.1/", options)).rejects.toThrow("保留");
+  });
 });

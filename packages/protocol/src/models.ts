@@ -134,6 +134,61 @@ export interface ModelValidationResult {
   error: ModelValidationError | null;
 }
 
+/** One entry of a provider's model list, as returned by `GET {baseUrl}/models`. */
+export interface DiscoveredModel {
+  id: string;
+  /** Provider-supplied display name; absent when the upstream only lists IDs. */
+  name?: string;
+  /** Context window in tokens when the upstream declares one. */
+  contextWindow?: number;
+  /** Maximum output tokens when the upstream declares one. */
+  maxTokens?: number;
+}
+
+export interface ModelDiscoveryRequest {
+  baseUrl: string;
+  api: WorkerModelApi;
+  /** Read the key already stored under this credential reference. */
+  credentialProviderId?: string;
+  /**
+   * A key typed in the editor that is not stored yet. Takes precedence over
+   * credentialProviderId and is only placed in an authentication header.
+   */
+  secret?: string;
+}
+
+/** Stable reasons returned by POST /api/v1/models/discover. */
+export type ModelDiscoveryErrorCode =
+  | "credential_missing"
+  | "credential_unavailable"
+  | "provider_authentication_failed"
+  | "provider_access_denied"
+  /** The base URL does not expose a models listing (404 or another client error). */
+  | "models_endpoint_unsupported"
+  | "models_response_invalid"
+  | "provider_rate_limited"
+  | "provider_timeout"
+  | "provider_unreachable"
+  | "provider_unavailable"
+  | "provider_response_too_large";
+
+export interface ModelDiscoveryError {
+  code: ModelDiscoveryErrorCode;
+  /** Chinese, user-safe text. Never contains a credential or a raw upstream body. */
+  message: string;
+}
+
+/** Result of POST /api/v1/models/discover. An empty list is still a success. */
+export interface ModelDiscoveryResult {
+  ok: boolean;
+  models: DiscoveredModel[];
+  checkedAt: IsoTimestamp;
+  latencyMs: number | null;
+  /** HTTP status of the upstream request, when one was made. */
+  upstreamStatus: number | null;
+  error: ModelDiscoveryError | null;
+}
+
 export interface WorkerModelSwitchRequest {
   providerId: string;
   model: string;

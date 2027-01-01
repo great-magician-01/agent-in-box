@@ -263,4 +263,42 @@ describe("ModelProviderService", () => {
     ).rejects.toMatchObject({ code: "validation_failed" });
     await expect(providers.get("bad-cap")).rejects.toMatchObject({ code: "not_found" });
   });
+
+  it("accepts HTTP on any host and strips one trailing slash", async () => {
+    for (const [id, baseUrl, expected] of [
+      ["lan", "http://192.168.1.20:3000/v1", "http://192.168.1.20:3000/v1"],
+      ["intranet", "https://gateway.internal/v1/", "https://gateway.internal/v1"],
+      ["local", "http://localhost:11434/v1", "http://localhost:11434/v1"],
+    ] as const) {
+      await providers.upsert(id, {
+        baseUrl,
+        api: "openai-completions",
+        credentialProviderId: `${id}-key`,
+        models: [{ id: `${id}-model` }],
+      });
+      expect((await providers.get(id)).baseUrl).toBe(expected);
+    }
+  });
+
+  it.each([
+    ["ftp://8.8.8.8/v1", "HTTP 或 HTTPS"],
+    ["8.8.8.8/v1", "无效"],
+    ["https://user:pass@8.8.8.8/v1", "凭据"],
+    ["https://8.8.8.8/v1?api-version=2024-10-21", "查询"],
+    ["https://8.8.8.8/v1#models", "锚点"],
+    ["   ", "不能为空"],
+  ])("still rejects baseUrl %s", async (baseUrl, message) => {
+    await expect(
+      providers.upsert("bad-url", {
+        baseUrl,
+        api: "openai-completions",
+        credentialProviderId: "bad-url-key",
+        models: [{ id: "bad-url-model" }],
+      }),
+    ).rejects.toMatchObject({
+      code: "validation_failed",
+      message: expect.stringContaining(message),
+    });
+    await expect(providers.get("bad-url")).rejects.toMatchObject({ code: "not_found" });
+  });
 });

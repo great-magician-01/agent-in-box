@@ -54,8 +54,9 @@
 - Router 不拥有 Shell、宿主文件系统、VM 输入或 Supervisor 工具。
 - Router 可以复用现有 Worker、新建 Worker、归档空闲 Worker，并在需要时恢复会话；恢复时会注入最新截图和离开期间的环境变化。
 - 归档不会删除任务或 Router 历史消息；恢复后仍需重新观察桌面。
-- “设置 → 模型 → 添加服务商”可从预设创建或自定义。填写服务商 ID、协议、Base URL 和 API Key，添加模型后点「保存配置」。仅本机回环地址允许 HTTP，其他地址需使用 HTTPS。无鉴权网关勾选「无需 API Key」，仅用于隧道模式。
-- 模型列表对应 Pi `models.json` 的 `models`。每个模型可设置 ID、显示名、推理和图片输入；Computer Use 需要图片输入。展开 Token 上限可填 `contextWindow` 和 `maxTokens`，留空沿用 Pi 默认值。
+- “设置 → 模型 → 添加服务商”可从预设创建或自定义。填写服务商 ID、协议、Base URL 和 API Key，添加模型后点「保存配置」。Base URL 支持 HTTP 与 HTTPS（不能带凭据、查询参数或锚点）；HTTP 会明文传输 API Key，只建议在可信网络中使用。无鉴权网关勾选「无需 API Key」，仅用于隧道模式。
+- 模型列表对应 Pi `models.json` 的 `models`。点「拉取模型」会用当前 Base URL 和 API Key 请求 `GET {Base URL}/models`，拉到的模型点击即可加入列表（服务商给出的上下文窗口 / 最大输出会一并带入）；服务商不提供该接口或拉取失败时，照常手动填写模型 ID。把已保存的密钥发往改动后的 Base URL 前会要求确认。每个模型可设置 ID、显示名、推理和图片输入；Computer Use 需要图片输入。展开 Token 上限可填 `contextWindow` 和 `maxTokens`，常见档位有快捷选择，留空沿用 Pi 默认值。
+- 出站地址：经宿主 Model Broker 的模型请求、模型验证和模型列表拉取可以访问公网地址、本机回环地址，以及内网 / Tailscale 地址（`10/8`、`172.16/12`、`192.168/16`、`100.64/10`、IPv6 ULA），口径与 SSH 目标一致，所以内网 HTTP 网关（如 `http://192.168.1.20:3000/v1`）可直接作为 Base URL；链路本地（含云 metadata `169.254.169.254`）、组播和保留地址始终拒绝。
 - 保存后分别选择新 Worker 默认模型和 Router 模型。Router 空闲时可“应用并重启会话”，下一次发送使用新模型；已有 Worker 需要“切换模型（归档并新建会话）”。运行中的 Router 不能切换。
 - 长期 API Key 只通过桌面应用保存到系统安全存储；编辑时留空沿用已保存密钥，不读取或回显原值。高级设置可调整直连凭据策略和共享密钥引用；替换或删除共享密钥会影响所有引用它的服务商。
 - "设置 → Agent 档案"里，`credentialMode=direct`（云端离线）的档案可以单独保存一把子密钥（同样在系统安全存储，引用名 `agent_profile:<credentialRef>`）；未配置子密钥时，直连会把该 Provider 的主密钥交给云端进程，界面会明确标出。Provider 的"凭据能力"标明网关能否签子密钥。

@@ -22,7 +22,7 @@ import { PeriodicTask } from "../runtime/periodic-task";
 import { assertSafeOutboundUrl, fetchSafeOutbound } from "../security/outbound";
 import type { ModelCredentialProvider } from "./credential-provider";
 import { MODEL_CREDENTIAL_PROVIDER } from "./tokens";
-import { ModelProviderService } from "./model-provider.service";
+import { ModelProviderService, MODEL_UPSTREAM_SECURITY } from "./model-provider.service";
 import {
   ModelTokenService,
   type BrokerTokenContext,
@@ -86,7 +86,7 @@ export class ModelBrokerService implements OnModuleInit, OnModuleDestroy {
   ) {
     this.fetchImpl =
       options.fetchImpl ??
-      ((input, init) => fetchSafeOutbound(String(input), init ?? {}, { allowLoopback: true }));
+      ((input, init) => fetchSafeOutbound(String(input), init ?? {}, MODEL_UPSTREAM_SECURITY));
     // QEMU user networking maps guest 10.0.2.2 to the host loopback, so the
     // broker does not need a LAN-facing listener.
     this.host = options.host ?? process.env.AGENT_IN_BOX_MODEL_BROKER_HOST?.trim() ?? "127.0.0.1";
@@ -297,7 +297,7 @@ export class ModelBrokerService implements OnModuleInit, OnModuleDestroy {
       throw new PersistenceError("bad_request", "Provider API 与请求端点不匹配");
     }
     if (token.kind === "worker" && token.taskId) await this.assertTaskActive(token);
-    await assertSafeOutboundUrl(provider.baseUrl, { allowLoopback: true });
+    await assertSafeOutboundUrl(provider.baseUrl, MODEL_UPSTREAM_SECURITY);
     const secret =
       provider.credentialCapability === "none"
         ? null

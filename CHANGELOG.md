@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.7.0](https://github.com/great-magician-01/agent-in-box/compare/v0.6.0...v0.7.0) (2027-01-01)
+
+
+### Features
+
+* **desktop:** auto-update installed app from GitHub Releases ([91afa9a](https://github.com/great-magician-01/agent-in-box/commit/91afa9a760186e7420ebc0f3fdf2ca3d37d58d56))
+* **desktop:** auto-update installed app from GitHub Releases ([d2bd286](https://github.com/great-magician-01/agent-in-box/commit/d2bd286cd9795502a4b32cc82726fd501a26d039))
+* **models:** unify provider and API key settings and propagate Pi model limits ([e546410](https://github.com/great-magician-01/agent-in-box/commit/e546410df1c5e5b227cb0fcf285b1a3585dc4446))
+* **models:** 按 Pi 配置统一服务商、API Key 与模型参数设置 ([55fbdd7](https://github.com/great-magician-01/agent-in-box/commit/55fbdd75811359aa9106eb7cf5fa646f2ab200a0))
+
+
+### Bug Fixes
+
+* **desktop:** use system networking for QEMU downloads and report failures ([3b861fc](https://github.com/great-magician-01/agent-in-box/commit/3b861fcf0fba8b3dce41599fb97bb32ea9ecf0fa))
+* **desktop:** 修复 QEMU 下载的系统证书兼容性和误导性报错 ([5a3a972](https://github.com/great-magician-01/agent-in-box/commit/5a3a9722c732e38e78fa9c0e89377d2106bf7e94))
+* **packaging:** include model limits in the Worker runtime ([16311d1](https://github.com/great-magician-01/agent-in-box/commit/16311d186cb7cbf19f271f6989ef5c3395281390))
+* **web:** prevent VM list empty state from overlapping detail pane ([5338fe0](https://github.com/great-magician-01/agent-in-box/commit/5338fe00b31f944d87987860d1904a1f9fd826c7))
+* **web:** 修复虚拟机左栏空状态被镜像库卡片遮挡 ([45cea17](https://github.com/great-magician-01/agent-in-box/commit/45cea178c856e9abad276e2eb523e03a4b5e45fd))
+
 ## [0.6.0](https://github.com/great-magician-01/agent-in-box/compare/v0.5.0...v0.6.0) (2027-01-01)
 
 

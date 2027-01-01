@@ -395,5 +395,10 @@ export function VmRuntimeSettings({
 
 function runtimeErrorDetail(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
-  return /[\u3400-\u9fff]/.test(raw) ? raw : "请确认桌面端服务正在运行，然后重试。";
+  const detail = raw.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "");
+  if (/No handler registered|IPC channel closed/i.test(detail))
+    return "无法连接桌面服务，请重启应用后重试。";
+  return /[\u3400-\u9fff]/.test(detail)
+    ? detail
+    : "运行组件操作未完成，请在「诊断」中查看桌面日志。";
 }

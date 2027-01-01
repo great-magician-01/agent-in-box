@@ -39,7 +39,10 @@ export interface QemuToolchainOptions {
   configPath: string;
   env?: NodeJS.ProcessEnv;
   logger: LoggerLike;
-  fetchImpl?: typeof fetch;
+  fetchImpl?: (
+    url: string,
+    options: { signal: AbortSignal; redirect: "manual" },
+  ) => Promise<Response>;
   spawn?: typeof spawnSync;
   /** Ed25519 public key for the runtime asset manifest. */
   publicKey?: string;
@@ -58,7 +61,7 @@ export class QemuToolchainManager {
   private readonly configPath: string;
   private readonly env: NodeJS.ProcessEnv;
   private readonly logger: LoggerLike;
-  private readonly fetchImpl: typeof fetch;
+  private readonly fetchImpl: NonNullable<QemuToolchainOptions["fetchImpl"]>;
   private readonly spawn: typeof spawnSync;
   private readonly publicKey: string | undefined;
   private readonly requireSignature: boolean;
@@ -152,8 +155,31 @@ export class QemuToolchainManager {
     return this.status();
   }
 
+  private async download<T>(stage: string, run: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } catch (error) {
+      const cause = error instanceof Error ? (error.cause ?? error) : error;
+      const code =
+        String((cause as NodeJS.ErrnoException)?.code ?? "").match(/^[A-Z][A-Z_0-9]{1,63}$/)?.[0] ??
+        String(cause).match(/net::(ERR_[A-Z0-9_]+)/)?.[1];
+      const message = error instanceof Error ? error.message : "";
+      const reason = code ?? (error instanceof Error ? error.name : "UnknownError");
+      this.logger.error(`${stage}失败`, { reason, httpStatus: message.match(/HTTP (\d{3})/)?.[1] });
+      if (/[\u3400-\u9fff]/.test(message)) throw error;
+      let detail = "请检查网络连接、代理或加速器设置后重试";
+      if (/CERT|TLS|SSL|UNABLE_TO_VERIFY/.test(reason))
+        detail = "HTTPS 证书校验失败，请检查系统证书或代理、加速器设置";
+      else if (/TIMEOUT|TIMED_OUT|TimeoutError/.test(reason)) detail = "连接超时，请检查网络后重试";
+      else if (error instanceof SyntaxError) detail = "返回的运行时清单不是有效的 JSON";
+      else if (/^(EACCES|EPERM|ENOSPC|EIO|EROFS)$/.test(reason))
+        detail = "无法写入下载文件，请检查磁盘空间和目录权限";
+      throw new Error(`${stage}失败：${detail}${code ? `（${code}）` : ""}`, { cause: error });
+    }
+  }
+
   async install(): Promise<QemuToolchainStatus> {
-    const manifest = await this.fetchManifest();
+    const manifest = await this.download("下载运行时清单", () => this.fetchManifest());
     const key = this.assetKey();
     const asset = manifest.qemu?.[key];
     if (!asset) {
@@ -172,7 +198,7 @@ export class QemuToolchainManager {
       `qemu-${key}-${sanitizeVersion(asset.version)}.tar.gz.partial`,
     );
     try {
-      await this.downloadVerified(asset, archive);
+      await this.download("下载 QEMU 工具链", () => this.downloadVerified(asset, archive));
       const staging = await fs.mkdtemp(path.join(this.managedRoot, ".install-"));
       try {
         this.assertSafeArchive(archive);

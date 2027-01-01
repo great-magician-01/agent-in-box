@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import type { spawn } from "node:child_process";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { HealthResponse } from "@agent-in-box/protocol";
 import { ControlPlaneSupervisor } from "./control-plane-supervisor";
 
@@ -156,6 +156,33 @@ describe("control plane supervisor", () => {
 
     expect(child.signals).toEqual(["SIGTERM"]);
     expect(supervisor.getStatus().state).toBe("stopped");
+  });
+
+  it("keeps the same child alive during a cold start beyond 15 seconds", async () => {
+    vi.useFakeTimers();
+    try {
+      const child = new FakeChildProcess();
+      const began = Date.now();
+      const supervisor = new ControlPlaneSupervisor({
+        entryPath: "/service/main.js",
+        workingDirectory: "/service",
+        port: 3000,
+        nodeCommand: "node",
+        instanceNonce,
+        logger: logger(),
+        fetchHealth: async () => (Date.now() - began >= 25_000 ? health : null),
+        spawnProcess: (() => child) as unknown as typeof spawn,
+      });
+      const startup = supervisor.start();
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(supervisor.getStatus().state).toBe("starting");
+      await vi.advanceTimersByTimeAsync(9_000);
+      await startup;
+      expect(supervisor.getStatus().state).toBe("running");
+      expect(child.signals).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("fails explicitly when the service never becomes healthy", async () => {

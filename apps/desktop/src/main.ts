@@ -628,7 +628,9 @@ function createWindow(show = !startHidden): BrowserWindow {
   if (trusted) {
     void window.loadURL(trusted);
   } else {
-    logger.warn("控制平面尚未通过实例身份校验，显示诊断页");
+    if (supervisor.getStatus().state !== "starting") {
+      logger.warn("控制平面尚未通过实例身份校验，显示诊断页");
+    }
     void window.loadFile(errorPagePath());
   }
 
@@ -1334,21 +1336,32 @@ async function bootstrap(): Promise<void> {
     logger.error("模型凭据桥启动失败；模型调用将明确失败", { error: String(error) });
   }
 
+  // The local page polls status and only redirects after instance verification.
+  const slowStart = setTimeout(() => {
+    if (!startHidden && !isQuitting && !mainWindow && supervisor.getStatus().state === "starting") {
+      mainWindow = createWindow(true);
+    }
+  }, 10_000);
   try {
     await supervisor.start();
   } catch (error) {
     logger.error("本地控制平面启动失败，界面将显示诊断页", { error: String(error) });
+  } finally {
+    clearTimeout(slowStart);
   }
+  if (isQuitting) return;
 
   await refreshVmRuntime();
+  if (isQuitting) return;
   try {
     await vmSupervisor.start();
   } catch (error) {
     logger.error("VM Supervisor 启动失败；虚拟机功能不可用", { error: String(error) });
   }
 
+  if (isQuitting) return;
   installApplicationMenu();
-  mainWindow = createWindow(!startHidden);
+  mainWindow ??= createWindow(!startHidden);
   createTray();
   broadcastStatus();
 

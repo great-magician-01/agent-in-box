@@ -135,7 +135,7 @@ export class ControlPlaneSupervisor {
     this.options = {
       host: "127.0.0.1",
       healthTimeoutMs: 1500,
-      startupTimeoutMs: 15_000,
+      startupTimeoutMs: 60_000,
       restartLimit: 3,
       restartWindowMs: 60_000,
       stopTimeoutMs: 5000,
@@ -326,6 +326,7 @@ export class ControlPlaneSupervisor {
       delete env.ELECTRON_RUN_AS_NODE;
     }
 
+    const startedAt = this.now();
     const spawnProcess = this.options.spawnProcess ?? spawn;
     const detached = !this.options.spawnProcess && process.platform !== "win32";
     let child: ChildProcess;
@@ -350,7 +351,11 @@ export class ControlPlaneSupervisor {
     this.childExited = false;
     this.childError = null;
     this.recentErrorLines = [];
-    this.attachOutput(child);
+    this.logger.info("正在启动本地控制平面", {
+      pid: child.pid,
+      timeoutMs: this.options.startupTimeoutMs,
+    });
+    this.attachOutput(child, startedAt);
 
     child.once("exit", (code, signal) => {
       if (this.child !== child) return;
@@ -412,13 +417,15 @@ export class ControlPlaneSupervisor {
       message: null,
     });
     this.logger.info("本地控制平面已就绪", {
-      pid: this.child.pid ?? null,
+      pid: child.pid ?? null,
+      elapsedMs: this.now() - startedAt,
       port: this.options.port,
       protocolVersion: healthy.protocolVersion,
     });
   }
 
-  private attachOutput(child: ChildProcess): void {
+  private attachOutput(child: ChildProcess, startedAt: number): void {
+    let firstOutput = true;
     const log = this.options.logger;
     const attach = (stream: NodeJS.ReadableStream | null, level: "info" | "warn"): void => {
       if (!stream) {
@@ -427,6 +434,10 @@ export class ControlPlaneSupervisor {
       let buffer = "";
       stream.setEncoding("utf8");
       stream.on("data", (chunk: string) => {
+        if (firstOutput) {
+          firstOutput = false;
+          log.info("本地控制平面首次输出", { pid: child.pid, elapsedMs: this.now() - startedAt });
+        }
         buffer += chunk;
         let index = buffer.indexOf("\n");
         while (index >= 0) {
@@ -462,6 +473,7 @@ export class ControlPlaneSupervisor {
       }
       const challenge = newChallenge();
       const health = await this.checkHealth(challenge);
+      if (this.expectedStop || this.childExited || this.childError) return null;
       if (health && this.isOurs(health, challenge)) {
         return health;
       }

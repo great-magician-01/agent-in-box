@@ -23,6 +23,31 @@ export interface SupervisorOptions {
   instanceKeyFile?: string;
   fetchImpl?: typeof fetch;
   requestTimeoutMs?: number;
+  /**
+   * Default true only when no explicit URL was configured: a standalone
+   * `go run` supervisor binds 127.0.0.1:7610 while the client default is
+   * 127.0.0.2:7610, so connection-refused on one loopback alias retries the
+   * other and sticks to whichever answers with matching instance identity.
+   */
+  allowLoopbackFallback?: boolean;
+}
+
+export interface SupervisorHostCheck {
+  id: string;
+  status: "ok" | "warning" | "error" | "unknown";
+  message: string;
+  details?: Record<string, string>;
+}
+
+/** Shape returned by Go Supervisor GET /api/v1/host (vmprovider.HostInspection). */
+export interface SupervisorHostInspection {
+  platform: string;
+  architecture: string;
+  totalMemoryBytes: number;
+  freeDiskBytes: number;
+  recommendedProvider: string;
+  ready: boolean;
+  checks: SupervisorHostCheck[];
 }
 
 export interface SupervisorCreateSpec {
@@ -57,21 +82,22 @@ function normalizeBaseUrl(value: string): string {
 
 @Injectable()
 export class SupervisorClient {
-  private readonly baseUrl: string;
+  private baseUrl: string;
   private readonly tokenFile: string;
   private readonly instanceNonce: string | null;
   private readonly instanceId: string | null;
   private readonly instanceKeyFile: string | null;
   private readonly fetchImpl: typeof fetch;
   private readonly requestTimeoutMs: number;
+  private readonly allowLoopbackFallback: boolean;
 
   constructor(
     database: DatabaseService,
     @Optional() @Inject(SUPERVISOR_OPTIONS) options: SupervisorOptions = {},
   ) {
-    this.baseUrl = normalizeBaseUrl(
-      options.baseUrl ?? process.env.AGENT_IN_BOX_SUPERVISOR_URL?.trim() ?? "http://127.0.0.2:7610",
-    );
+    const explicitUrl = options.baseUrl ?? process.env.AGENT_IN_BOX_SUPERVISOR_URL?.trim();
+    this.baseUrl = normalizeBaseUrl(explicitUrl || "http://127.0.0.2:7610");
+    this.allowLoopbackFallback = options.allowLoopbackFallback ?? !explicitUrl;
     this.tokenFile =
       options.tokenFile ??
       process.env.AGENT_IN_BOX_SUPERVISOR_TOKEN_FILE?.trim() ??
@@ -84,6 +110,10 @@ export class SupervisorClient {
     this.instanceKeyFile =
       options.instanceKeyFile ?? process.env.AGENT_IN_BOX_SUPERVISOR_KEY_FILE?.trim() ?? null;
     this.requestTimeoutMs = options.requestTimeoutMs ?? SUPERVISOR_REQUEST_TIMEOUT_MS;
+  }
+
+  hostInspection(): Promise<SupervisorHostInspection> {
+    return this.request("GET", "/api/v1/host", undefined, 30_000);
   }
 
   list(): Promise<SupervisorVmState[]> {
@@ -145,12 +175,12 @@ export class SupervisorClient {
     return this.request("DELETE", `/api/v1/vms/${encodeURIComponent(id)}`);
   }
 
-  private async verifyIdentity(): Promise<void> {
+  private async verifyIdentity(baseUrl: string): Promise<void> {
     if (!this.instanceNonce && !this.instanceId) return;
     const challenge = randomBytes(24).toString("base64url");
     let response: Response;
     try {
-      response = await this.fetchImpl(`${this.baseUrl}/healthz`, {
+      response = await this.fetchImpl(`${baseUrl}/healthz`, {
         headers: {
           accept: "application/json",
           "x-agent-in-box-challenge": challenge,
@@ -210,7 +240,6 @@ export class SupervisorClient {
     body?: unknown,
     timeoutMs: number = this.requestTimeoutMs,
   ): Promise<T> {
-    await this.verifyIdentity();
     let token: string;
     try {
       const info = await lstat(this.tokenFile);
@@ -228,9 +257,41 @@ export class SupervisorClient {
       );
     }
 
+    const baseUrls = [this.baseUrl];
+    if (this.allowLoopbackFallback) {
+      const alternate = alternateLoopbackUrl(this.baseUrl);
+      if (alternate) baseUrls.push(alternate);
+    }
+    for (let index = 0; index < baseUrls.length; index += 1) {
+      const candidate = baseUrls[index]!;
+      try {
+        const result = await this.requestAt<T>(candidate, token, method, route, body, timeoutMs);
+        this.baseUrl = candidate;
+        return result;
+      } catch (error) {
+        const canFallback =
+          index + 1 < baseUrls.length &&
+          error instanceof PersistenceError &&
+          error.code === "unavailable" &&
+          isConnectionFailure(error);
+        if (!canFallback) throw error;
+      }
+    }
+    throw new PersistenceError("unavailable", "VM Supervisor 不可用");
+  }
+
+  private async requestAt<T>(
+    baseUrl: string,
+    token: string,
+    method: string,
+    route: string,
+    body: unknown,
+    timeoutMs: number,
+  ): Promise<T> {
+    await this.verifyIdentity(baseUrl);
     let response: Response;
     try {
-      response = await this.fetchImpl(`${this.baseUrl}${route}`, {
+      response = await this.fetchImpl(`${baseUrl}${route}`, {
         method,
         headers: {
           accept: "application/json",
@@ -244,6 +305,12 @@ export class SupervisorClient {
       throw new PersistenceError(
         "unavailable",
         `VM Supervisor 不可用：${error instanceof Error ? error.message : String(error)}`,
+        {
+          causeCode:
+            error instanceof Error && error.cause
+              ? (error.cause as { code?: unknown }).code
+              : undefined,
+        },
       );
     }
     const payload: unknown = await response.json().catch(() => null);
@@ -271,4 +338,49 @@ export class SupervisorClient {
     }
     return payload as T;
   }
+}
+
+function alternateLoopbackUrl(baseUrl: string): string | null {
+  const url = new URL(baseUrl);
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (host === "127.0.0.2") {
+    url.hostname = "127.0.0.1";
+    return url.toString().replace(/\/$/, "");
+  }
+  if (host === "127.0.0.1") {
+    url.hostname = "127.0.0.2";
+    return url.toString().replace(/\/$/, "");
+  }
+  return null;
+}
+
+function isConnectionFailure(error: unknown, depth = 0): boolean {
+  if (depth > 4 || error === null || typeof error !== "object") return false;
+  const code = "code" in error ? String((error as { code?: unknown }).code ?? "") : "";
+  if (["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT"].includes(code)) {
+    return true;
+  }
+  const details = "details" in error ? (error as { details?: unknown }).details : undefined;
+  if (details && typeof details === "object") {
+    const causeCode = (details as { causeCode?: unknown }).causeCode;
+    if (
+      ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT"].includes(
+        String(causeCode),
+      )
+    ) {
+      return true;
+    }
+  }
+  if ("cause" in error && isConnectionFailure((error as { cause?: unknown }).cause, depth + 1)) {
+    return true;
+  }
+  if ("errors" in error && Array.isArray((error as { errors?: unknown[] }).errors)) {
+    if (
+      (error as { errors: unknown[] }).errors.some((item) => isConnectionFailure(item, depth + 1))
+    ) {
+      return true;
+    }
+  }
+  const message = error instanceof Error ? error.message : "";
+  return /ECONNREFUSED|connection refused|fetch failed/i.test(message);
 }

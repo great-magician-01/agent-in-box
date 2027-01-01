@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { WorkerResumeEnvironment } from "@agent-in-box/protocol";
 import { PersistenceError } from "../persistence/errors";
 import {
+  DEFAULT_SYSTEM_PROMPT,
   assertImageCapableWorkerModel,
   combineWorkerArchiveSummary,
   createWorkerResumeEnvironment,
@@ -82,6 +83,18 @@ describe("worker runtime policy", () => {
     expect(prompt).toContain("successor");
     expect(prompt).toContain("handoff");
     expect(prompt).toContain("task_complete");
+    expect(prompt).toContain("Approvals and rejections");
+  });
+
+  it("states the vm_task_complete evidence contract, summary hygiene and approval handling on desktop VMs", () => {
+    const prompt = systemPromptForOs(DEFAULT_SYSTEM_PROMPT, "linux");
+    expect(prompt).toContain("Linux VM");
+    expect(prompt).toContain("vm_task_complete");
+    expect(prompt).toContain("CRITICAL completion rule");
+    expect(prompt).toContain("Screenshots are auxiliary only");
+    expect(prompt).toContain("password, secret or api_key");
+    expect(prompt).toContain("vm_screenshot");
+    expect(prompt).toContain("handoff");
   });
 
   it("describes workspace freedom and dangerous-action pause rules for offline Workers", () => {

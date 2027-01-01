@@ -123,6 +123,14 @@ export function ImageCatalog(props: ImageCatalogProps): React.JSX.Element {
                   <div>
                     <h3>{image.name}</h3>
                     <p className="muted small">
+                      {image.provisioningProfile === "linux-server-worker"
+                        ? "服务器版（无桌面）"
+                        : image.provisioningProfile === "linux-desktop-worker"
+                          ? "桌面版"
+                          : image.osFamily === "windows"
+                            ? "Windows 桌面"
+                            : "通用"}
+                      {" · "}
                       {image.osFamily === "linux" ? "Linux" : "Windows"} {image.osVersion} ·{" "}
                       {image.architecture} · 版本 {image.version}
                     </p>

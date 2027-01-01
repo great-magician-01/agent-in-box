@@ -737,9 +737,11 @@ export class WorkspaceExecutionService {
     }
     const cwdInput =
       typeof body.cwd === "string" && body.cwd.trim()
-        ? body.cwd
+        ? body.cwd.trim()
         : initial.pathContext.workspaceRoot;
-    const cwd = cwdInput.startsWith("/") ? cwdInput : initial.pathContext.workspaceRoot;
+    const cwd = cwdInput.startsWith("/")
+      ? path.posix.normalize(cwdInput)
+      : path.posix.resolve(initial.pathContext.workspaceRoot, cwdInput);
     if (!isSafePosixPath(cwd) || !posixWithinRoots(cwd, initial.pathContext.allowedRoots)) {
       throw new PersistenceError("validation_failed", "命令 cwd 不在允许的工作区目录内");
     }

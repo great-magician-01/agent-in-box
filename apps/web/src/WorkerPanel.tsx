@@ -20,6 +20,7 @@ import { api } from "./api";
 import { errorMessage } from "./errorMessage";
 import { formatDate, executionTargetStatusLabel } from "./format";
 import { MarkdownContent } from "./MarkdownContent";
+import { vmWorkerStartGate } from "./vm-provisioning-gate";
 import { Select } from "./Select";
 import { useConversationScroll } from "./useConversationScroll";
 import { ConfirmDialog, EmptyState, ErrorState, LoadingState, MoreMenu, useToast } from "./ui";
@@ -112,6 +113,8 @@ export function WorkerPanel({
   const [messagesError, setMessagesError] = useState<string | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [provisioningRetryBusy, setProvisioningRetryBusy] = useState(false);
+  const [provisioningFeedback, setProvisioningFeedback] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
   const [missingConversationId, setMissingConversationId] = useState<string | null>(null);
   const [missingStartError, setMissingStartError] = useState<string | null>(null);
@@ -178,6 +181,7 @@ export function WorkerPanel({
     setConfirmKind(null);
     setMissingConversationId(null);
     setMissingStartError(null);
+    setProvisioningFeedback(null);
     setComposerFocusToken(0);
     setConversationScrollToken(0);
   }, [projectId]);
@@ -277,7 +281,22 @@ export function WorkerPanel({
   const selectedBinding = project.bindings.find((item) => item.vm.id === selectedVmId) ?? null;
   const selectedVmRunning = selectedBinding?.vm.powerState === "running";
   const selectedVmIsSsh = selectedBinding?.vm.targetKind === "ssh";
-  const selectedVmCanStart = Boolean(selectedBinding && (selectedVmRunning || selectedVmIsSsh));
+  const selectedVmGate = selectedBinding ? vmWorkerStartGate(selectedBinding.vm) : null;
+  const selectedVmProvisioningBlocked =
+    selectedVmGate?.kind === "provisioning_in_progress" ||
+    selectedVmGate?.kind === "provisioning_failed";
+  const selectedVmCanStart = Boolean(
+    selectedBinding && (selectedVmRunning || selectedVmIsSsh) && !selectedVmProvisioningBlocked,
+  );
+  const selectedWorkerBinding = selected
+    ? (project.bindings.find((item) => item.vm.id === selected.worker.vmId) ?? null)
+    : null;
+  const selectedWorkerGate = selectedWorkerBinding
+    ? vmWorkerStartGate(selectedWorkerBinding.vm)
+    : null;
+  const selectedWorkerProvisioningBlocked =
+    selectedWorkerGate?.kind === "provisioning_in_progress" ||
+    selectedWorkerGate?.kind === "provisioning_failed";
   const panelLoadError = workersError ?? configError;
 
   useEffect(() => {
@@ -306,7 +325,10 @@ export function WorkerPanel({
   ]);
   const canPrompt = connected && selected?.worker.status === "idle";
   const canResume =
-    selected !== null && !connected && ["archived", "failed"].includes(selected.worker.status);
+    selected !== null &&
+    !connected &&
+    ["archived", "failed"].includes(selected.worker.status) &&
+    !selectedWorkerProvisioningBlocked;
 
   const retryLoad = useCallback((): void => {
     setMessagesError(null);
@@ -340,6 +362,12 @@ export function WorkerPanel({
   );
 
   async function createWorker(): Promise<void> {
+    const gate = selectedBinding ? vmWorkerStartGate(selectedBinding.vm) : null;
+    if (gate?.blocked) {
+      setActionError(gate.reason);
+      setMissingStartError(gate.reason);
+      return;
+    }
     await run(async () => {
       const created = await api.createWorker({
         projectId,
@@ -360,6 +388,12 @@ export function WorkerPanel({
 
   async function startWorkerForConversation(conversationId: string): Promise<void> {
     if (busy) return;
+    const gate = selectedBinding ? vmWorkerStartGate(selectedBinding.vm) : null;
+    if (gate?.blocked) {
+      setMissingStartError(gate.reason);
+      setActionError(gate.reason);
+      return;
+    }
     setBusy(true);
     setMissingStartError(null);
     setActionError(null);
@@ -379,6 +413,93 @@ export function WorkerPanel({
     } finally {
       setBusy(false);
     }
+  }
+
+  async function retrySelectedVmProvisioning(): Promise<void> {
+    if (!selectedBinding || selectedVmIsSsh || provisioningRetryBusy) return;
+    setProvisioningRetryBusy(true);
+    setProvisioningFeedback(null);
+    try {
+      // Backend VmService.start routes failed cloud-init through retryProvisioning
+      // (new instance-id + reboot on the SAME VM). No api.ts change needed.
+      await api.startVm(selectedBinding.vm.id, { timeoutMs: 60_000 });
+      await Promise.resolve(onChanged());
+      onReloadWorkers();
+      setProvisioningFeedback(
+        "已在这台虚拟机上重新开始初始化（不会新建虚拟机）。等系统与 Agent 就绪后再启动 Worker。",
+      );
+      toast.info("已重新开始系统初始化", {
+        description: "正在现有虚拟机上安装系统与 Agent，就绪后即可启动 Worker。",
+      });
+    } catch (cause) {
+      setProvisioningFeedback(`重试初始化未能开始：${errorMessage(cause)}`);
+    } finally {
+      setProvisioningRetryBusy(false);
+    }
+  }
+
+  async function refreshSelectedVmProvisioning(): Promise<void> {
+    if (provisioningRetryBusy) return;
+    setProvisioningRetryBusy(true);
+    try {
+      await Promise.resolve(onChanged());
+      onReloadWorkers();
+    } finally {
+      setProvisioningRetryBusy(false);
+    }
+  }
+
+  function renderProvisioningNotice(): React.JSX.Element | null {
+    if (!selectedBinding || selectedVmIsSsh || !selectedVmGate || !selectedVmProvisioningBlocked) {
+      return null;
+    }
+    return (
+      <div className="notice warn small" role="status">
+        <p style={{ margin: 0 }}>{selectedVmGate.reason}</p>
+        {selectedVmGate.kind === "provisioning_failed" &&
+        selectedBinding.vm.provisioning?.message ? (
+          <details className="vm-tech" style={{ marginTop: 4 }}>
+            <summary>完整失败信息</summary>
+            <p className="muted small">{selectedBinding.vm.provisioning.message}</p>
+          </details>
+        ) : null}
+        <div className="row-actions" style={{ marginTop: 8 }}>
+          {selectedVmGate.kind === "provisioning_failed" ? (
+            <button
+              type="button"
+              className="btn secondary sm"
+              disabled={provisioningRetryBusy || busy}
+              onClick={() => void retrySelectedVmProvisioning()}
+            >
+              {provisioningRetryBusy ? "正在重新初始化…" : "重试初始化"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn secondary sm"
+              disabled={provisioningRetryBusy || busy}
+              onClick={() => void refreshSelectedVmProvisioning()}
+            >
+              {provisioningRetryBusy ? "正在刷新…" : "刷新状态"}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn ghost sm"
+            onClick={() => {
+              window.location.hash = "#/vms";
+            }}
+          >
+            查看虚拟机进度
+          </button>
+        </div>
+        {provisioningFeedback ? (
+          <p className="muted small" style={{ marginTop: 6, marginBottom: 0 }}>
+            {provisioningFeedback}
+          </p>
+        ) : null}
+      </div>
+    );
   }
 
   async function switchSelectedModel(): Promise<boolean> {
@@ -415,6 +536,10 @@ export function WorkerPanel({
     mode: "auto" | "native" | "summary",
   ): Promise<void> {
     if (!workerId) return;
+    if (selectedWorkerProvisioningBlocked && selectedWorkerGate?.reason) {
+      setActionError(selectedWorkerGate.reason);
+      return;
+    }
     setBusy(true);
     setActionError(null);
     try {
@@ -525,13 +650,14 @@ export function WorkerPanel({
               <p>启动 Worker 后即可在这个会话里发送任务。</p>
               {selectedVmIsSsh && !selectedVmRunning ? (
                 <p className="muted small">SSH 主机 · 未连接（启动时自动连接）</p>
-              ) : !selectedVmCanStart ? (
+              ) : selectedVmProvisioningBlocked ? null : !selectedVmCanStart ? (
                 <p className="muted small">
                   {selectedBinding
                     ? "当前所选虚拟机未运行，请先启动虚拟机后再启动 Worker。"
                     : "项目尚未绑定虚拟机，请先在「设置」标签绑定虚拟机。"}
                 </p>
               ) : null}
+              {renderProvisioningNotice()}
               {missingStartError ? (
                 <div className="error-line small" role="alert">
                   {missingStartError}
@@ -570,21 +696,31 @@ export function WorkerPanel({
             <span>执行目标</span>
             <Select
               value={selectedVmId}
-              onChange={(event) => setSelectedVmId(event.target.value)}
+              onChange={(event) => {
+                setSelectedVmId(event.target.value);
+                setProvisioningFeedback(null);
+              }}
               disabled={busy || project.bindings.length === 0}
             >
               {project.bindings.length === 0 ? <option value="">暂无绑定执行目标</option> : null}
-              {project.bindings.map((binding) => (
-                <option key={binding.vm.id} value={binding.vm.id}>
-                  {binding.vm.targetKind === "ssh"
-                    ? `${binding.vm.name} · SSH 主机 · ${
-                        binding.vm.powerState === "running" ? "已连接" : "未连接（启动时自动连接）"
-                      }`
-                    : `${binding.vm.name} · ${executionTargetStatusLabel(binding.vm)}${
-                        binding.vm.powerState !== "running" ? "（需先启动）" : ""
-                      }`}
-                </option>
-              ))}
+              {project.bindings.map((binding) => {
+                const gate = binding.vm.targetKind === "ssh" ? null : vmWorkerStartGate(binding.vm);
+                return (
+                  <option key={binding.vm.id} value={binding.vm.id}>
+                    {binding.vm.targetKind === "ssh"
+                      ? `${binding.vm.name} · SSH 主机 · ${
+                          binding.vm.powerState === "running"
+                            ? "已连接"
+                            : "未连接（启动时自动连接）"
+                        }`
+                      : `${binding.vm.name} · ${executionTargetStatusLabel(binding.vm)}${
+                          binding.vm.powerState !== "running"
+                            ? "（需先启动）"
+                            : (gate?.optionSuffix ?? "")
+                        }`}
+                  </option>
+                );
+              })}
             </Select>
           </label>
           <label className="field">
@@ -624,13 +760,15 @@ export function WorkerPanel({
             <button
               type="button"
               className="secondary"
-              disabled={busy || !selectedVmId}
+              disabled={busy || !selectedVmId || !selectedVmCanStart}
+              title={selectedVmGate?.blocked ? (selectedVmGate.reason ?? undefined) : undefined}
               onClick={() => void createWorker()}
             >
               {selectedVmIsSsh && !selectedVmRunning ? "连接并启动 Worker" : "启动 Worker"}
             </button>
           </div>
         </div>
+        {renderProvisioningNotice()}
 
         {panelLoadError && workers.length === 0 ? null : loadingWorkers && workers.length === 0 ? (
           <LoadingState label="正在读取 Worker 会话…" />

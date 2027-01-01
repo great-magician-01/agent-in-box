@@ -15,7 +15,6 @@ import { listenOnFetchSafePort } from "../http/fetch-safe-port";
 import { DatabaseService } from "../persistence/database.service";
 import { PersistenceError } from "../persistence/errors";
 import type { DatabaseSchema } from "../persistence/schema";
-import { nowIso } from "../persistence/time";
 import { KYSELY } from "../persistence/tokens";
 
 const DEFAULT_PORT = 6722;
@@ -25,6 +24,12 @@ const SERVER_PROFILE = "linux-server-worker";
 // payload differs (desktop packages versus a headless server guest).
 const PROVISIONABLE_PROFILES = new Set([DESKTOP_PROFILE, SERVER_PROFILE]);
 const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+
+function instanceIdFor(vmId: string, startedAt: string | null): string {
+  if (!startedAt) return vmId;
+  const digits = startedAt.replace(/[^0-9]/g, "");
+  return digits ? `${vmId}-${digits}` : vmId;
+}
 
 interface RuntimeAsset {
   name: string;
@@ -164,12 +169,25 @@ export class ProvisioningService implements OnModuleInit, OnModuleDestroy {
   }
 
   async markStarting(vmId: string): Promise<void> {
+    // Bump provisioning_started_at monotonically: NoCloud instance-id derives
+    // from it, so every retry looks like a new instance and cloud-init runs
+    // user-data again even on the same guest disk.
+    const current = await this.db
+      .selectFrom("vm_instances")
+      .select("provisioning_started_at")
+      .where("id", "=", vmId)
+      .executeTakeFirst();
+    const previousMs = current?.provisioning_started_at
+      ? Date.parse(current.provisioning_started_at)
+      : 0;
+    const baseMs = Number.isFinite(previousMs) ? previousMs : 0;
+    const next = new Date(Math.max(Date.now(), baseMs + 1)).toISOString();
     await this.db
       .updateTable("vm_instances")
       .set({
         provisioning_state: "waiting",
-        provisioning_message: "等待 Guest 首次启动并连接 provisioning 服务",
-        provisioning_started_at: nowIso(),
+        provisioning_message: "正在等待虚拟机连接自动初始化服务…",
+        provisioning_started_at: next,
       })
       .where("id", "=", vmId)
       .execute();
@@ -289,7 +307,7 @@ export class ProvisioningService implements OnModuleInit, OnModuleDestroy {
     }
     const vm = await this.db
       .selectFrom("vm_instances")
-      .select(["id", "storage_root", "provisioning_state", "edition"])
+      .select(["id", "storage_root", "provisioning_state", "edition", "provisioning_started_at"])
       .where("id", "=", vmId)
       .executeTakeFirst();
     if (!vm) {
@@ -299,15 +317,26 @@ export class ProvisioningService implements OnModuleInit, OnModuleDestroy {
     // Mirrors provisioningProfileFor() in vms/vm.service.ts: the guest edition
     // decides which cloud-init payload is served for this VM.
     const profile = vm.edition === "server" ? SERVER_PROFILE : DESKTOP_PROFILE;
+    const attempt = vm.provisioning_started_at ?? "initial";
     if (resource === "ready" || resource === "fail") {
       if (request.method !== "POST") {
         this.send(response, 405, "text/plain", "method not allowed");
         return;
       }
+      // Ignore late callbacks from a superseded provisioning attempt so they
+      // cannot clobber a fresh retry's state.
+      const attemptHeader = request.headers["x-aib-attempt"];
+      const callbackAttempt = Array.isArray(attemptHeader) ? attemptHeader[0] : attemptHeader;
+      if (callbackAttempt !== undefined && callbackAttempt !== "" && callbackAttempt !== attempt) {
+        this.send(response, 200, "text/plain", "superseded\n");
+        return;
+      }
       if (resource === "ready") {
         await this.markReady(vmId, profile);
       } else {
-        const message = url.searchParams.get("message")?.trim() || "Guest provisioning failed";
+        const bodyMessage = await this.readFailureMessage(request);
+        const message =
+          bodyMessage || url.searchParams.get("message")?.trim() || "Guest provisioning failed";
         await this.markFailed(vmId, message);
       }
       this.send(response, 200, "text/plain", "ok");
@@ -327,7 +356,7 @@ export class ProvisioningService implements OnModuleInit, OnModuleDestroy {
         200,
         "text/yaml",
         [
-          `instance-id: ${vmId}`,
+          `instance-id: ${instanceIdFor(vmId, vm.provisioning_started_at)}`,
           `local-hostname: aib-${vmId.slice(0, 8)}`,
           "manage_etc_hosts: true",
           "",
@@ -337,7 +366,7 @@ export class ProvisioningService implements OnModuleInit, OnModuleDestroy {
     }
     if (resource === "user-data") {
       await this.markInstalling(vmId, profile);
-      this.send(response, 200, "text/yaml", this.buildUserData(vmId, profile));
+      this.send(response, 200, "text/yaml", this.buildUserData(vmId, profile, attempt));
       return;
     }
     if (resource === "assets" && segments.length >= 5) {
@@ -367,6 +396,37 @@ export class ProvisioningService implements OnModuleInit, OnModuleDestroy {
     this.send(response, 404, "text/plain", "not found");
   }
 
+  private async readFailureMessage(request: IncomingMessage): Promise<string | null> {
+    const contentType = String(request.headers["content-type"] ?? "").toLowerCase();
+    if (
+      !contentType.includes("application/x-www-form-urlencoded") &&
+      !contentType.includes("application/json")
+    ) {
+      return null;
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of request) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += buffer.length;
+      if (size > 64 * 1024) break;
+      chunks.push(buffer);
+    }
+    const raw = Buffer.concat(chunks).toString("utf8");
+    if (contentType.includes("application/json")) {
+      try {
+        const parsed = JSON.parse(raw) as { message?: unknown };
+        return typeof parsed?.message === "string" && parsed.message.trim()
+          ? parsed.message.trim()
+          : null;
+      } catch {
+        return null;
+      }
+    }
+    const value = new URLSearchParams(raw).get("message");
+    return value?.trim() || null;
+  }
+
   private validToken(vmId: string, supplied: string): boolean {
     const expected = createHmac("sha256", this.secret ?? Buffer.alloc(0))
       .update(vmId)
@@ -376,33 +436,66 @@ export class ProvisioningService implements OnModuleInit, OnModuleDestroy {
     return left.length === right.length && timingSafeEqual(left, right);
   }
 
-  private buildUserData(vmId: string, profile: string = DESKTOP_PROFILE): string {
+  private buildUserData(
+    vmId: string,
+    profile: string = DESKTOP_PROFILE,
+    attempt = "initial",
+  ): string {
     const context = this.contextFor(vmId, profile);
     const base = context.url;
-    const script = this.buildProvisionScript(base, context.profile);
+    const script = this.buildProvisionScript(base, context.profile, attempt);
     const hostname = `aib-${vmId.slice(0, 8)}`;
     const headless = context.profile === SERVER_PROFILE;
-    // A server guest has no display stack: keep only what the provisioner
-    // needs (tar -xJ needs xz-utils) and drop the desktop autologin user.
+    // Desktop parity with the phase-0 validated template (xorg, greeter, XFCE
+    // session, fonts and Chinese display); server stays minimal headless.
     const packages = headless
       ? ["curl", "ca-certificates", "xz-utils"]
-      : ["xfce4", "lightdm", "x11-xserver-utils", "dbus-x11", "curl", "ca-certificates"];
+      : [
+          "xorg",
+          "xfce4",
+          "xfce4-terminal",
+          "lightdm",
+          "lightdm-gtk-greeter",
+          "mousepad",
+          "dbus-x11",
+          "xdotool",
+          "scrot",
+          "x11-utils",
+          "x11-xserver-utils",
+          "fonts-noto-cjk",
+          "curl",
+          "ca-certificates",
+        ];
     const users = headless
       ? ["  - default"]
       : [
           "  - default",
           "  - name: aib",
-          "    groups: [sudo, audio, video]",
+          "    gecos: Agent-in-Box desktop user",
+          "    groups: [sudo, audio, video, nopasswdlogin]",
           "    shell: /bin/bash",
           "    lock_passwd: true",
           "    sudo: ALL=(ALL) NOPASSWD:ALL",
         ];
+    const mirror = this.aptMirror();
+    const aptLines = mirror
+      ? [
+          "apt:",
+          "  primary:",
+          "    - arches: [default]",
+          `      uri: ${mirror}`,
+          "  security:",
+          "    - arches: [default]",
+          `      uri: ${mirror}`,
+        ]
+      : [];
     return [
       "#cloud-config",
       `hostname: ${hostname}`,
       "manage_etc_hosts: true",
       "ssh_pwauth: false",
       "package_update: true",
+      ...aptLines,
       "packages:",
       ...packages.map((name) => `  - ${name}`),
       "users:",
@@ -420,32 +513,50 @@ export class ProvisioningService implements OnModuleInit, OnModuleDestroy {
     ].join("\n");
   }
 
-  private buildProvisionScript(base: string, profile: string = DESKTOP_PROFILE): string {
+  private aptMirror(): string | null {
+    // Keep the guest's default system apt sources unless explicitly overridden.
+    const raw = process.env.AGENT_IN_BOX_APT_MIRROR?.trim();
+    if (!raw || raw === "default" || raw === "official") return null;
+    const value = raw.endsWith("/") ? raw : `${raw}/`;
+    if (!/^https?:\/\/[A-Za-z0-9._~:/?[\]@!$&'()*+,;=%-]+$/.test(value)) return null;
+    return value;
+  }
+
+  private buildProvisionScript(
+    base: string,
+    profile: string = DESKTOP_PROFILE,
+    attempt = "initial",
+  ): string {
     const asset = (name: string): string => {
       const item = this.assets.get(name);
       if (!item) throw new Error(`missing guest runtime asset ${name}`);
       return `${base}assets/${encodeURIComponent(name)} ${item.sha256}`;
     };
     const headless = profile === SERVER_PROFILE;
-    // LightDM autologin and the X11 wait loop only apply to a desktop guest: a
-    // server guest has no display manager and no X socket to wait for. The
-    // optional CUA extension is installed in both editions because it also
-    // provides the task completion and human verification tools.
-    const lightdmSetup = headless
+    const safeAttempt = attempt.replace(/[^A-Za-z0-9T:.Z-]/g, "") || "initial";
+    // Display manager, session and X11 wait steps only exist in desktop user-data.
+    const desktopPrepare = headless
       ? ""
-      : `mkdir -p /etc/lightdm/lightdm.conf.d
+      : `STEP='配置图形桌面环境'
+mkdir -p /etc/lightdm/lightdm.conf.d
 cat >/etc/lightdm/lightdm.conf.d/50-aib-autologin.conf <<'LIGHTDM'
 [Seat:*]
 autologin-user=aib
 autologin-user-timeout=0
+user-session=xfce
+greeter-hide-users=true
 LIGHTDM
 chmod 0644 /etc/lightdm/lightdm.conf.d/50-aib-autologin.conf
+printf 'xset s off\\nxset -dpms\\n' > /home/aib/.xsessionrc
+chown aib:aib /home/aib/.xsessionrc
+systemctl set-default graphical.target
+systemctl enable lightdm
 `;
     const desktopSession = headless
       ? ""
-      : `systemctl start lightdm || true
+      : `systemctl restart lightdm || systemctl start lightdm || true
 for _ in $(seq 1 60); do
-  test -S /tmp/.X11-unix/X0 && break
+  if test -S /tmp/.X11-unix/X0 && test -s /home/aib/.Xauthority; then break; fi
   sleep 2
 done
 `;
@@ -453,21 +564,43 @@ done
 set -Eeuo pipefail
 BASE='${base}'
 PROFILE='${profile}'
+ATTEMPT='${safeAttempt}'
+STEP='初始化环境准备'
 fail() {
   local code=$?
-  curl -fsS -X POST "\${BASE}fail?message=$(printf '%s' 'guest provisioning failed' | sed 's/ /%20/g')" || true
+  local line=\${1:-unknown}
+  trap - ERR
+  set +e +o pipefail
+  local log_tail=""
+  if [[ -r /var/log/cloud-init-output.log ]]; then
+    log_tail=$(tail -n 40 /var/log/cloud-init-output.log 2>/dev/null | tail -n 25)
+  fi
+  local detail="\${STEP} 失败（退出码 \${code}，脚本行 \${line}）"
+  if [[ -n "\${log_tail}" ]]; then
+    detail="\${detail}；最近日志：\${log_tail}"
+  fi
+  local svc_log
+  svc_log=$(journalctl -u agent-in-box-worker.service -u agent-in-box-guest-agent.service --no-pager -n 15 2>/dev/null | tail -n 15)
+  if [[ -n "\${svc_log}" ]]; then
+    detail="\${detail}；服务日志：\${svc_log}"
+  fi
+  local clean
+  clean=$(printf '%s' "\${detail}" | tr '\\r\\n' '  ' | sed -E 's#(/v1/[^/]+/)[^/]+/#\\1[redacted]/#g; s/(Bearer[[:space:]]+)[^[:space:]]+/\\1[redacted]/g' | head -c 1600)
+  curl -fsS --max-time 15 -X POST -H "x-aib-attempt: \${ATTEMPT}" --data-urlencode "message=\${clean}" "\${BASE}fail" >/dev/null 2>&1 || true
   exit "\${code}"
 }
-trap fail ERR
+trap 'fail "\${LINENO}"' ERR
 
 mkdir -p /opt/agent-in-box/provision /etc/agent-in-box /run/agent-in-box
 chmod 0700 /run/agent-in-box
-${lightdmSetup}fetch() {
+fetch() {
   local name=$1 url=$2 expected=$3 dest=$4
-  curl -fsSL "\${url%% *}" -o "\${dest}"
+  curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 "\${url%% *}" -o "\${dest}"
   echo "\${expected}  \${dest}" | sha256sum -c -
 }
 
+${desktopPrepare}
+STEP='下载并校验初始化组件'
 read -r GUEST_URL GUEST_SHA <<<'${asset("guest-agent")}'
 fetch guest-agent "\${GUEST_URL}" "\${GUEST_SHA}" /usr/local/bin/agent-in-box-guest-agent
 chmod 0755 /usr/local/bin/agent-in-box-guest-agent
@@ -489,13 +622,15 @@ fetch cua "\${CUA_URL}" "\${CUA_SHA}" /opt/agent-in-box/provision/cua-extension.
 read -r AGENT_UNIT_URL AGENT_UNIT_SHA <<<'${asset("agent-in-box-guest-agent.service")}'
 fetch agent-unit "\${AGENT_UNIT_URL}" "\${AGENT_UNIT_SHA}" /opt/agent-in-box/provision/agent-in-box-guest-agent.service
 
-curl -fsSL "\${BASE}tokens/guest-agent.token" -o /etc/agent-in-box/guest-agent.token
+STEP='写入 Guest 访问凭据'
+curl -fsSL --retry 3 --retry-delay 2 "\${BASE}tokens/guest-agent.token" -o /etc/agent-in-box/guest-agent.token
 chmod 0600 /etc/agent-in-box/guest-agent.token
 cp /opt/agent-in-box/provision/agent-in-box-guest-agent.service /etc/systemd/system/agent-in-box-guest-agent.service
 
-curl -fsSL "\${BASE}tokens/worker-rpc.token" -o /run/agent-in-box/rpc-token
+curl -fsSL --retry 3 --retry-delay 2 "\${BASE}tokens/worker-rpc.token" -o /run/agent-in-box/rpc-token
 chmod 0600 /run/agent-in-box/rpc-token
 
+STEP='安装 Worker Runtime、Node 与 Pi 引擎'
 bash /opt/agent-in-box/provision/install.sh \\
   --node-archive /opt/agent-in-box/provision/node-linux-x64.tar.xz \\
   --node-sha256 "\${NODE_SHA}" \\
@@ -507,9 +642,12 @@ bash /opt/agent-in-box/provision/install.sh \\
   --rpc-token-file /run/agent-in-box/rpc-token \\
   --cua-extension /opt/agent-in-box/provision/cua-extension.js
 
+STEP='启动并检查 Agent 服务'
 systemctl daemon-reload
-systemctl enable --now agent-in-box-worker.service
-${desktopSession}systemctl enable --now agent-in-box-guest-agent.service
+systemctl enable agent-in-box-worker.service
+systemctl restart agent-in-box-worker.service
+${desktopSession}systemctl enable agent-in-box-guest-agent.service
+systemctl restart agent-in-box-guest-agent.service
 for _ in $(seq 1 30); do
   systemctl is-active --quiet agent-in-box-worker.service && \\
     systemctl is-active --quiet agent-in-box-guest-agent.service && break
@@ -517,7 +655,8 @@ for _ in $(seq 1 30); do
 done
 systemctl is-active --quiet agent-in-box-worker.service
 systemctl is-active --quiet agent-in-box-guest-agent.service
-curl -fsS -X POST "\${BASE}ready" >/dev/null
+STEP='上报初始化完成状态'
+curl -fsS --max-time 20 --retry 3 --retry-delay 2 -X POST -H "x-aib-attempt: \${ATTEMPT}" "\${BASE}ready" >/dev/null
 `;
   }
 

@@ -36,7 +36,12 @@ import {
 } from "../resources/resource-policy";
 import { directoryStats } from "../storage/fs-utils";
 import { ProvisioningService } from "../provisioning/provisioning.service";
-import { SupervisorClient } from "./supervisor.client";
+import {
+  ExecutionCheckError,
+  verifyVmExecutionCapability,
+  type ExecutionCheckDeps,
+} from "./execution-check";
+import { SupervisorClient, type SupervisorHostInspection } from "./supervisor.client";
 import { SshTargetRuntimeService } from "../ssh/ssh-target-runtime.service";
 
 const GIB = 1024 * 1024 * 1024;
@@ -52,6 +57,14 @@ function provisioningProfileFor(edition: VmEdition): string {
 
 async function writeToken(file: string): Promise<void> {
   await writeFile(file, randomBytes(32).toString("base64url"), { mode: 0o600, flag: "wx" });
+}
+
+/** Creates a token file only when absent, preserving tokens an in-guest process already holds. */
+async function ensureToken(file: string): Promise<void> {
+  await writeToken(file).catch(async (error: unknown) => {
+    if ((error as NodeJS.ErrnoException)?.code === "EEXIST") return;
+    throw error;
+  });
 }
 const ACTIVE_TASK_STATUSES = [
   "created",
@@ -70,12 +83,15 @@ export const VM_SERVICE_OPTIONS = Symbol("AGENT_IN_BOX_VM_SERVICE_OPTIONS");
 export interface VmServiceOptions {
   guestFetchImpl?: typeof fetch;
   guestTimeoutMs?: number;
+  executionCheck?: ExecutionCheckDeps;
 }
 
 @Injectable()
 export class VmService {
   private readonly guestFetch: typeof fetch;
   private readonly guestTimeoutMs: number;
+  private readonly executionCheckDeps: ExecutionCheckDeps | undefined;
+  private readonly provisioningRetries = new Map<string, Promise<VmInstanceView>>();
   private readonly logger = new Logger(VmService.name);
   /**
    * A single in-flight supervisor list call. Opening one QMP connection per VM
@@ -97,6 +113,7 @@ export class VmService {
   ) {
     this.guestFetch = options.guestFetchImpl ?? fetch;
     this.guestTimeoutMs = options.guestTimeoutMs ?? 1000;
+    this.executionCheckDeps = options.executionCheck;
   }
 
   async list(): Promise<VmListResponse> {
@@ -108,18 +125,18 @@ export class VmService {
     // Assign ordering before the supervisor list call; a start/stop issued
     // while this request is in flight receives a higher revision.
     const revisions = new Map(rows.map((row) => [row.id, this.nextRevision(row.id)]));
-    const qemuRows = rows.filter((row) => row.target_kind !== "ssh");
     let states = new Map<string, SupervisorVmState>();
     let availability: SupervisorAvailability = { available: true, message: null };
-    if (qemuRows.length > 0) {
-      try {
-        states = new Map((await this.supervisorStates()).map((state) => [state.id, state]));
-      } catch (error) {
-        availability = {
-          available: false,
-          message: error instanceof Error ? error.message : String(error),
-        };
-      }
+    // Probe Supervisor even on a brand-new install with zero local VMs. Skipping
+    // the probe for an empty table made bootstrap and the VM banner believe a
+    // missing QEMU/Supervisor runtime was healthy and download an image first.
+    try {
+      states = new Map((await this.supervisorStates()).map((state) => [state.id, state]));
+    } catch (error) {
+      availability = {
+        available: false,
+        message: error instanceof Error ? error.message : String(error),
+      };
     }
 
     const runtimes = new Map<string, SupervisorVmState | null>();
@@ -173,6 +190,58 @@ export class VmService {
       rows.map((row) => this.view(row.id, runtimes.get(row.id) ?? null, report)),
     );
     return { items, supervisor: availability };
+  }
+
+  /** Explicitly probes the Supervisor so callers never mistake an empty list for availability. */
+  async supervisorAvailability(): Promise<SupervisorAvailability> {
+    try {
+      await this.supervisorStates();
+      return { available: true, message: null };
+    } catch (error) {
+      return {
+        available: false,
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  /** Reads Go Supervisor's real WHPX/KVM and QEMU binary/accelerator checks when available. */
+  async supervisorHostInspection(): Promise<SupervisorHostInspection | null> {
+    if (typeof this.supervisor.hostInspection !== "function") return null;
+    return this.supervisor.hostInspection().catch(() => null);
+  }
+
+  provisioningAvailability(profile: string): { available: boolean; message: string | null } {
+    if (!this.provisioning) {
+      return { available: false, message: "Guest 初始化服务未配置" };
+    }
+    const available = this.provisioning.availableFor(profile);
+    return {
+      available,
+      message: available ? null : this.provisioning.unavailableMessage(),
+    };
+  }
+
+  async verifyExecution(
+    id: string,
+  ): Promise<{ ok: true; protocolVersion: string; engineVersion: string }> {
+    const view = await this.get(id);
+    try {
+      const result = await verifyVmExecutionCapability(view, this.executionCheckDeps);
+      return {
+        ok: true,
+        protocolVersion: result.protocolVersion,
+        engineVersion: result.engineVersion,
+      };
+    } catch (error) {
+      if (error instanceof ExecutionCheckError) {
+        throw new PersistenceError(error.retryable ? "unavailable" : "conflict", error.message, {
+          verificationCode: error.code,
+          retryable: error.retryable,
+        });
+      }
+      throw error;
+    }
   }
 
   async create(input: VmCreateRequest): Promise<VmInstanceView> {
@@ -244,8 +313,8 @@ export class VmService {
       throw new PersistenceError(
         "validation_failed",
         edition === "server"
-          ? `未找到服务器版镜像 ${SERVER_PROVISIONING_PROFILE}；请先导入`
-          : `未找到桌面版镜像 ${DESKTOP_PROVISIONING_PROFILE}；请先导入`,
+          ? "所选镜像不支持服务器版（无桌面）自动初始化；请在「镜像」标签页下载服务器版 Ubuntu 镜像，或改用桌面版创建"
+          : "所选镜像不适用于桌面版自动初始化；请切换为服务器版创建，或在「镜像」标签页选择桌面版镜像",
       );
     }
     const autoProvision =
@@ -255,8 +324,7 @@ export class VmService {
       if (!profile || !this.provisioning?.availableFor(profile)) {
         throw new PersistenceError(
           "unavailable",
-          this.provisioning?.unavailableMessage() ??
-            "Cloud-init provisioning 不可用；请先打包 Guest Runtime 资产",
+          `自动初始化组件尚未准备好（${expectedProfile}）：${this.provisioning?.unavailableMessage() ?? "请先打包 Guest Runtime 资产"}`,
         );
       }
       await mkdir(storageRoot, { recursive: true, mode: 0o700 });
@@ -303,8 +371,8 @@ export class VmService {
         provisioning_state: provisioningUrl ? "waiting" : "none",
         provisioning_message: provisioningUrl
           ? edition === "server"
-            ? "VM 已创建；首次启动时由 cloud-init 安装 Guest Agent 与 Worker（无桌面）"
-            : "VM 已创建；首次启动时由 cloud-init 安装桌面与 Worker"
+            ? "VM 已创建；首次启动时会自动安装运行环境与 Agent（无桌面）"
+            : "VM 已创建；首次启动时会自动安装桌面运行环境、Guest Agent 与 Worker"
           : null,
         provisioning_started_at: null,
       })
@@ -339,7 +407,77 @@ export class VmService {
       await this.sshTargets.start(id);
       return this.view(id, null, await this.resourceReport());
     }
+    // A failed cloud-init instance never re-runs user-data on a plain power-on
+    // because NoCloud caches its instance-id. Route "start" on a failed guest
+    // through retryProvisioning so the retry button actually recovers it.
+    if (vm.provisioning.state === "failed") {
+      return this.retryProvisioning(id);
+    }
     return this.action(id, () => this.supervisor.start(id));
+  }
+
+  /**
+   * Re-runs automatic guest initialization on the SAME VM without creating a
+   * duplicate record: resets provisioning state (which rotates NoCloud
+   * instance-id via provisioning_started_at), keeps existing tokens, reboots
+   * and starts the guest from scratch. Concurrent calls are coalesced.
+   */
+  async retryProvisioning(id: string): Promise<VmInstanceView> {
+    const inFlight = this.provisioningRetries.get(id);
+    if (inFlight) return inFlight;
+    const promise = this.performRetryProvisioning(id).finally(() => {
+      if (this.provisioningRetries.get(id) === promise) this.provisioningRetries.delete(id);
+    });
+    this.provisioningRetries.set(id, promise);
+    return promise;
+  }
+
+  private async performRetryProvisioning(id: string): Promise<VmInstanceView> {
+    const vm = await this.requireVm(id);
+    if (vm.targetKind === "ssh" || vm.osFamily !== "linux") {
+      throw new PersistenceError("validation_failed", "仅本地 Linux VM 支持自动初始化重试");
+    }
+    const profile = provisioningProfileFor(vm.edition ?? "desktop");
+    if (vm.provisioning.state === "none") {
+      throw new PersistenceError(
+        "validation_failed",
+        "该 VM 未启用自动初始化，无法重试；请确认使用带自动初始化配置的镜像创建",
+      );
+    }
+    if (!this.provisioning || !this.provisioning.availableFor(profile)) {
+      throw new PersistenceError(
+        "unavailable",
+        `自动初始化组件尚未准备好（${profile}）：${this.provisioning?.unavailableMessage() ?? "初始化服务不可用"}`,
+      );
+    }
+
+    await mkdir(vm.storageRoot, { recursive: true, mode: 0o700 });
+    await Promise.all([
+      ensureToken(path.join(vm.storageRoot, "guest-agent.token")),
+      ensureToken(path.join(vm.storageRoot, "worker-rpc.token")),
+    ]);
+    // Re-validate provisioning URL generation before rebooting so a missing
+    // context fails before changing the running guest.
+    this.provisioning.contextFor(id, profile);
+    await this.provisioning.markStarting(id);
+    await this.db
+      .updateTable("vm_instances")
+      .set({
+        provisioning_message:
+          vm.edition === "server"
+            ? "正在重新初始化系统与 Agent（无桌面）…"
+            : "正在重新初始化桌面、Guest Agent 与 Worker…",
+        guest_health: "starting",
+      })
+      .where("id", "=", id)
+      .execute();
+
+    const current = await this.supervisor.get(id).catch(() => null);
+    if (current && current.powerState !== "stopped") {
+      await this.action(id, () => this.supervisor.stop(id, "force"));
+    }
+    await this.action(id, () => this.supervisor.start(id));
+    return this.get(id);
   }
 
   async stop(id: string, mode: "graceful" | "force" = "graceful"): Promise<VmInstanceView> {

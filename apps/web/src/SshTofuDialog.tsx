@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, ShieldAlert } from "lucide-react";
+import { AlertTriangle, Copy, ShieldAlert } from "lucide-react";
 import type { SshHostKeyChallengeDetails, SshHostKeyMismatchDetails } from "@agent-in-box/protocol";
 import { api } from "./api";
 import { apiErrorMessage } from "./errorMessage";
@@ -40,6 +40,18 @@ export function extractSshHostKeyDetails(
   return null;
 }
 
+async function copyText(value: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch {
+    // clipboard permission denied -> show manual hint
+  }
+  return false;
+}
+
 export function SshTofuDialog({
   challenge,
   busy = false,
@@ -54,11 +66,13 @@ export function SshTofuDialog({
   onCancel(): void;
 }): React.JSX.Element | null {
   const open = challenge !== null;
+  const [copiedFor, setCopiedFor] = useState<string | null>(null);
   const requestCancel = useCallback((): void => {
     if (!busy) onCancel();
   }, [busy, onCancel]);
   const panelRef = useModalFocus<HTMLDivElement>(open, requestCancel);
   if (!challenge) return null;
+  const copied = copiedFor === challenge.challengeId;
 
   return (
     <div
@@ -88,7 +102,7 @@ export function SshTofuDialog({
             <div>
               <strong>首次信任（TOFU）存在中间人风险</strong>
               <p>
-                确认后，控制平面会固定此指纹并自动重试刚才的连接。请先通过可信渠道（如云服务控制台、带外管理或运维同事）核对指纹；若指纹不符，绝不信任，可能是中间人攻击。
+                确认后，控制平面会固定此指纹并自动继续刚才的操作。请先通过可信渠道（如云服务控制台、带外管理或运维同事）核对指纹；若指纹不符，绝不信任，可能是中间人攻击。
               </p>
             </div>
           </div>
@@ -107,6 +121,23 @@ export function SshTofuDialog({
             <code className="ssh-fingerprint" data-testid="ssh-tofu-fingerprint">
               {challenge.fingerprint}
             </code>
+          </div>
+          <div className="flex wrap" style={{ alignItems: "center", gap: 8 }}>
+            <button
+              type="button"
+              className="btn ghost sm"
+              onClick={() => {
+                void copyText(challenge.fingerprint).then((ok) => {
+                  if (ok) setCopiedFor(challenge.challengeId);
+                });
+              }}
+            >
+              <Copy aria-hidden="true" />
+              {copied ? "已复制指纹" : "复制指纹"}
+            </button>
+            <span className="muted xs">
+              也可在云厂商控制台查看 SSH 主机密钥指纹（ED25519 / ECDSA / RSA 对应算法）
+            </span>
           </div>
           {error ? (
             <div className="notice" role="alert">
@@ -141,8 +172,10 @@ export function SshHostKeyMismatchDialog({
   onClose(): void;
 }): React.JSX.Element | null {
   const open = mismatch !== null;
+  const [copiedFor, setCopiedFor] = useState<string | null>(null);
   const panelRef = useModalFocus<HTMLDivElement>(open, onClose);
   if (!mismatch) return null;
+  const copied = copiedFor === mismatch.fingerprint;
 
   return (
     <div
@@ -187,6 +220,20 @@ export function SshHostKeyMismatchDialog({
             <span className="field-label">当前服务端指纹（实际返回）</span>
             <code className="ssh-fingerprint">{mismatch.fingerprint}</code>
           </div>
+          <div>
+            <button
+              type="button"
+              className="btn ghost sm"
+              onClick={() => {
+                void copyText(mismatch.fingerprint).then((ok) => {
+                  if (ok) setCopiedFor(mismatch.fingerprint);
+                });
+              }}
+            >
+              <Copy aria-hidden="true" />
+              {copied ? "已复制实际指纹" : "复制当前实际指纹（用于带外核对）"}
+            </button>
+          </div>
           <p className="muted small">
             处理方式：先带外核实主机身份与密钥变更；确认无误后，前往「设置 → SSH 远程主机 →
             已信任主机指纹」删除该主机的旧记录，再重新发起连接以重新确认指纹。
@@ -205,11 +252,14 @@ export function SshHostKeyMismatchDialog({
 interface ProtectedHandlers<T> {
   onSuccess?: (value: T) => void | Promise<void>;
   onError?: (message: string, cause: unknown) => void;
+  /** Called only when the user explicitly cancels a TOFU prompt (not on mismatch/error). */
+  onCancel?: () => void;
 }
 
 interface ProtectedCallbacks {
-  onUntrusted(details: SshHostKeyChallengeDetails, retry: () => Promise<void>): void;
-  onMismatch(details: SshHostKeyMismatchDetails): void;
+  waitForUntrusted(details: SshHostKeyChallengeDetails): Promise<boolean>;
+  showMismatch(details: SshHostKeyMismatchDetails): Promise<void>;
+  onDismiss(): void;
 }
 
 async function executeProtected<T>(
@@ -217,24 +267,32 @@ async function executeProtected<T>(
   handlers: ProtectedHandlers<T>,
   callbacks: ProtectedCallbacks,
 ): Promise<T | undefined> {
-  try {
-    const value = await action();
-    await handlers.onSuccess?.(value);
-    return value;
-  } catch (cause) {
-    const details = extractSshHostKeyDetails(cause);
-    if (details?.reason === "ssh_host_key_untrusted") {
-      callbacks.onUntrusted(details, () =>
-        executeProtected(action, handlers, callbacks).then(() => undefined),
-      );
+  for (;;) {
+    try {
+      const value = await action();
+      await handlers.onSuccess?.(value);
+      return value;
+    } catch (cause) {
+      const details = extractSshHostKeyDetails(cause);
+      if (details?.reason === "ssh_host_key_untrusted") {
+        // Stay pending (caller's busy state stays true) until the user explicitly
+        // confirms or cancels the fingerprint prompt.
+        const confirmed = await callbacks.waitForUntrusted(details);
+        if (!confirmed) {
+          handlers.onCancel?.();
+          callbacks.onDismiss();
+          return undefined;
+        }
+        continue;
+      }
+      if (details?.reason === "ssh_host_key_mismatch") {
+        await callbacks.showMismatch(details);
+        callbacks.onDismiss();
+        return undefined;
+      }
+      handlers.onError?.(apiErrorMessage(cause), cause);
       return undefined;
     }
-    if (details?.reason === "ssh_host_key_mismatch") {
-      callbacks.onMismatch(details);
-      return undefined;
-    }
-    handlers.onError?.(apiErrorMessage(cause), cause);
-    return undefined;
   }
 }
 
@@ -243,6 +301,8 @@ async function executeProtected<T>(
  *  - ssh_host_key_untrusted opens SshTofuDialog; confirming pins the key via
  *    api.confirmSshHostKey, refreshes host state, then retries the exact action.
  *  - ssh_host_key_mismatch opens a warning-only dialog with no trust button.
+ *  - runProtected's returned Promise resolves ONLY when the whole flow finishes
+ *    (success value, or undefined on cancel/mismatch/error) — never early on prompt open.
  */
 export function useSshHostKeyTrust(options?: {
   onRefresh?: () => void | Promise<void>;
@@ -262,22 +322,50 @@ export function useSshHostKeyTrust(options?: {
   const [busy, setBusy] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
   const optionsRef = useRef(options);
-  const retryRef = useRef<(() => Promise<void>) | null>(null);
-  const [callbacks] = useState<ProtectedCallbacks>(() => ({
-    onUntrusted: (details, retry) => {
-      retryRef.current = retry;
-      setConfirmError(null);
-      setChallenge(details);
-    },
-    onMismatch: (details) => {
-      retryRef.current = null;
-      setMismatch(details);
-    },
-  }));
+  const untrustedResolverRef = useRef<((confirmed: boolean) => void) | null>(null);
+  const mismatchResolverRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     optionsRef.current = options;
   }, [options]);
+
+  const settlePendingRefs = useCallback((confirmed: boolean): void => {
+    const untrustedResolve = untrustedResolverRef.current;
+    untrustedResolverRef.current = null;
+    const mismatchResolve = mismatchResolverRef.current;
+    mismatchResolverRef.current = null;
+    untrustedResolve?.(confirmed);
+    mismatchResolve?.();
+  }, []);
+
+  // Unmount cleanup must settle pending promises without touching React state.
+  useEffect(() => {
+    return () => {
+      settlePendingRefs(false);
+    };
+  }, [settlePendingRefs]);
+
+  const [callbacks] = useState<ProtectedCallbacks>(() => ({
+    waitForUntrusted: (details) =>
+      new Promise<boolean>((resolve) => {
+        // If an earlier prompt was still pending, supersede and settle it as cancelled.
+        untrustedResolverRef.current?.(false);
+        untrustedResolverRef.current = resolve;
+        setConfirmError(null);
+        setChallenge(details);
+      }),
+    showMismatch: (details) =>
+      new Promise<void>((resolve) => {
+        mismatchResolverRef.current?.();
+        mismatchResolverRef.current = resolve;
+        untrustedResolverRef.current?.(false);
+        untrustedResolverRef.current = null;
+        setMismatch(details);
+      }),
+    onDismiss: () => {
+      optionsRef.current?.onDismiss?.();
+    },
+  }));
 
   const runProtected = useCallback(
     async <T,>(
@@ -288,15 +376,19 @@ export function useSshHostKeyTrust(options?: {
   );
 
   const cancelChallenge = useCallback((): void => {
+    const resolve = untrustedResolverRef.current;
+    untrustedResolverRef.current = null;
     setChallenge(null);
     setConfirmError(null);
-    retryRef.current = null;
-    optionsRef.current?.onDismiss?.();
+    // Resolve first so awaiting runProtected resumes deterministically after state updates.
+    resolve?.(false);
   }, []);
 
   const closeMismatch = useCallback((): void => {
+    const resolve = mismatchResolverRef.current;
+    mismatchResolverRef.current = null;
     setMismatch(null);
-    optionsRef.current?.onDismiss?.();
+    resolve?.();
   }, []);
 
   const confirmTrust = useCallback(async (): Promise<void> => {
@@ -307,12 +399,14 @@ export function useSshHostKeyTrust(options?: {
     try {
       await api.confirmSshHostKey(current.challengeId);
     } catch (cause) {
-      setConfirmError(apiErrorMessage(cause, "确认指纹失败，请检查网络后重试"));
+      setConfirmError(
+        `${apiErrorMessage(cause, "确认指纹失败，请检查网络后重试")}（若提示确认请求已过期，请点「取消」后重新发起操作获取新指纹）`,
+      );
       setBusy(false);
       return;
     }
-    const retry = retryRef.current;
-    retryRef.current = null;
+    const resolve = untrustedResolverRef.current;
+    untrustedResolverRef.current = null;
     setChallenge(null);
     setConfirmError(null);
     setBusy(false);
@@ -321,15 +415,16 @@ export function useSshHostKeyTrust(options?: {
     } catch {
       // A refresh failure should not block retrying the confirmed action.
     }
-    if (retry) await retry();
+    resolve?.(true);
   }, [busy, challenge]);
 
   const clear = useCallback((): void => {
-    retryRef.current = null;
+    settlePendingRefs(false);
     setChallenge(null);
     setMismatch(null);
     setConfirmError(null);
-  }, []);
+    setBusy(false);
+  }, [settlePendingRefs]);
 
   return {
     runProtected,

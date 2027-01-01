@@ -1,4 +1,14 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post } from "@nestjs/common";
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Param,
+  Patch,
+  Post,
+} from "@nestjs/common";
 import type {
   CreateVmSnapshotRequest,
   RestoreVmSnapshotRequest,
@@ -37,6 +47,19 @@ export class VmController {
   @Post(":id/start")
   start(@Param("id") id: string): Promise<VmInstanceView> {
     return this.vms.start(id);
+  }
+
+  @Post(":id/provisioning/retry")
+  retryProvisioning(@Param("id") id: string): Promise<VmInstanceView> {
+    return this.vms.retryProvisioning(id);
+  }
+
+  @Post(":id/verify-execution")
+  @HttpCode(HttpStatus.OK)
+  verifyExecution(
+    @Param("id") id: string,
+  ): Promise<{ ok: true; protocolVersion: string; engineVersion: string }> {
+    return this.vms.verifyExecution(id);
   }
 
   @Post(":id/stop")

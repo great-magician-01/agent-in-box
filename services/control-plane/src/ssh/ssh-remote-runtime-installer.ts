@@ -3,12 +3,14 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { Inject, Injectable, Logger, Optional } from "@nestjs/common";
 import { Client } from "ssh2";
-import type { SshProfileTestResult } from "@agent-in-box/protocol";
+import type { SshPrecheckCheck, SshProfileTestResult } from "@agent-in-box/protocol";
 import { PersistenceError } from "../persistence/errors";
 import { SshConnectionManager } from "./ssh-connection-manager";
 import {
+  openSftpSession,
   sftpChmod,
   sftpLstat,
+  sftpRealpath,
   sftpRename,
   sftpUnlink,
   sftpWriteFile,
@@ -106,6 +108,72 @@ function joinRemote(...parts: string[]): string {
   return path.posix.join(...parts);
 }
 
+const MIN_GLIBC_MINOR = 28; // Node 24 official linux-x64 builds require glibc >= 2.28.
+export const MIN_RUNTIME_FREE_BYTES = 384 * 1024 * 1024;
+
+export interface SshDirectoryCheckResult {
+  path: string;
+  exists: boolean;
+  created: boolean;
+  writable: boolean;
+  executable: boolean;
+  noexec: boolean;
+  availableBytes: number | null;
+  detail: string;
+}
+
+export interface SshDeploymentChecksResult {
+  checks: SshPrecheckCheck[];
+  ok: boolean;
+  failures: string[];
+  sftpOk: boolean;
+  forwardingOk: boolean;
+  localBundleReady: boolean;
+  workspacePath: string | null;
+}
+
+function withDeadline<T>(promise: Promise<T>, ms: number, timeoutMessage: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(timeoutMessage)), ms);
+    timer.unref?.();
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+/** Extract trailing glibc X.Y version from `getconf GNU_LIBC_VERSION` or `ldd --version` line. */
+export function parseGlibcVersion(libcRaw: string): { major: number; minor: number } | null {
+  const matches = Array.from(String(libcRaw ?? "").matchAll(/\b(\d+)\.(\d+)\b/g));
+  const last = matches.at(-1);
+  if (!last) return null;
+  const major = Number(last[1]);
+  const minor = Number(last[2]);
+  if (!Number.isInteger(major) || !Number.isInteger(minor) || major > 20) return null;
+  return { major, minor };
+}
+
+function assertNotVirtualPath(dirPath: string, label: string): void {
+  if (
+    !isSafePosixPath(dirPath, 400) ||
+    dirPath === "/proc" ||
+    dirPath.startsWith("/proc/") ||
+    dirPath === "/sys" ||
+    dirPath.startsWith("/sys/") ||
+    dirPath === "/dev" ||
+    dirPath.startsWith("/dev/")
+  ) {
+    throw new PersistenceError("validation_failed", `${label}不是安全的远端目录：${dirPath}`);
+  }
+}
+
 @Injectable()
 export class SshRemoteRuntimeInstaller {
   private readonly logger = new Logger(SshRemoteRuntimeInstaller.name);
@@ -148,22 +216,17 @@ export class SshRemoteRuntimeInstaller {
     const candidates: string[] = [];
     const explicit =
       this.options.bundlePath ?? process.env.AGENT_IN_BOX_REMOTE_WORKER_BUNDLE?.trim();
-    if (explicit) candidates.push(path.resolve(explicit));
-    candidates.push(
-      path.resolve(
-        process.cwd(),
-        "release",
-        "remote-worker-runtime",
-        "remote-worker-linux-x64.tar.gz",
-      ),
-    );
-    // Walk up from cwd (services/control-plane, apps/desktop, or repo root).
-    let dir = process.cwd();
-    for (let i = 0; i < 5; i += 1) {
-      candidates.push(
-        path.join(dir, "release", "remote-worker-runtime", "remote-worker-linux-x64.tar.gz"),
-      );
-      dir = path.dirname(dir);
+    if (explicit) {
+      // Never substitute an unrelated build for a configured runtime archive.
+      candidates.push(path.resolve(explicit));
+    } else {
+      let dir = process.cwd();
+      for (let i = 0; i < 5; i += 1) {
+        candidates.push(
+          path.join(dir, "release", "remote-worker-runtime", "remote-worker-linux-x64.tar.gz"),
+        );
+        dir = path.dirname(dir);
+      }
     }
     let chosen: string | null = null;
     let info: Awaited<ReturnType<typeof stat>> | null = null;
@@ -328,6 +391,13 @@ export class SshRemoteRuntimeInstaller {
           ? "检测到 musl libc（如 Alpine），首版自带 Node 仅支持 glibc 发行版/容器"
           : "无法确认远端使用 glibc（getconf/ldd 不可用或输出不含 glibc）",
       );
+    } else {
+      const ver = parseGlibcVersion(info.libcRaw);
+      if (ver && (ver.major < 2 || (ver.major === 2 && ver.minor < MIN_GLIBC_MINOR))) {
+        problems.push(
+          `远端 glibc 版本过低（${ver.major}.${ver.minor}，自带 Node 24 运行时要求 glibc ≥ 2.${MIN_GLIBC_MINOR}，如 Ubuntu 20.04+ / Debian 11+ / CentOS Stream 9+）`,
+        );
+      }
     }
     if (!info.tarPath) problems.push("远端缺少 tar 命令，无法解压运行时包");
     if (problems.length > 0) {
@@ -336,6 +406,341 @@ export class SshRemoteRuntimeInstaller {
         `远程主机不满足首版运行要求：${problems.join("；")}`,
       );
     }
+  }
+
+  async localBundleCheck(): Promise<{ ok: boolean; sizeBytes: number | null; detail: string }> {
+    if (this.options.skipBundleInstall) {
+      return {
+        ok: true,
+        sizeBytes: null,
+        detail: "测试模式使用预置运行时（已跳过本机安装包检查）",
+      };
+    }
+    try {
+      const bundle = await this.loadBundle();
+      return {
+        ok: true,
+        sizeBytes: bundle.sizeBytes,
+        detail: `安装包就绪（约 ${Math.round(bundle.sizeBytes / 1024 / 1024)} MB）`,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        sizeBytes: null,
+        detail: scrubSshError(error, [], 400),
+      };
+    }
+  }
+
+  async probeSftpOnClient(
+    client: Client,
+    timeoutMs = 10_000,
+  ): Promise<{ ok: boolean; detail: string }> {
+    let sftp: Awaited<ReturnType<typeof openSftpSession>> | null = null;
+    try {
+      sftp = await withDeadline(
+        openSftpSession(client),
+        timeoutMs,
+        "打开 SFTP 子系统超时（请检查远端 sshd_config 的 Subsystem sftp 配置）",
+      );
+      const sftpRef = sftp;
+      const cwd = await withDeadline(
+        sftpRealpath(sftpRef, "."),
+        timeoutMs,
+        "SFTP realpath 请求超时",
+      );
+      return { ok: true, detail: `SFTP 可用（当前目录 ${cwd}）` };
+    } catch (error) {
+      return {
+        ok: false,
+        detail: `SFTP 不可用（上传运行时与读写文件需要 SFTP）：${scrubSshError(error, [], 240)}`,
+      };
+    } finally {
+      try {
+        sftp?.end();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  /** Probe direct-tcpip (local forward) to loopback without disturbing running services. */
+  probeLocalForwardOnClient(
+    client: Client,
+    dstPort = 1,
+    timeoutMs = 10_000,
+  ): Promise<{ ok: boolean; detail: string }> {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (ok: boolean, detail: string): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve({ ok, detail });
+      };
+      const timer = setTimeout(
+        () => finish(false, "本地端口转发（direct-tcpip）探测超时"),
+        timeoutMs,
+      );
+      timer.unref?.();
+      try {
+        client.forwardOut("127.0.0.1", 0, "127.0.0.1", dstPort, (err, channel) => {
+          if (!err && channel) {
+            try {
+              channel.destroy();
+            } catch {
+              // ignore
+            }
+            finish(true, "本地端口转发（direct-tcpip）可用");
+            return;
+          }
+          const reason = (err as { reason?: unknown } | null | undefined)?.reason;
+          const code = (err as NodeJS.ErrnoException | null | undefined)?.code;
+          // reason 2 = CONNECT_FAILED (e.g. ECONNREFUSED on loopback port 1): the
+          // direct-tcpip channel itself opened, proving forwarding is permitted.
+          if (
+            reason === 2 ||
+            code === "ECONNREFUSED" ||
+            /connection refused/i.test(err?.message ?? "")
+          ) {
+            finish(true, "本地端口转发（direct-tcpip）可用");
+            return;
+          }
+          finish(
+            false,
+            `远端 sshd 禁止本地端口转发 direct-tcpip（Worker RPC 隧道必需）：${scrubSshError(err?.message ?? "拒绝打开通道", [], 200)}。请设置 sshd_config 的 AllowTcpForwarding yes（或 local）并允许 PermitOpen 127.0.0.1:*`,
+          );
+        });
+      } catch (error) {
+        finish(false, `本地端口转发探测失败：${scrubSshError(error, [], 200)}`);
+      }
+    });
+  }
+
+  /** Probe tcpip-forward (remote reverse forward) on an ephemeral loopback port and release it. */
+  probeRemoteForwardOnClient(
+    client: Client,
+    timeoutMs = 10_000,
+  ): Promise<{ ok: boolean; detail: string }> {
+    return new Promise((resolve) => {
+      let done = false;
+      let boundPort: number | null = null;
+      const cleanupForward = (): void => {
+        if (boundPort && boundPort > 0) {
+          try {
+            client.unforwardIn("127.0.0.1", boundPort, () => undefined);
+          } catch {
+            // ignore cleanup failures
+          }
+        }
+      };
+      const finish = (ok: boolean, detail: string): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        cleanupForward();
+        resolve({ ok, detail });
+      };
+      const timer = setTimeout(
+        () => finish(false, "反向端口转发（tcpip-forward）探测超时"),
+        timeoutMs,
+      );
+      timer.unref?.();
+      try {
+        client.forwardIn("127.0.0.1", 0, (err, port) => {
+          if (!err && typeof port === "number" && port > 0) {
+            boundPort = port;
+            finish(true, `反向端口转发可用（临时回环端口 ${port}）`);
+            return;
+          }
+          finish(
+            false,
+            `远端 sshd 禁止反向端口转发 tcpip-forward（远端 Worker 连接本机模型网关必需）：${scrubSshError(err?.message ?? "sshd 拒绝转发请求", [], 200)}。请设置 AllowTcpForwarding yes（或 remote）并确认 PermitListen 允许 127.0.0.1`,
+          );
+        });
+      } catch (error) {
+        finish(false, `反向端口转发探测失败：${scrubSshError(error, [], 200)}`);
+      }
+    });
+  }
+
+  /**
+   * Verify (and optionally create) a remote directory, testing actual write and
+   * direct exec capability (detects noexec mounts) plus free disk space.
+   */
+  async checkDirectoryOnClient(
+    client: Client,
+    dirPath: string,
+    options: { create?: boolean; label?: string; timeoutMs?: number } = {},
+  ): Promise<SshDirectoryCheckResult> {
+    assertNotVirtualPath(dirPath, options.label ?? "目录");
+    const createFlag = options.create !== false ? "1" : "0";
+    const script = [
+      `d=${posixQuote(dirPath)}`,
+      'created=0; writable=0; execok=0; avail=0; err=""',
+      'if [ ! -e "$d" ]; then ' +
+        `if [ "${createFlag}" = "1" ]; then if mkdir -p -- "$d" 2>/dev/null; then created=1; else err="无法创建目录（权限不足）"; fi; else err="目录不存在"; fi; ` +
+        "fi",
+      'if [ -z "$err" ] && [ ! -d "$d" ]; then err="路径已存在但不是目录"; fi',
+      'if [ -z "$err" ]; then if [ -w "$d" ]; then writable=1; else err="目录不可写"; fi; fi',
+      'if [ -z "$err" ]; then t="$d/.aib-exec-probe-$$"; if (umask 077; printf "#!/bin/sh\\nexit 0\\n" > "$t") 2>/dev/null; then chmod 755 "$t" 2>/dev/null || true; if "$t" >/dev/null 2>&1; then execok=1; fi; rm -f -- "$t" 2>/dev/null || true; else writable=0; err="目录写入探测失败"; fi; fi',
+      'k="$(df -P -k "$d" 2>/dev/null | awk \'NR==2 {print $4}\' 2>/dev/null || true)"; case "$k" in (*[!0-9]*|"") avail=0 ;; (*) avail=$((k * 1024)) ;; esac',
+      'printf "__AIB_WS_CREATED__=%s\\n__AIB_WS_WRITABLE__=%s\\n__AIB_WS_EXEC__=%s\\n__AIB_WS_AVAIL__=%s\\n__AIB_WS_ERR__=%s\\n" "$created" "$writable" "$execok" "$avail" "$err"',
+    ].join("; ");
+    const res = await execOnClient(client, script, {
+      timeoutMs: options.timeoutMs ?? 20_000,
+      maxOutputBytes: 16 * 1024,
+    });
+    const fields: Record<string, string> = {};
+    for (const line of res.stdout.split(/\r?\n/)) {
+      const m = /^__AIB_WS_([A-Z_]+)__=(.*)$/.exec(line);
+      if (m) fields[m[1]!] = m[2]!;
+    }
+    const errText = (fields.ERR ?? "").trim();
+    const writable = fields.WRITABLE === "1";
+    const executable = fields.EXEC === "1";
+    const exists =
+      writable ||
+      errText === "目录不可写" ||
+      errText === "路径已存在但不是目录" ||
+      (res.code === 0 && !errText);
+    const noexec = writable && !executable;
+    let detail = errText;
+    if (!detail && noexec) detail = "目录所在文件系统禁止直接执行程序（noexec）";
+    if (!detail) {
+      detail = `可读写且可执行${fields.CREATED === "1" ? "（已自动创建）" : ""}`;
+    }
+    return {
+      path: dirPath,
+      exists,
+      created: fields.CREATED === "1",
+      writable,
+      executable,
+      noexec,
+      availableBytes: Number(fields.AVAIL ?? "0") > 0 ? Number(fields.AVAIL) : null,
+      detail,
+    };
+  }
+
+  /** Full pre-connect / test-connection capability check set. */
+  async runDeploymentChecks(
+    client: Client,
+    info: SshPreflightInfo,
+    options: {
+      stateRoot?: string | null;
+      workspacePath?: string | null;
+      createWorkspace?: boolean;
+      checkLocalBundle?: boolean;
+      localForwardTestPort?: number;
+    } = {},
+  ): Promise<SshDeploymentChecksResult> {
+    const workspacePath = options.workspacePath?.trim() || info.homeDir;
+    const stateRoot = options.stateRoot?.trim() || joinRemote(info.homeDir, ".agent-in-box");
+    const forwardProbePort =
+      options.localForwardTestPort &&
+      Number.isInteger(options.localForwardTestPort) &&
+      options.localForwardTestPort > 0 &&
+      options.localForwardTestPort <= 65535
+        ? options.localForwardTestPort
+        : 1;
+
+    let platformOk = true;
+    let platformDetail = `${info.unameS}/${info.unameM} · ${info.libcRaw || info.libc}`;
+    try {
+      this.assertSupported(info);
+    } catch (error) {
+      platformOk = false;
+      platformDetail = error instanceof Error ? error.message : String(error);
+    }
+
+    const [bundle, sftp, localFwd, remoteFwd, wsCheck, rtCheck] = await Promise.all([
+      options.checkLocalBundle === false
+        ? Promise.resolve({ ok: true, sizeBytes: null, detail: "未检查" })
+        : this.localBundleCheck(),
+      this.probeSftpOnClient(client),
+      this.probeLocalForwardOnClient(client, forwardProbePort),
+      this.probeRemoteForwardOnClient(client),
+      this.checkDirectoryOnClient(client, workspacePath, {
+        create: options.createWorkspace !== false,
+        label: "工作目录",
+      })
+        .then((r) => ({ ok: r.writable && !r.noexec, result: r }))
+        .catch((error: unknown) => ({
+          ok: false,
+          result: null,
+          error: scrubSshError(error, [], 240),
+        })),
+      this.checkDirectoryOnClient(client, stateRoot, { create: true, label: "运行时根目录" })
+        .then((r) => {
+          const spaceOk = r.availableBytes === null || r.availableBytes >= MIN_RUNTIME_FREE_BYTES;
+          return {
+            ok: r.writable && !r.noexec && spaceOk,
+            result: r,
+            spaceOk,
+          };
+        })
+        .catch((error: unknown) => ({
+          ok: false,
+          result: null,
+          spaceOk: false,
+          error: scrubSshError(error, [], 240),
+        })),
+    ]);
+
+    const wsDetail = wsCheck.result
+      ? wsCheck.result.writable && !wsCheck.result.noexec
+        ? `工作目录可用：${workspacePath}${wsCheck.result.created ? "（已创建）" : ""}`
+        : `工作目录不可用（${workspacePath}）：${wsCheck.result.detail}${wsCheck.result.noexec ? "，请更换非 noexec 分区目录" : ""}`
+      : `工作目录检查失败（${workspacePath}）：${"error" in wsCheck ? wsCheck.error : "未知错误"}`;
+
+    let rtDetail: string;
+    if (!rtCheck.result) {
+      rtDetail = `运行时目录检查失败（${stateRoot}）：${"error" in rtCheck ? rtCheck.error : "未知错误"}`;
+    } else if (!rtCheck.result.writable) {
+      rtDetail = `运行时目录不可写（${stateRoot}）：${rtCheck.result.detail}`;
+    } else if (rtCheck.result.noexec) {
+      rtDetail = `运行时目录位于 noexec 分区（${stateRoot}），自带 Node 无法执行；请在目标设置中将 remoteRuntimeRoot 改到可执行分区（如 /home/<user>/.agent-in-box）`;
+    } else if (!rtCheck.spaceOk) {
+      rtDetail = `运行时目录所在磁盘可用空间不足（${stateRoot} 仅剩约 ${Math.round((rtCheck.result.availableBytes ?? 0) / 1024 / 1024)} MB，至少需要 384 MB）`;
+    } else {
+      rtDetail = `运行时目录可写且可执行（${stateRoot}）`;
+    }
+
+    const checks: SshPrecheckCheck[] = [
+      { id: "platform", label: "系统平台兼容", ok: platformOk, detail: platformDetail },
+      {
+        id: "local_bundle",
+        label: "本机运行时安装包",
+        ok: bundle.ok,
+        detail: bundle.detail,
+      },
+      { id: "sftp", label: "SFTP 文件传输", ok: sftp.ok, detail: sftp.detail },
+      {
+        id: "tcp_forward_local",
+        label: "本地端口转发",
+        ok: localFwd.ok,
+        detail: localFwd.detail,
+      },
+      {
+        id: "tcp_forward_remote",
+        label: "反向端口转发",
+        ok: remoteFwd.ok,
+        detail: remoteFwd.detail,
+      },
+      { id: "workspace", label: "工作目录可用", ok: wsCheck.ok, detail: wsDetail },
+      { id: "runtime_root", label: "运行时目录与磁盘", ok: rtCheck.ok, detail: rtDetail },
+    ];
+    const failures = checks.filter((c) => !c.ok).map((c) => `${c.label}：${c.detail}`);
+    const forwardingOk = localFwd.ok && remoteFwd.ok;
+    return {
+      checks,
+      ok: failures.length === 0,
+      failures,
+      sftpOk: sftp.ok,
+      forwardingOk,
+      localBundleReady: bundle.ok,
+      workspacePath,
+    };
   }
 
   toTestResult(

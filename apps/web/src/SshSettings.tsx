@@ -1,4 +1,3 @@
-/* eslint-disable react-hooks/set-state-in-effect -- settings load from server snapshots */
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
@@ -8,14 +7,17 @@ import {
   PlugZap,
   Plus,
   Server,
+  Settings2,
   ShieldCheck,
   Terminal,
   Trash2,
 } from "lucide-react";
 import type {
   SshHostKeyView,
+  SshPrecheckCheck,
   SshProfileTestResult,
   SshProfileView,
+  SshTargetInfo,
   VmInstanceView,
 } from "@agent-in-box/protocol";
 import { api } from "./api";
@@ -24,6 +26,7 @@ import { executionTargetStatusLabel, formatDate } from "./format";
 import { useModalFocus } from "./useModalFocus";
 import { useMountedRef } from "./useMountedRef";
 import { ConfirmDialog, EmptyState, ErrorState, LoadingState, useToast } from "./ui";
+import { Select } from "./Select";
 import { SshProfileFormFields } from "./SshProfileFormFields";
 import {
   SSH_AUTH_LABELS,
@@ -37,6 +40,15 @@ import {
 } from "./sshProfileDraft";
 import { useSshHostKeyTrust } from "./SshTofuDialog";
 import { withoutKey } from "./vm-manager.policy";
+import { SshTargetSettingsDialog } from "./SshTargetSettingsDialog";
+import { SshPrecheckChecksList, SshPrepareStepsChecklist } from "./SshPrepareChecklist";
+import {
+  connectSshTargetWithProgress,
+  isSshFlowCancelled,
+  runSshConnectAndPrepare,
+  SshPrecheckFailedError,
+  type SshPrepareFlowStep,
+} from "./sshConnectFlow";
 
 const SshTerminalModal = lazy(() =>
   import("./SshTerminalModal").then((module) => ({ default: module.SshTerminalModal })),
@@ -92,6 +104,24 @@ export function SshSettings(): React.JSX.Element {
 
   const [terminalModal, setTerminalModal] = useState<OpenTerminalModal | null>(null);
 
+  const [targetInfosLive, setTargetInfosLive] = useState<Record<string, SshTargetInfo>>({});
+  const [prepareSteps, setPrepareSteps] = useState<Record<string, SshPrepareFlowStep[]>>({});
+  const [prepareChecks, setPrepareChecks] = useState<Record<string, SshPrecheckCheck[]>>({});
+  const [prepareProgress, setPrepareProgress] = useState<
+    Record<string, { message: string; percent: number }>
+  >({});
+  const [prepareProfileBusyId, setPrepareProfileBusyId] = useState<string | null>(null);
+  const [editorProjectId, setEditorProjectId] = useState("");
+  const [projectOptions, setProjectOptions] = useState<Array<{ id: string; name: string }>>([]);
+  const [editorProgress, setEditorProgress] = useState<{ message: string; percent: number } | null>(
+    null,
+  );
+  const [editorPrecheckChecks, setEditorPrecheckChecks] = useState<SshPrecheckCheck[]>([]);
+  const [draftProfile, setDraftProfile] = useState<SshProfileView | null>(null);
+  const [targetSettings, setTargetSettings] = useState<SshTargetInfo | null>(null);
+  const [targetActionBusy, setTargetActionBusy] = useState<Record<string, string>>({});
+  const [targetActionError, setTargetActionError] = useState<Record<string, string>>({});
+
   const closeEditor = useCallback((): void => {
     if (saving) return;
     setEditorOpen(false);
@@ -103,6 +133,7 @@ export function SshSettings(): React.JSX.Element {
     setProfiles(snapshot.profiles);
     setHostKeys(snapshot.hostKeys);
     setTargetItems(snapshot.vmItems.filter((item) => item.vm.targetKind === "ssh"));
+    setTargetInfosLive({});
     setLoadError(null);
   }, []);
 
@@ -139,22 +170,84 @@ export function SshSettings(): React.JSX.Element {
     onRefresh: reload,
   });
 
+  // Lightweight live status polling for targets currently connecting (updates
+  // progress % and un-sticks UI without any long-held HTTP request).
+  const hasConnectingTargets = targetItems.some((item) => {
+    const live = targetInfosLive[item.vm.id] ?? item.ssh;
+    return (
+      item.vm.powerState === "starting" ||
+      live?.connectionPhase === "connecting" ||
+      live?.connectionPhase === "stopping"
+    );
+  });
+  useEffect(() => {
+    if (!hasConnectingTargets || typeof api.getSshTarget !== "function") return;
+    let active = true;
+    const ids = targetItems
+      .filter((item) => {
+        const live = targetInfosLive[item.vm.id] ?? item.ssh;
+        return (
+          item.vm.powerState === "starting" ||
+          live?.connectionPhase === "connecting" ||
+          live?.connectionPhase === "stopping"
+        );
+      })
+      .map((item) => item.vm.id);
+    const timer = window.setInterval(() => {
+      for (const id of ids) {
+        void api
+          .getSshTarget(id)
+          .then((info) => {
+            if (!active || !mountedRef.current) return;
+            setTargetInfosLive((current) => ({ ...current, [id]: info }));
+          })
+          .catch(() => undefined);
+      }
+    }, 2_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only re-arm when target set/connecting flag changes
+  }, [hasConnectingTargets, targetItems.length]);
+
   function patchDraft(patch: Partial<SshProfileDraft>): void {
     setDraft((current) => ({ ...current, ...patch }));
+  }
+
+  function loadProjectOptions(): void {
+    if (typeof api.projects !== "function") return;
+    void api
+      .projects(false)
+      .then((list) => {
+        if (!mountedRef.current) return;
+        setProjectOptions(list.map((item) => ({ id: item.project.id, name: item.project.name })));
+      })
+      .catch(() => undefined);
   }
 
   function openCreate(): void {
     setEditing(null);
     setDraft(emptySshProfileDraft());
+    setDraftProfile(null);
+    setEditorProgress(null);
+    setEditorPrecheckChecks([]);
+    setEditorProjectId("");
     setFormError(null);
     setEditorOpen(true);
+    loadProjectOptions();
   }
 
   function openEdit(profile: SshProfileView): void {
     setEditing(profile);
     setDraft(sshProfileDraftFromProfile(profile));
+    setDraftProfile(profile);
+    setEditorProgress(null);
+    setEditorPrecheckChecks([]);
+    setEditorProjectId("");
     setFormError(null);
     setEditorOpen(true);
+    loadProjectOptions();
   }
 
   async function saveProfile(event: React.FormEvent): Promise<void> {
@@ -169,7 +262,15 @@ export function SshSettings(): React.JSX.Element {
     setFormError(null);
     try {
       if (editing) {
-        await api.updateSshProfile(editing.id, buildSshUpdateRequest(draft, editing));
+        const body = buildSshUpdateRequest(draft, editing);
+        if (Object.keys(body).length === 0) {
+          // Never send an empty PATCH: backend now treats it as a no-op too, and
+          // skipping avoids surprising callers watching profile updates.
+          toast.info(`「${editing.name}」没有需要保存的修改`);
+          if (mountedRef.current) setEditorOpen(false);
+          return;
+        }
+        await api.updateSshProfile(editing.id, body);
         toast.success(`已保存连接档案「${draft.name.trim()}」`);
       } else {
         await api.createSshProfile(buildSshCreateRequest(draft));
@@ -205,6 +306,10 @@ export function SshSettings(): React.JSX.Element {
           if (result.supported && !result.warning) {
             toast.success(`「${profile.name}」连接测试通过`, {
               description: `${result.os}/${result.arch} · 延迟 ${result.latencyMs} ms`,
+            });
+          } else {
+            toast.info(`「${profile.name}」可以登录，但部署预检存在未通过项`, {
+              description: result.warning ?? "请查看下方预检明细",
             });
           }
           await reload();
@@ -244,10 +349,13 @@ export function SshSettings(): React.JSX.Element {
           cause !== null && typeof cause === "object"
             ? (cause as { status?: unknown }).status
             : null;
-        // If already linked (conflict on the server), ensureSshTarget resolves the target id.
+        // Server now returns 409 without touching existing target config.
         if (status !== 409) throw cause;
-        await api.ensureSshTarget(profile.id);
-        toast.success(`「${profile.name}」已关联执行目标`, {
+        const ensured = await api.ensureSshTarget(profile.id).catch(() => null);
+        if (ensured) {
+          setRowErrors((current) => withoutKey(current, profile.id));
+        }
+        toast.info(`「${profile.name}」已关联执行目标（未重复添加或修改目标配置）`, {
           action: {
             label: "查看目标",
             onSelect: () => {
@@ -281,6 +389,217 @@ export function SshSettings(): React.JSX.Element {
       setTestErrorsFor(profile.id, apiErrorMessage(cause));
     } finally {
       clearRowBusy(profile.id, actionKey);
+    }
+  }
+
+  async function connectAndPrepareForProfile(profile: SshProfileView): Promise<void> {
+    if (prepareProfileBusyId || rowBusy[profile.id]) return;
+    const actionKey = "prepare";
+    setPrepareProfileBusyId(profile.id);
+    setRowBusy((current) => ({ ...current, [profile.id]: actionKey }));
+    setRowErrors((current) => withoutKey(current, profile.id));
+    setPrepareChecks((current) => withoutKey(current, profile.id));
+    try {
+      const result = await runSshConnectAndPrepare(
+        { profileId: profile.id },
+        {
+          trust,
+          onProgress: (p) => {
+            if (mountedRef.current) {
+              setPrepareProgress((current) => ({
+                ...current,
+                [profile.id]: { message: p.message, percent: p.percent },
+              }));
+            }
+          },
+          onTargetInfo: (info) => {
+            if (mountedRef.current) {
+              setTargetInfosLive((current) => ({ ...current, [info.targetId]: info }));
+            }
+          },
+        },
+      );
+      if (!mountedRef.current) return;
+      setPrepareSteps((current) => ({ ...current, [profile.id]: result.steps }));
+      setTestResults((current) => ({ ...current, [profile.id]: result.testResult }));
+      toast.success(`「${profile.name}」远程电脑可以使用了`, {
+        description: "身份已确认、运行组件已部署、Agent 已连接。可打开终端或加入项目启动任务。",
+      });
+      await reload();
+    } catch (cause) {
+      if (!mountedRef.current) return;
+      if (isSshFlowCancelled(cause)) {
+        toast.info("已取消连接与准备", {
+          description:
+            cause instanceof Error ? cause.message : "档案与目标配置已保留，可随时重试。",
+        });
+      } else if (cause instanceof SshPrecheckFailedError) {
+        setPrepareChecks((current) => ({ ...current, [profile.id]: cause.checks }));
+        setRowErrors((current) => ({ ...current, [profile.id]: cause.message }));
+      } else {
+        setRowErrors((current) => ({
+          ...current,
+          [profile.id]: apiErrorMessage(
+            cause,
+            "远程主机连接准备失败，请根据目标错误信息处理后重试",
+          ),
+        }));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setPrepareProfileBusyId((current) => (current === profile.id ? null : current));
+        setPrepareProgress((current) => withoutKey(current, profile.id));
+      }
+      clearRowBusy(profile.id, actionKey);
+    }
+  }
+
+  async function prepareFromEditor(): Promise<void> {
+    if (saving) return;
+    const effectiveEditing = editing ?? draftProfile;
+    const validation = validateSshProfileDraft(draft, effectiveEditing);
+    if (validation) {
+      setFormError(validation);
+      return;
+    }
+    setSaving(true);
+    setFormError(null);
+    setEditorPrecheckChecks([]);
+    setEditorProgress({ message: "正在保存连接档案…", percent: 2 });
+    try {
+      let profileId: string;
+      if (effectiveEditing) {
+        const diff = buildSshUpdateRequest(draft, effectiveEditing);
+        if (Object.keys(diff).length > 0) {
+          const updated = await api.updateSshProfile(effectiveEditing.id, diff);
+          if (mountedRef.current && !editing) setDraftProfile(updated);
+        }
+        profileId = effectiveEditing.id;
+      } else {
+        const created = await api.createSshProfile(buildSshCreateRequest(draft));
+        if (mountedRef.current) setDraftProfile(created);
+        profileId = created.id;
+      }
+
+      const result = await runSshConnectAndPrepare(
+        {
+          profileId,
+          ...(editorProjectId ? { projectId: editorProjectId } : {}),
+        },
+        {
+          trust,
+          onProgress: (p) => {
+            if (mountedRef.current) {
+              setEditorProgress({ message: p.message, percent: p.percent });
+            }
+          },
+          onTargetInfo: (info) => {
+            if (mountedRef.current) {
+              setTargetInfosLive((current) => ({ ...current, [info.targetId]: info }));
+            }
+          },
+        },
+      );
+      if (!mountedRef.current) return;
+      setPrepareSteps((current) => ({ ...current, [profileId]: result.steps }));
+      setTestResults((current) => ({
+        ...current,
+        [profileId]: result.testResult,
+      }));
+      toast.success("远程电脑可以使用了", {
+        description: editorProjectId
+          ? "运行组件已部署并已加入所选项目，可在项目中启动 Worker。"
+          : "身份、工作目录、远程运行组件与 Agent 连接全部就绪。",
+      });
+      setEditorOpen(false);
+      setDraftProfile(null);
+      await reload();
+    } catch (cause) {
+      if (!mountedRef.current) return;
+      if (isSshFlowCancelled(cause)) {
+        setFormError(null);
+        setEditorPrecheckChecks([]);
+        toast.info("已取消自动连接，已保存的档案已保留");
+      } else if (cause instanceof SshPrecheckFailedError) {
+        setEditorPrecheckChecks(cause.checks);
+        setFormError(cause.message);
+      } else {
+        setFormError(apiErrorMessage(cause));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setEditorProgress(null);
+        setSaving(false);
+      }
+    }
+  }
+
+  async function connectTargetDirect(info: SshTargetInfo): Promise<void> {
+    if (targetActionBusy[info.targetId]) return;
+    setTargetActionBusy((current) => ({ ...current, [info.targetId]: "connect" }));
+    setTargetActionError((current) => withoutKey(current, info.targetId));
+    try {
+      await trust.runProtected(
+        () =>
+          connectSshTargetWithProgress(info.targetId, {
+            onProgress: (currentInfo) => {
+              if (mountedRef.current) {
+                setTargetInfosLive((current) => ({
+                  ...current,
+                  [currentInfo.targetId]: currentInfo,
+                }));
+              }
+            },
+          }),
+        {
+          onSuccess: () => {
+            toast.success("远程主机已连接");
+          },
+          onError: (message) => {
+            if (mountedRef.current) {
+              setTargetActionError((current) => ({ ...current, [info.targetId]: message }));
+            }
+          },
+          onCancel: () => {
+            toast.info("已取消指纹确认，目标保持未连接状态");
+          },
+        },
+      );
+      if (mountedRef.current) await reload();
+    } finally {
+      if (mountedRef.current) {
+        setTargetActionBusy((current) => withoutKey(current, info.targetId));
+      }
+    }
+  }
+
+  async function disconnectTargetDirect(info: SshTargetInfo, stopRemote: boolean): Promise<void> {
+    if (targetActionBusy[info.targetId]) return;
+    setTargetActionBusy((current) => ({ ...current, [info.targetId]: "disconnect" }));
+    try {
+      if (typeof api.disconnectSshTarget === "function") {
+        const next = await api.disconnectSshTarget(info.targetId, {
+          stopRemoteWorker: stopRemote,
+        });
+        if (mountedRef.current) {
+          setTargetInfosLive((current) => ({ ...current, [info.targetId]: next }));
+        }
+      } else if (typeof api.stopVm === "function") {
+        await api.stopVm(info.targetId, "graceful", { timeoutMs: 120_000 });
+      }
+      toast.success("已断开目标连接");
+      if (mountedRef.current) await reload();
+    } catch (cause) {
+      if (mountedRef.current) {
+        setTargetActionError((current) => ({
+          ...current,
+          [info.targetId]: apiErrorMessage(cause),
+        }));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setTargetActionBusy((current) => withoutKey(current, info.targetId));
+      }
     }
   }
 
@@ -405,6 +724,12 @@ export function SshSettings(): React.JSX.Element {
                 const linkedTarget = profile.linkedTargetId
                   ? (targetItems.find((item) => item.vm.id === profile.linkedTargetId) ?? null)
                   : null;
+                const linkedInfo = linkedTarget
+                  ? (targetInfosLive[linkedTarget.vm.id] ?? linkedTarget.ssh ?? null)
+                  : null;
+                const activeProgress = prepareProgress[profile.id];
+                const profileSteps = prepareSteps[profile.id];
+                const profileChecks = prepareChecks[profile.id];
                 return (
                   <article className="ssh-profile-card" key={profile.id}>
                     <div className="ssh-profile-card-head">
@@ -444,12 +769,10 @@ export function SshSettings(): React.JSX.Element {
                         将使用 root 身份登录并在远端执行命令，风险极高，请确认目标与审批策略
                       </div>
                     ) : null}
-                    {profile.commandApproval === "none" ? (
+                    {profile.commandApproval === "none" && !profile.readOnly ? (
                       <div className="notice warn ssh-risk-notice" role="alert">
-                        免审批（高风险）：AI 无需人工逐条批准即可在此主机执行命令与修改文件。
-                        {profile.readOnly
-                          ? "当前虽开启只读，仍建议显式收紧审批策略。"
-                          : "建议改用变更审批。"}
+                        免审批（高风险）：AI
+                        无需人工逐条批准即可在此主机执行命令与修改文件。建议改用变更审批。
                       </div>
                     ) : null}
 
@@ -514,12 +837,44 @@ export function SshSettings(): React.JSX.Element {
                               {test.warning ?? "此主机环境暂未列入首版 Worker 运行时支持范围。"}
                             </div>
                             <div className="muted xs">
-                              首版 Worker 运行时主要支持 Linux x86_64（amd64）glibc 环境；ARM 或
-                              musl 主机可能暂不支持，请先用测试确认。
+                              首版 Worker 运行时主要支持 Linux x86_64（amd64）glibc ≥ 2.28
+                              环境；ARM、musl 或 glibc 过旧的主机暂不支持。SFTP、双向 TCP 转发与
+                              noexec/磁盘条件请查看下方明细。
                             </div>
                           </div>
                         ) : null}
+                        {test.checks && test.checks.length > 0 ? (
+                          <SshPrecheckChecksList checks={test.checks} />
+                        ) : null}
                       </div>
+                    ) : null}
+
+                    {activeProgress ? (
+                      <div className="callout" role="status" aria-live="polite">
+                        <div>
+                          <strong>正在连接并准备（{activeProgress.percent}%）</strong>
+                          <p className="muted small">{activeProgress.message}</p>
+                        </div>
+                      </div>
+                    ) : linkedInfo?.connectionPhase === "connecting" ? (
+                      <p className="muted small" role="status">
+                        {linkedInfo.progressMessage ?? "正在连接部署中…"}
+                        {linkedInfo.progressPercent !== null &&
+                        linkedInfo.progressPercent !== undefined
+                          ? `（${linkedInfo.progressPercent}%）`
+                          : ""}
+                      </p>
+                    ) : null}
+
+                    {profileSteps ? (
+                      <div className="ssh-ready-box stack" role="status">
+                        <strong className="ok-line">远程电脑可以使用了</strong>
+                        <SshPrepareStepsChecklist steps={profileSteps} />
+                      </div>
+                    ) : null}
+
+                    {profileChecks && profileChecks.length > 0 ? (
+                      <SshPrecheckChecksList checks={profileChecks} />
                     ) : null}
 
                     {rowError ? (
@@ -531,6 +886,16 @@ export function SshSettings(): React.JSX.Element {
                     <div className="flex wrap ssh-card-actions">
                       <button
                         type="button"
+                        className="btn primary sm"
+                        disabled={Boolean(busy) || Boolean(prepareProfileBusyId)}
+                        title="自动完成指纹确认、部署远程运行时并检查工作目录"
+                        onClick={() => void connectAndPrepareForProfile(profile)}
+                      >
+                        <PlugZap aria-hidden="true" />
+                        {busy === "prepare" ? "正在连接并准备…" : "连接并准备"}
+                      </button>
+                      <button
+                        type="button"
                         className="btn secondary sm"
                         disabled={Boolean(busy)}
                         onClick={() => void testProfile(profile)}
@@ -539,10 +904,23 @@ export function SshSettings(): React.JSX.Element {
                         {busy === "test" ? "正在测试…" : "测试连接"}
                       </button>
                       {linked ? (
-                        <a className="btn secondary sm ssh-link-button" href="#/vms">
-                          <Server aria-hidden="true" />
-                          查看目标
-                        </a>
+                        <>
+                          <a className="btn secondary sm ssh-link-button" href="#/vms">
+                            <Server aria-hidden="true" />
+                            查看目标
+                          </a>
+                          {linkedInfo ? (
+                            <button
+                              type="button"
+                              className="btn secondary sm"
+                              disabled={Boolean(busy)}
+                              onClick={() => setTargetSettings(linkedInfo)}
+                            >
+                              <Settings2 aria-hidden="true" />
+                              目标设置
+                            </button>
+                          ) : null}
+                        </>
                       ) : (
                         <button
                           type="button"
@@ -594,6 +972,145 @@ export function SshSettings(): React.JSX.Element {
           )}
         </div>
       </section>
+
+      {targetItems.length > 0 ? (
+        <section className="card" aria-labelledby="ssh-targets-title">
+          <div className="card-h">
+            <Server aria-hidden="true" />
+            <h2 id="ssh-targets-title">SSH 执行目标</h2>
+            <span className="spacer" />
+            <span className="muted small">{targetItems.length} 个目标</span>
+          </div>
+          <div className="card-b stack">
+            <p className="muted small">
+              在这里连接、断开或调整执行目标；档案被删除后的未绑定目标也可通过「重绑档案」重新指向其他档案。
+            </p>
+            <div className="ssh-target-list stack">
+              {targetItems.map((item) => {
+                const info = targetInfosLive[item.vm.id] ?? item.ssh ?? null;
+                if (!info) return null;
+                const busyAction = targetActionBusy[info.targetId];
+                const rowErr = targetActionError[info.targetId];
+                const isConnecting =
+                  info.connectionPhase === "connecting" || item.vm.powerState === "starting";
+                return (
+                  <article className="ssh-profile-card" key={info.targetId}>
+                    <div className="ssh-profile-card-head">
+                      <div className="row-main">
+                        <h3>
+                          {info.name ?? item.vm.name}
+                          <span className="pill">{executionTargetStatusLabel(item.vm)}</span>
+                        </h3>
+                        <p className="muted small">
+                          {info.username}@{info.host}:{info.port} · 默认目录：
+                          {info.defaultWorkspacePath ?? "远端默认目录"}
+                        </p>
+                      </div>
+                      <div className="ssh-card-badges">
+                        {info.profileId ? (
+                          <span className="pill ok">
+                            档案：{info.profileName ?? info.profileId}
+                          </span>
+                        ) : (
+                          <span className="pill warn">未绑定档案</span>
+                        )}
+                        {info.workerRpcHealthy ? <span className="pill ok">Agent 在线</span> : null}
+                      </div>
+                    </div>
+
+                    {isConnecting ? (
+                      <p className="muted small" role="status">
+                        {info.progressMessage ??
+                          item.vm.provisioning?.message ??
+                          "正在连接与部署远程运行组件…"}
+                        {info.progressPercent !== null && info.progressPercent !== undefined
+                          ? `（${info.progressPercent}%）`
+                          : ""}
+                      </p>
+                    ) : null}
+                    {info.hostKeyChallenge && !isConnecting ? (
+                      <div className="notice warn" role="status">
+                        等待确认主机指纹：<code>{info.hostKeyChallenge.fingerprint}</code>
+                        （点击「连接目标」核对并确认）
+                      </div>
+                    ) : null}
+                    {info.lastError && !isConnecting ? (
+                      <p className="error-line small">{info.lastError}</p>
+                    ) : null}
+                    {rowErr ? (
+                      <div className="notice" role="alert">
+                        {rowErr}
+                      </div>
+                    ) : null}
+
+                    <div className="flex wrap ssh-card-actions">
+                      {isConnecting ? (
+                        <button
+                          type="button"
+                          className="btn secondary sm"
+                          disabled={Boolean(busyAction)}
+                          onClick={() => void disconnectTargetDirect(info, false)}
+                        >
+                          {busyAction === "disconnect" ? "正在取消…" : "取消连接"}
+                        </button>
+                      ) : info.connectionPhase === "connected" ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn secondary sm"
+                            disabled={Boolean(busyAction)}
+                            onClick={() =>
+                              setTerminalModal({
+                                targetId: info.targetId,
+                                title: `${info.name ?? item.vm.name} · 远程终端`,
+                                subtitle: `${info.username}@${info.host}:${info.port}`,
+                              })
+                            }
+                          >
+                            <Terminal aria-hidden="true" />
+                            打开终端
+                          </button>
+                          <button
+                            type="button"
+                            className="btn secondary sm"
+                            disabled={Boolean(busyAction)}
+                            onClick={() => void disconnectTargetDirect(info, true)}
+                          >
+                            {busyAction === "disconnect" ? "正在断开…" : "断开连接"}
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn primary sm"
+                          disabled={Boolean(busyAction) || Boolean(prepareProfileBusyId)}
+                          onClick={() => void connectTargetDirect(info)}
+                        >
+                          <PlugZap aria-hidden="true" />
+                          {busyAction === "connect"
+                            ? "正在连接部署…"
+                            : info.connectionPhase === "error"
+                              ? "重试连接"
+                              : "连接目标"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn secondary sm"
+                        disabled={Boolean(busyAction)}
+                        onClick={() => setTargetSettings(info)}
+                      >
+                        <Settings2 aria-hidden="true" />
+                        {info.profileId ? "目标设置" : "重绑档案"}
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+      ) : null}
 
       <section className="card" aria-labelledby="ssh-host-keys-title">
         <div className="card-h">
@@ -665,26 +1182,68 @@ export function SshSettings(): React.JSX.Element {
           >
             <div className="dlg-head">
               <h2 id="ssh-profile-editor-title">
-                {editing ? `编辑 SSH 档案：${editing.name}` : "添加 SSH 连接档案"}
+                {editing ? `编辑 SSH 档案：${editing.name}` : "连接远程电脑"}
               </h2>
-              <p>凭据只会发送到控制平面加密保存，编辑时留空表示保持原有密钥不变。</p>
+              <p>
+                凭据只会发送到控制平面加密保存，编辑时留空表示保持原有密钥不变。可直接点「连接并准备」一键完成指纹核对、部署与工作目录检查。
+              </p>
             </div>
-            <div className="dlg-body">
+            <div className="dlg-body stack">
               {formError ? (
                 <div className="notice" role="alert">
                   {formError}
                 </div>
               ) : null}
+              {editorProgress && saving ? (
+                <div className="callout" role="status" aria-live="polite">
+                  <div>
+                    <strong>正在连接并准备（{editorProgress.percent}%）</strong>
+                    <p className="muted small" data-testid="ssh-editor-progress">
+                      {editorProgress.message}
+                    </p>
+                  </div>
+                </div>
+              ) : null}
+              {editorPrecheckChecks.length > 0 ? (
+                <SshPrecheckChecksList checks={editorPrecheckChecks} />
+              ) : null}
               <SshProfileFormFields
                 draft={draft}
                 onChange={patchDraft}
-                editing={editing}
+                editing={editing ?? draftProfile}
                 disabled={saving}
               />
+              {editing ? <EditorConnectionImpactNote draft={draft} editing={editing} /> : null}
+              {projectOptions.length > 0 ? (
+                <label className="field" htmlFor="ssh-editor-project">
+                  <span>同时加入项目（可选）</span>
+                  <Select
+                    id="ssh-editor-project"
+                    value={editorProjectId}
+                    disabled={saving}
+                    onChange={(e) => setEditorProjectId(e.target.value)}
+                  >
+                    <option value="">暂不加入项目（稍后可在项目设置中绑定）</option>
+                    {projectOptions.map((project) => (
+                      <option key={project.id} value={project.id}>
+                        {project.name}
+                      </option>
+                    ))}
+                  </Select>
+                </label>
+              ) : null}
             </div>
             <div className="dlg-foot">
               <button type="button" className="secondary" disabled={saving} onClick={closeEditor}>
                 取消
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                disabled={saving}
+                onClick={() => void prepareFromEditor()}
+              >
+                {saving && editorProgress ? "正在连接并准备…" : "连接并准备"}
               </button>
               <button type="submit" className="primary" disabled={saving} aria-busy={saving}>
                 {saving ? "正在保存…" : editing ? "保存档案" : "创建档案"}
@@ -699,7 +1258,7 @@ export function SshSettings(): React.JSX.Element {
         title="删除 SSH 连接档案？"
         description={
           deleteTarget
-            ? `删除「${deleteTarget.name}」后，关联的执行目标会断开并回退为未绑定档案状态（目标记录行与历史任务记录保留，不再关联此档案），缓存的 SSH 连接池也会关闭。已保存的密码与私钥将一并移除。`
+            ? `删除「${deleteTarget.name}」后，关联的执行目标会断开并回退为未绑定档案状态（目标记录行与历史任务记录保留，不再关联此档案），可在本页「SSH 执行目标」中通过「重绑档案」重新指向其他连接档案。已保存的密码与私钥将一并移除。`
             : ""
         }
         confirmLabel="删除档案"
@@ -748,7 +1307,59 @@ export function SshSettings(): React.JSX.Element {
         </Suspense>
       ) : null}
 
+      {targetSettings ? (
+        <SshTargetSettingsDialog
+          target={targetSettings}
+          profiles={profileList}
+          onClose={() => setTargetSettings(null)}
+          onSaved={reload}
+        />
+      ) : null}
+
       {trust.dialogs}
     </div>
+  );
+}
+
+function EditorConnectionImpactNote({
+  draft,
+  editing,
+}: {
+  draft: SshProfileDraft;
+  editing: SshProfileView;
+}): React.JSX.Element | null {
+  const endpointDirty =
+    draft.host.trim() !== editing.host ||
+    Number(draft.port) !== editing.port ||
+    draft.username.trim() !== editing.username;
+  const authDirty =
+    draft.authType !== editing.authType ||
+    draft.password.length > 0 ||
+    draft.privateKey.trim().length > 0 ||
+    draft.passphrase.length > 0 ||
+    draft.clearPassword ||
+    draft.clearPrivateKey ||
+    draft.clearPassphrase;
+  if (!endpointDirty && !authDirty) {
+    return editing.linkedTargetId ? (
+      <p className="muted xs">
+        仅调整名称、默认目录、审批策略或只读开关不会断开已连接目标；修改密码/私钥只影响后续新建连接。
+      </p>
+    ) : null;
+  }
+  if (endpointDirty) {
+    return (
+      <div className="notice warn" role="status">
+        已修改服务器地址、端口或用户名：
+        {editing.linkedTargetId
+          ? "保存后会自动重建已关联目标的隧道并尽量复用远端进程，在线任务可能短暂重连。"
+          : "现有连接池会关闭，下次连接使用新地址。"}
+      </div>
+    );
+  }
+  return (
+    <p className="muted small">
+      仅修改认证凭据不会断开当前已建立的隧道和正在运行的任务；后续新建连接将使用新凭据。
+    </p>
   );
 }

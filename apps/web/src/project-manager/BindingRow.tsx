@@ -68,6 +68,11 @@ export function BindingRow({
           spellCheck={false}
           onChange={(event) => setWorkspace(event.target.value)}
         />
+        {isSsh ? (
+          <span className="help">
+            Worker 进程目录与远程文件/命令工具都以此绑定目录为准（优先于主机默认目录）。
+          </span>
+        ) : null}
       </label>
       <p className={others.length ? "shared-warning" : "muted small"}>
         {others.length ? (

@@ -23,6 +23,8 @@ export interface SshCoreOptions {
   maxOpsClients?: number;
   /** Skip remote bundle upload requirement in tests using pre-provisioned remote supervisors. */
   skipBundleInstall?: boolean;
+  /** Override local ssh-agent socket / named pipe (defaults to SSH_AUTH_SOCK or OpenSSH pipe on Windows). */
+  agentSocket?: string;
 }
 
 export interface WorkspaceBrokerServerOptions {

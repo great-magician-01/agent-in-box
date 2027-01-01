@@ -23,6 +23,7 @@ export function VmManagerDialogs({
   quickRetryOpen,
   setQuickRetryOpen,
   quickCreateLinuxVm,
+  quickHasVm = false,
 }: {
   vmBusy: Record<string, VmAction>;
   stopVm(view: VmInstanceView, mode: "graceful" | "force"): Promise<VmActionResult>;
@@ -40,6 +41,7 @@ export function VmManagerDialogs({
   quickRetryOpen: boolean;
   setQuickRetryOpen: Dispatch<SetStateAction<boolean>>;
   quickCreateLinuxVm(): Promise<void>;
+  quickHasVm?: boolean;
 }): React.JSX.Element {
   const { takeoverTarget, setTakeoverTarget, takeoverError, setTakeoverError, openConsole } =
     consoleState;
@@ -158,9 +160,13 @@ export function VmManagerDialogs({
 
       <ConfirmDialog
         open={quickRetryOpen}
-        title="重新创建 Linux 工作虚拟机？"
-        description="上次初始化失败。重试会重新下载镜像并再创建一台虚拟机，旧记录不会自动删除。"
-        confirmLabel="重试创建"
+        title={quickHasVm ? "在现有虚拟机上重试初始化？" : "重新尝试创建虚拟机？"}
+        description={
+          quickHasVm
+            ? "上次虚拟机已创建但初始化未完成。重试会直接在这台虚拟机上重新初始化并启动，不会重复新建虚拟机；已下载的镜像会保留。"
+            : "上次在下载或创建阶段未完成。重试会继续断点下载镜像并创建虚拟机。"
+        }
+        confirmLabel={quickHasVm ? "重试初始化" : "重试创建"}
         onConfirm={() => {
           setQuickRetryOpen(false);
           void quickCreateLinuxVm();

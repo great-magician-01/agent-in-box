@@ -3,13 +3,25 @@ import { AlertTriangle } from "lucide-react";
 
 export function VmSetupGuidance({
   host,
+  issueSummary,
 }: {
   host: HostInspectionReport | null;
+  /** Bootstrap-level reason (e.g. WHPX/KVM or 20 GiB disk rule) not shown by basic checks. */
+  issueSummary?: string | null;
 }): React.JSX.Element {
   const failingChecks = host?.checks.filter((check) => check.status === "error") ?? [];
   const virtualizationCheck = host?.checks.find((check) => check.id === "cpu_virtualization");
   const isWsl = virtualizationCheck?.details?.wsl2 === "true";
   const needsVirtualization = virtualizationCheck?.status === "error";
+  const platform = host?.platform;
+
+  // When bootstrap's deeper precheck failed (WHPX/KVM, low free space beyond the
+  // basic threshold) but the basic host report has no `error` rows, still show
+  // concrete recovery steps instead of an empty guidance box.
+  const showWindowsVirtualizationSteps =
+    !isWsl && platform === "win32" && (needsVirtualization || failingChecks.length === 0);
+  const showLinuxVirtualizationSteps =
+    !isWsl && platform === "linux" && (needsVirtualization || failingChecks.length === 0);
 
   return (
     <div className="vm-guide">
@@ -20,10 +32,15 @@ export function VmSetupGuidance({
         <div>
           <strong>按顺序处理后，再点击“重新检查”</strong>
           <p className="muted small">
-            虚拟机依赖电脑的系统能力。需要管理员授权或重启时，应用无法替你跳过这些系统步骤。
+            虚拟机依赖电脑的系统能力。需要管理员授权或重启时，应用无法替你跳过这些系统步骤；重启应用后会从未完成步骤继续。
           </p>
         </div>
       </div>
+      {issueSummary && (
+        <div className="notice warn small" role="status">
+          {issueSummary}
+        </div>
+      )}
       {!host ? (
         <p className="muted small">正在读取这台电脑的具体检查结果…</p>
       ) : (
@@ -38,7 +55,7 @@ export function VmSetupGuidance({
                   <div>
                     <strong>{CHECK_LABELS[check.id] ?? "运行条件"}</strong>
                     <p>{check.message}</p>
-                    <small>{recoveryHint(check)}</small>
+                    <small>{recoveryHint(check, host.platform)}</small>
                   </div>
                 </li>
               ))}
@@ -49,7 +66,7 @@ export function VmSetupGuidance({
               当前服务运行在 WSL2 中，这里的检测结果不能替代 Windows 宿主机检查。请启动 Windows
               桌面版 Agent-in-Box，再执行自动准备。
             </div>
-          ) : needsVirtualization && host.platform === "win32" ? (
+          ) : showWindowsVirtualizationSteps ? (
             <ol className="vm-guide-steps">
               <li>
                 <span>1</span>
@@ -78,7 +95,7 @@ export function VmSetupGuidance({
                 </div>
               </li>
             </ol>
-          ) : needsVirtualization && host.platform === "linux" ? (
+          ) : showLinuxVirtualizationSteps ? (
             <ol className="vm-guide-steps">
               <li>
                 <span>1</span>
@@ -109,14 +126,16 @@ const CHECK_LABELS: Record<string, string> = {
   disk: "磁盘空间",
 };
 
-function recoveryHint(check: HostCheck): string {
+function recoveryHint(check: HostCheck, platform?: string): string {
   switch (check.id) {
     case "memory":
-      return "关闭其他占用内存的应用；若物理内存低于最低要求，需要在更大内存的电脑上运行。";
+      return "关闭其他占用内存的应用；若物理内存低于最低要求，可改用服务器版（无桌面）或更大内存的电脑。";
     case "disk":
       return "清理磁盘，或在“设置 → 存储”中更换到空间充足的目录。";
     case "os":
-      return "请使用受支持的 Windows 10 / 11 版本，并完成系统更新。";
+      return platform === "linux"
+        ? "请使用受支持的 Linux 发行版与 systemd 环境，并确认未运行在受限容器中。"
+        : "请使用受支持的 Windows 10 / 11 版本，并完成系统更新。";
     default:
       return "完成下面的系统设置后，重新检查即可从当前阶段继续。";
   }

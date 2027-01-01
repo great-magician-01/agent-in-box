@@ -1,4 +1,4 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useMemo } from "react";
 import {
   Ban,
   ListRestart,
@@ -45,6 +45,11 @@ import { useTaskBoardActions } from "./task-board/useTaskBoardActions";
 import { useTaskBoardData } from "./task-board/useTaskBoardData";
 import { useTaskBoardDetail } from "./task-board/useTaskBoardDetail";
 import { useTaskBoardFilters } from "./task-board/useTaskBoardFilters";
+import {
+  isPreQueueTaskStatus,
+  provisioningFromEvents,
+  unassignedWorkerLabel,
+} from "./task-board/workerProvisioningModel";
 
 const TaskReplay = lazy(() =>
   import("./TaskReplay").then((module) => ({ default: module.TaskReplay })),
@@ -97,6 +102,7 @@ export function TaskBoard({
     busy,
     error,
     setError,
+    lastProvisioning,
     createOpen,
     objective,
     setObjective,
@@ -148,6 +154,8 @@ export function TaskBoard({
     traceLoadingOlder,
     pendingApproval,
     pendingVerification,
+    pendingDecisions,
+    refreshPending,
     eventsLoadingOlder,
     eventPaging,
     mergedEvents,
@@ -184,6 +192,32 @@ export function TaskBoard({
   const hasTasks = (board?.tasks.length ?? 0) > 0;
   const resources = board?.resources ?? null;
   const detailActionError = error && !createOpen && !cancelTarget && !rejectTarget ? error : null;
+  const overviewProvisioning = useMemo(() => {
+    if (!detail) return null;
+    const fromEvents = provisioningFromEvents(detail.events);
+    if (fromEvents) return fromEvents;
+    if (detail.task.latestSummary?.startsWith("Worker 准备失败")) {
+      return {
+        state: "failed" as const,
+        stage: "Worker 准备失败",
+        message: detail.task.latestSummary,
+        workerId: null,
+        action: null,
+        error: detail.task.latestSummary,
+        retryable: true,
+        reason: "worker_start_failed",
+        updatedAt: detail.task.updatedAt,
+      };
+    }
+    if (lastProvisioning && lastProvisioning.taskId === detail.task.id) {
+      return lastProvisioning.value;
+    }
+    return null;
+  }, [detail, lastProvisioning]);
+  const pendingApprovalCount =
+    (pendingApproval ? 1 : 0) +
+    pendingDecisions.length +
+    (detail?.task.status === "waiting_human" ? 1 : 0);
 
   const actionItems: MoreMenuItem[] = [];
   if (detail) {
@@ -427,7 +461,7 @@ export function TaskBoard({
                         workerName={
                           task.assignedWorkerId
                             ? (workerLabels.get(task.assignedWorkerId) ?? "未知 Worker")
-                            : "未分配"
+                            : unassignedWorkerLabel(task, board?.workers)
                         }
                         selected={task.id === selectedTaskId}
                         onSelect={() => selectTaskAndFocus(task.id)}
@@ -512,6 +546,36 @@ export function TaskBoard({
                   {detail.task.queuePosition ? (
                     <span className="pill">队列第 {detail.task.queuePosition} 位</span>
                   ) : null}
+                  {overviewProvisioning &&
+                  isPreQueueTaskStatus(detail.task.status) &&
+                  !detail.task.assignedWorkerId ? (
+                    <span
+                      className={
+                        "pill " +
+                        (overviewProvisioning.state === "failed"
+                          ? "bad"
+                          : overviewProvisioning.state === "preparing"
+                            ? "accent"
+                            : overviewProvisioning.state === "ready"
+                              ? "ok"
+                              : "warn")
+                      }
+                      data-testid="provisioning-status-pill"
+                    >
+                      {overviewProvisioning.stage}
+                    </span>
+                  ) : null}
+                  {pendingApprovalCount > 0 ||
+                  detail.task.status === "waiting_approval" ||
+                  detail.task.status === "waiting_human" ? (
+                    <button
+                      type="button"
+                      className="secondary sm approval-shortcut"
+                      onClick={() => setDetailTab("overview")}
+                    >
+                      处理审批{pendingApprovalCount > 0 ? ` (${pendingApprovalCount})` : ""}
+                    </button>
+                  ) : null}
                   <span className="spacer" />
                   <MoreMenu items={actionItems} label="任务操作" />
                   <button
@@ -579,10 +643,14 @@ export function TaskBoard({
                     busy={busy}
                     pendingApproval={pendingApproval}
                     pendingVerification={pendingVerification}
+                    pendingDecisions={pendingDecisions}
+                    provisioning={overviewProvisioning}
+                    workers={board?.workers ?? []}
                     onProject={() => jumpToProject(detail.task.projectId)}
                     onOpenVmConsole={() => onOpenVmConsole?.(detail.task.vmId)}
                     onOpenWorker={() => {
-                      const workerId = detail.task.assignedWorkerId;
+                      const workerId =
+                        detail.task.assignedWorkerId ?? overviewProvisioning?.workerId;
                       if (workerId) onOpenWorker?.(detail.task.projectId, workerId);
                     }}
                     onOpenConversation={() =>
@@ -590,7 +658,13 @@ export function TaskBoard({
                     }
                     onSelectTask={selectTaskAndFocus}
                     onApprove={(approvalId) => {
-                      void run(() => api.approveApproval(approvalId, "界面批准"), "已批准这次操作");
+                      void run(
+                        () => api.approveApproval(approvalId, "界面批准"),
+                        "已批准这次操作",
+                      ).then(() => {
+                        refreshPending();
+                        onRetryTaskDetail();
+                      });
                     }}
                     onReject={(approvalId, summary) => {
                       setError(null);
@@ -600,7 +674,43 @@ export function TaskBoard({
                       void run(
                         () => api.resolveHumanVerification(verificationId, "界面确认人工处理完成"),
                         "已确认人工处理完成，任务恢复执行",
+                      ).then(() => {
+                        refreshPending();
+                        onRetryTaskDetail();
+                      });
+                    }}
+                    onResolveDecision={(decisionId, approve, note) => {
+                      void run(
+                        () =>
+                          api.resolveTaskDecision(detail.task.id, decisionId, {
+                            approve,
+                            ...(note ? { note } : {}),
+                          }),
+                        approve ? "已批准该决策" : "已拒绝该决策",
+                      ).then(() => {
+                        refreshPending();
+                        onRetryTaskDetail();
+                      });
+                    }}
+                    onRetryProvisioning={() => {
+                      void run(() => api.retryTask(detail.task.id), "正在重新准备 Worker").then(
+                        () => {
+                          refreshPending();
+                          onRetryTaskDetail();
+                        },
                       );
+                    }}
+                    onRetryTask={() => {
+                      void run(() => api.retryTask(detail.task.id), "任务已重新提交").then(() => {
+                        refreshPending();
+                        onRetryTaskDetail();
+                      });
+                    }}
+                    onRequeue={() => {
+                      void run(() => api.requeueTask(detail.task.id), "任务已重新排队").then(() => {
+                        refreshPending();
+                        onRetryTaskDetail();
+                      });
                     }}
                     onShowScreenshots={showScreenshots}
                     onAction={run}

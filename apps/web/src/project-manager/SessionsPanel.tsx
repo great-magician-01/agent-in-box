@@ -7,17 +7,32 @@ import type {
   WorkerView,
 } from "@agent-in-box/protocol";
 import { executionTargetStatusLabel, formatDate } from "../format";
+import { vmWorkerStartGate } from "../vm-provisioning-gate";
+import { api } from "../api";
 import { EmptyState } from "../ui";
 import { Select } from "../Select";
 import { WorkerPanel } from "../WorkerPanel";
 
-function bindingOptionLabel(binding: ProjectBindingView): string {
-  if (binding.vm.targetKind === "ssh") {
-    return `${binding.vm.name} · SSH 主机 · ${
-      binding.vm.powerState === "running" ? "已连接" : "未连接（启动时自动连接）"
-    }`;
+function bindingOptionLabel(
+  binding: ProjectBindingView,
+  conflictTargetName?: string | null,
+): string {
+  if (conflictTargetName) {
+    return `${binding.vm.name} · SSH 主机（会话已在「${conflictTargetName}」运行 Worker）`;
   }
-  return `${binding.vm.name} · ${executionTargetStatusLabel(binding.vm)}`;
+  if (binding.vm.targetKind === "ssh") {
+    const status =
+      binding.vm.powerState === "running"
+        ? "已连接"
+        : binding.vm.powerState === "starting"
+          ? "连接中（启动时自动连接并复用进度）"
+          : binding.vm.powerState === "error"
+            ? "连接异常（启动时自动重试连接）"
+            : "未连接（启动时自动连接）";
+    return `${binding.vm.name} · SSH 主机 · ${status}`;
+  }
+  const optionSuffix = vmWorkerStartGate(binding.vm).optionSuffix;
+  return `${binding.vm.name} · ${executionTargetStatusLabel(binding.vm)}${optionSuffix}`;
 }
 
 /** One conversation row with its own execution target selection state. */
@@ -25,36 +40,77 @@ function ConversationSessionRow({
   conversation,
   hasWorker,
   starting,
+  startingProgressMessage,
   archived,
   busy,
   conversationBusy,
   bindings,
   defaultVmId,
+  workers,
   openConversation,
   startConversationWorker,
+  onRetryVmProvisioning,
+  retryingProvisioningVmId,
+  onRefreshState,
 }: {
   conversation: ConversationRecord;
   hasWorker: boolean;
   starting: boolean;
+  startingProgressMessage?: string | null;
   archived: boolean;
   busy: boolean;
   conversationBusy: boolean;
   bindings: ProjectBindingView[];
   defaultVmId: string;
+  workers: WorkerView[];
   openConversation(conversationId: string): void;
   startConversationWorker(conversation: ConversationRecord, vmId?: string): Promise<void>;
+  onRetryVmProvisioning: (vmId: string) => Promise<boolean>;
+  retryingProvisioningVmId?: string | null;
+  onRefreshState: () => Promise<void>;
 }): React.JSX.Element {
   const [chosenVmId, setChosenVmId] = useState(defaultVmId);
+  const [rowRetrying, setRowRetrying] = useState(false);
   const selectedBinding =
     bindings.find((binding) => binding.vm.id === chosenVmId) ??
     bindings.find((binding) => binding.vm.id === defaultVmId) ??
     bindings[0] ??
     null;
+
+  const conversationActiveWorkers = workers.filter(
+    (w) => w.worker.conversationId === conversation.id && w.worker.archivedAt == null,
+  );
+  // Matches backend single-session-single-host guard: starting a NEW SSH worker
+  // on another target fails if conversation already has a worker on another host.
+  const conflictTargetFor = (binding: ProjectBindingView): string | null => {
+    if (binding.vm.targetKind !== "ssh") return null;
+    const other = conversationActiveWorkers.find((w) => w.worker.vmId !== binding.vm.id);
+    if (!other) return null;
+    return bindings.find((b) => b.vm.id === other.worker.vmId)?.vm.name ?? other.worker.vmId;
+  };
+
   const effectiveVmId = selectedBinding?.vm.id ?? "";
+  const selectedConflictName = selectedBinding ? conflictTargetFor(selectedBinding) : null;
   const isSsh = selectedBinding?.vm.targetKind === "ssh";
   const targetRunning = selectedBinding?.vm.powerState === "running";
-  // SSH targets auto-connect on Worker start; local VMs must already be running.
-  const canStart = Boolean(selectedBinding && (isSsh || targetRunning));
+  const targetPower = selectedBinding?.vm.powerState;
+  const targetStartingOrStopping = targetPower === "starting" || targetPower === "stopping";
+  const localGate = selectedBinding && !isSsh ? vmWorkerStartGate(selectedBinding.vm) : null;
+  const provisioningBlocked =
+    localGate?.kind === "provisioning_in_progress" || localGate?.kind === "provisioning_failed";
+  // SSH targets auto-connect on Worker start; local VMs must be running AND finished (or legacy plain).
+  const canStart =
+    Boolean(selectedBinding && (isSsh || targetRunning) && !provisioningBlocked) &&
+    !selectedConflictName;
+
+  async function retryRowProvisioning(vmId: string): Promise<void> {
+    setRowRetrying(true);
+    try {
+      await onRetryVmProvisioning(vmId);
+    } finally {
+      setRowRetrying(false);
+    }
+  }
 
   return (
     <li id={"conversation-" + conversation.id}>
@@ -89,16 +145,49 @@ function ConversationSessionRow({
                 disabled={archived || busy || conversationBusy || starting}
                 onChange={(event) => setChosenVmId(event.target.value)}
               >
-                {bindings.map((binding) => (
-                  <option key={binding.vm.id} value={binding.vm.id}>
-                    {bindingOptionLabel(binding)}
-                  </option>
-                ))}
+                {bindings.map((binding) => {
+                  const conflictName = conflictTargetFor(binding);
+                  return (
+                    <option
+                      key={binding.vm.id}
+                      value={binding.vm.id}
+                      disabled={Boolean(conflictName)}
+                    >
+                      {bindingOptionLabel(binding, conflictName)}
+                    </option>
+                  );
+                })}
               </Select>
             </span>
-            {!canStart ? <span className="muted xs">虚拟机未运行</span> : null}
-            {isSsh && !targetRunning ? (
-              <span className="muted xs">SSH 主机 · 未连接（启动时自动连接）</span>
+            {selectedConflictName ? (
+              <span className="muted xs" role="note">
+                会话已在「{selectedConflictName}」上有 Worker，单会话单主机；请选原目标或新建会话
+              </span>
+            ) : !canStart ? (
+              <span
+                className="muted xs"
+                title={provisioningBlocked ? (localGate?.reason ?? undefined) : undefined}
+              >
+                {provisioningBlocked
+                  ? (localGate?.shortHint ?? "初始化未完成")
+                  : targetStartingOrStopping
+                    ? "虚拟机状态切换中，请稍候"
+                    : "虚拟机未运行"}
+              </span>
+            ) : null}
+            {!selectedConflictName && isSsh && !targetRunning ? (
+              <span className="muted xs">
+                {targetPower === "error"
+                  ? "SSH 主机 · 连接异常（启动时自动重试）"
+                  : targetPower === "starting"
+                    ? "SSH 主机 · 正在连接中（自动复用进度）"
+                    : "SSH 主机 · 未连接（启动时自动连接）"}
+              </span>
+            ) : null}
+            {starting && startingProgressMessage ? (
+              <span className="muted xs" role="status">
+                {startingProgressMessage}
+              </span>
             ) : null}
             <button
               type="button"
@@ -114,6 +203,26 @@ function ConversationSessionRow({
                   ? "连接并启动 Worker"
                   : "启动 Worker"}
             </button>
+            {provisioningBlocked &&
+            !selectedConflictName &&
+            selectedBinding &&
+            localGate?.kind === "provisioning_failed" ? (
+              <button
+                type="button"
+                className="secondary sm"
+                disabled={rowRetrying || retryingProvisioningVmId === selectedBinding.vm.id}
+                onClick={() => void retryRowProvisioning(selectedBinding.vm.id)}
+              >
+                {rowRetrying || retryingProvisioningVmId === selectedBinding.vm.id
+                  ? "正在重新初始化…"
+                  : "重试初始化"}
+              </button>
+            ) : null}
+            {provisioningBlocked && !selectedConflictName ? (
+              <button type="button" className="ghost sm" onClick={() => void onRefreshState()}>
+                刷新状态
+              </button>
+            ) : null}
           </>
         )}
       </span>
@@ -129,6 +238,7 @@ export function SessionsPanel({
   sessionActionError,
   conversationBusy,
   startingConversationId,
+  startingProgressMessage = null,
   openConversationDialog,
   openConversation,
   startConversationWorker,
@@ -146,6 +256,8 @@ export function SessionsPanel({
   focusRequest,
   handleFocusConversationApplied,
   onChanged,
+  onRetryVmProvisioning,
+  retryingProvisioningVmId = null,
 }: {
   detail: ProjectDetail;
   archived: boolean;
@@ -154,6 +266,7 @@ export function SessionsPanel({
   sessionActionError: string | null;
   conversationBusy: boolean;
   startingConversationId: string | null;
+  startingProgressMessage?: string | null;
   openConversationDialog(): void;
   openConversation(conversationId: string): void;
   startConversationWorker(conversation: ConversationRecord, vmId?: string): Promise<void>;
@@ -173,8 +286,21 @@ export function SessionsPanel({
   focusRequest: { conversationId: string; focusComposer: boolean } | null;
   handleFocusConversationApplied(): void;
   onChanged(): Promise<void>;
+  onRetryVmProvisioning?: (vmId: string) => Promise<boolean>;
+  retryingProvisioningVmId?: string | null;
 }): React.JSX.Element {
   const defaultVmId = primaryBinding?.vm.id ?? "";
+  const retryProvisioning =
+    onRetryVmProvisioning ??
+    (async (vmId: string): Promise<boolean> => {
+      try {
+        await api.startVm(vmId, { timeoutMs: 60_000 });
+        await onChanged();
+        return true;
+      } catch {
+        return false;
+      }
+    });
 
   return (
     <>
@@ -217,13 +343,20 @@ export function SessionsPanel({
                   conversation={conversation}
                   hasWorker={conversationHasWorker(conversation.id)}
                   starting={startingConversationId === conversation.id}
+                  startingProgressMessage={
+                    startingConversationId === conversation.id ? startingProgressMessage : null
+                  }
                   archived={archived}
                   busy={busy}
                   conversationBusy={conversationBusy}
                   bindings={detail.bindings}
                   defaultVmId={defaultVmId}
+                  workers={workers}
                   openConversation={openConversation}
                   startConversationWorker={startConversationWorker}
+                  onRetryVmProvisioning={retryProvisioning}
+                  retryingProvisioningVmId={retryingProvisioningVmId}
+                  onRefreshState={onChanged}
                 />
               ))}
             </ul>
@@ -247,9 +380,7 @@ export function SessionsPanel({
           focusConversationId={focusRequest?.conversationId ?? null}
           focusComposer={focusRequest?.focusComposer ?? false}
           onFocusConversationApplied={handleFocusConversationApplied}
-          onChanged={() => {
-            void onChanged();
-          }}
+          onChanged={onChanged}
         />
       ) : (
         <section className="card">

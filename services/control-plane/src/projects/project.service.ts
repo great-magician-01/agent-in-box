@@ -31,6 +31,7 @@ import { OutboxRepository } from "../persistence/repositories/outbox-repository"
 import type { DatabaseSchema } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
 import { KYSELY } from "../persistence/tokens";
+import { SshTargetRuntimeService } from "../ssh/ssh-target-runtime.service";
 
 @Injectable()
 export class ProjectService {
@@ -38,6 +39,7 @@ export class ProjectService {
     @Inject(KYSELY) private readonly db: Kysely<DatabaseSchema>,
     private readonly outbox: OutboxRepository,
     @Optional() private readonly database?: DatabaseService,
+    @Optional() private readonly sshTargets?: SshTargetRuntimeService,
   ) {}
 
   /**
@@ -431,11 +433,12 @@ export class ProjectService {
     const vmId = input.vmId.trim();
     const vm = await this.db
       .selectFrom("vm_instances")
-      .select(["id", "os_family"])
+      .select(["id", "os_family", "target_kind", "power_state"])
       .where("id", "=", vmId)
       .executeTakeFirst();
     if (!vm) throw new NotFoundError(`VM 不存在：${vmId}`);
     const guestWorkspacePath = normalizeWorkspacePathForVm(input.guestWorkspacePath, vm.os_family);
+    await this.assertSshWorkspaceUsable(vmId, vm, guestWorkspacePath);
     const now = nowIso();
     await this.db.transaction().execute(async (trx) => {
       const existing = await trx
@@ -495,6 +498,33 @@ export class ProjectService {
     input: ProjectBindingUpdateRequest,
   ): Promise<ProjectDetail> {
     await this.requireActive(projectId);
+    // Run remote SSH filesystem checks outside the write transaction so a slow
+    // SSH round-trip never holds a SQLite write lock.
+    if (input.guestWorkspacePath !== undefined) {
+      const current = await this.db
+        .selectFrom("project_vm_bindings")
+        .select("vm_id")
+        .where("id", "=", bindingId)
+        .where("project_id", "=", projectId)
+        .executeTakeFirst();
+      if (current) {
+        const vm = await this.db
+          .selectFrom("vm_instances")
+          .select(["os_family", "target_kind", "power_state"])
+          .where("id", "=", current.vm_id)
+          .executeTakeFirst();
+        if (!vm) throw new NotFoundError(`VM 不存在：${current.vm_id}`);
+        const nextPath = normalizeWorkspacePathForVm(input.guestWorkspacePath, vm.os_family);
+        const existingBinding = await this.db
+          .selectFrom("project_vm_bindings")
+          .select("guest_workspace_path")
+          .where("id", "=", bindingId)
+          .executeTakeFirst();
+        if (existingBinding && existingBinding.guest_workspace_path !== nextPath) {
+          await this.assertSshWorkspaceUsable(current.vm_id, vm, nextPath);
+        }
+      }
+    }
     const now = nowIso();
     await this.db.transaction().execute(async (trx) => {
       const binding = await trx
@@ -549,6 +579,29 @@ export class ProjectService {
       );
     });
     return this.get(projectId);
+  }
+
+  private async assertSshWorkspaceUsable(
+    vmId: string,
+    vm: { target_kind: string; power_state: string },
+    guestWorkspacePath: string,
+  ): Promise<void> {
+    if (vm.target_kind !== "ssh" || !this.sshTargets) return;
+    // Disconnected targets stay bindable (documented); only connected targets can
+    // verify/create the directory immediately to catch ENOENT before Worker spawn.
+    if (vm.power_state !== "running") return;
+    try {
+      await this.sshTargets.ensureWorkspaceReady(vmId, guestWorkspacePath, {
+        create: true,
+        ensureConnected: false,
+      });
+    } catch (error) {
+      if (error instanceof PersistenceError) throw error;
+      throw new PersistenceError(
+        "validation_failed",
+        `无法确认远端工作目录可用：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 
   async unbind(projectId: string, bindingId: string): Promise<ProjectDetail> {

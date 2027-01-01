@@ -68,6 +68,20 @@ describe("QemuToolchainManager", () => {
     const toolchain = manager(async () => Response.redirect("http://example.org/archive"));
     await expect(toolchain.install()).rejects.toThrow("只允许 HTTPS");
   });
+
+  it("explains Linux distro QEMU install when release manifest has no linux-x64 package", async () => {
+    const toolchain = manager(
+      async () =>
+        new Response(JSON.stringify({ qemu: {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    await expect(toolchain.install()).rejects.toThrow(
+      /apt install qemu-system-x86 qemu-utils[\s\S]*选择已有 QEMU/,
+    );
+    await expect(toolchain.status()).resolves.toMatchObject({ state: "missing" });
+  });
   it("reports missing, custom and managed toolchains", async () => {
     const toolchain = manager();
     await expect(toolchain.status()).resolves.toMatchObject({ state: "missing" });

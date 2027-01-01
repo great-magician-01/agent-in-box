@@ -79,7 +79,26 @@ export function VmRuntimeSettings({
     setBusy(true);
     setOpError(null);
     try {
-      setStatus(await operation());
+      const next = await operation();
+      setStatus(next);
+      // bridge.vm.* resolves with VmRuntimeStatus even when QEMU is missing or
+      // the supervisor failed to start. Never show a success toast in that case.
+      if (next.state !== "running") {
+        const detail =
+          next.lastError && next.lastError !== "stop timeout"
+            ? `${next.message}（${next.lastError}）`
+            : next.message;
+        const message =
+          next.qemu.state === "missing" || next.qemu.state === "invalid"
+            ? "QEMU 尚未安装或路径无效，运行组件无法启动。请先安装 QEMU 或选择已有 QEMU 的 bin 目录。"
+            : `运行组件未进入运行状态：${detail || "状态未知"}。请查看下方详情或日志后重试。`;
+        setOpError({ key, message });
+        toast.error("运行组件尚未就绪", {
+          description: detail || "请检查运行组件状态",
+        });
+        await load();
+        return false;
+      }
       toast.success(success);
       return true;
     } catch (cause) {
@@ -119,7 +138,10 @@ export function VmRuntimeSettings({
           </span>
           <div>
             <strong>需要在桌面应用中配置运行环境</strong>
-            <p>浏览器模式不能管理桌面端 VM 运行组件；请使用 Windows 桌面应用。</p>
+            <p>
+              浏览器模式不能管理本机虚拟机运行组件；请使用桌面应用（Windows 或
+              Linux）完成自动安装与选择。
+            </p>
           </div>
         </div>
       </div>
@@ -145,8 +167,11 @@ export function VmRuntimeSettings({
             <CheckCircle2 />
           </span>
           <div>
-            <strong>电脑运行条件检查通过</strong>
-            <p>虚拟化、内存和磁盘检查均满足当前要求。</p>
+            <strong>电脑基础运行条件检查通过</strong>
+            <p>
+              CPU
+              虚拟化、内存和磁盘基础检查通过；首次准备时还会核验系统虚拟机加速（WHPX/KVM）与运行组件实际可用性。
+            </p>
           </div>
         </div>
       ) : (
@@ -158,7 +183,11 @@ export function VmRuntimeSettings({
           <Wrench aria-hidden="true" />
           <h2 id="vm-runtime-title">虚拟化组件</h2>
           <span className="spacer" />
-          <span className="muted small">组件不随安装包捆绑，首次准备需要联网。</span>
+          <span className="muted small">
+            {bridge.platform === "linux"
+              ? "Linux 可通过系统包管理器安装 QEMU（如 /usr/bin），或尝试自动下载。"
+              : "组件不随安装包捆绑，首次准备需要联网。"}
+          </span>
           <button
             type="button"
             className="btn ghost sm"
@@ -204,6 +233,11 @@ export function VmRuntimeSettings({
                       type="button"
                       className="btn primary sm"
                       disabled={busy}
+                      title={
+                        bridge.platform === "linux"
+                          ? "发布清单可能未提供 Linux 托管包；若不支持，请用系统包管理器安装后点击「选择已有 QEMU…」选择 /usr/bin"
+                          : undefined
+                      }
                       onClick={() =>
                         void run(
                           "install",
@@ -212,7 +246,11 @@ export function VmRuntimeSettings({
                         )
                       }
                     >
-                      {busy ? "处理中…" : "自动下载并安装"}
+                      {busy
+                        ? "处理中…"
+                        : bridge.platform === "linux"
+                          ? "尝试自动下载并安装"
+                          : "自动下载并安装"}
                     </button>
                   )}
                   <button

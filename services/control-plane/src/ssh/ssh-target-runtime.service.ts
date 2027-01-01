@@ -18,9 +18,12 @@ import {
 } from "@agent-in-box/agent-runtime";
 import {
   SSH_TARGET_CAPABILITIES,
+  type SshHostKeyChallengeDetails,
   type SshTargetConnectionPhase,
   type SshTargetInfo,
+  type SshTargetProgressStep,
   type SshTargetUpdateRequest,
+  type SshWorkspaceCheckResult,
   type VmPowerState,
   type GuestHealthState,
 } from "@agent-in-box/protocol";
@@ -38,7 +41,11 @@ import { notifyOutboxAppended } from "../persistence/repositories/outbox-reposit
 import { PeriodicTask } from "../runtime/periodic-task";
 import { ModelBrokerService } from "../models/model-broker.service";
 import { SshConnectionManager } from "./ssh-connection-manager";
-import { SshProfileService, type SshProfileRow } from "./ssh-profile.service";
+import {
+  SshProfileService,
+  type SshProfileChangeEvent,
+  type SshProfileRow,
+} from "./ssh-profile.service";
 import {
   SshRemoteRuntimeInstaller,
   type InstalledRuntimeInfo,
@@ -113,6 +120,22 @@ interface RuntimeMeta {
   lastProgressWriteAt: number;
   lastProgressMessage: string | null;
   installed: InstalledRuntimeInfo | null;
+  progressStep: SshTargetProgressStep | null;
+  progressPercent: number | null;
+  hostKeyChallenge: SshHostKeyChallengeDetails | null;
+  connectToken: number;
+  stateSince: number;
+  reconnectAttempts: number;
+}
+
+const STARTING_WATCHDOG_MS = 4 * 60_000;
+const STOPPING_WATCHDOG_MS = 45_000;
+
+class SshConnectCancelledError extends Error {
+  constructor() {
+    super("SSH 连接已取消");
+    this.name = "SshConnectCancelledError";
+  }
 }
 
 export interface SshTargetRuntimeOptions extends SshCoreOptions {
@@ -127,6 +150,7 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
   private readonly meta = new Map<string, RuntimeMeta>();
   private readonly inFlight = new Map<string, Promise<SshTargetInfo>>();
   private readonly monitor: PeriodicTask;
+  private readonly unsubscribeProfiles: () => void;
   private workspaceBrokerPortProvider: (() => number) | null = null;
   private destroyed = false;
 
@@ -149,24 +173,27 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
       logger: this.logger,
       task: () => this.healthTick(),
     });
-    this.profiles.onChange((event) => {
-      const affected = Array.from(this.meta.entries())
-        .filter(([, m]) => m.profileId === event.profileId)
-        .map(([targetId]) => targetId);
-      for (const targetId of affected) {
-        void this.disconnect(targetId, { stopRemoteWorker: false, markDesired: true }).catch(
-          () => undefined,
+    this.unsubscribeProfiles = this.profiles.onChange((event) => {
+      void this.handleProfileChange(event).catch((error: unknown) => {
+        this.logger.warn(
+          `处理 SSH 档案变更失败：${error instanceof Error ? error.message : String(error)}`,
         );
-      }
+      });
     });
   }
 
   onModuleInit(): void {
     this.monitor.start();
+    void this.recoverInterruptedStates(true).catch((error: unknown) => {
+      this.logger.warn(
+        `恢复中断的 SSH 目标状态失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
   }
 
   onModuleDestroy(): void {
     this.destroyed = true;
+    this.unsubscribeProfiles();
     this.monitor.stop();
     for (const targetId of Array.from(this.meta.keys())) {
       void this.tunnels.close(targetId).catch(() => undefined);
@@ -178,9 +205,20 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
     this.workspaceBrokerPortProvider = provider;
   }
 
-  /** Structural bridge methods used by WorkerRuntimeService. */
+  /**
+   * Structural bridge method used by WorkerRuntimeService. Idempotent: an already
+   * healthy connected target is never re-tunneled (which would drop live Workers).
+   */
   async ensureRunning(targetId: string): Promise<SshTargetInfo> {
     return this.start(targetId);
+  }
+
+  private async isHealthyConnected(targetId: string): Promise<boolean> {
+    const { vm } = await this.requireTarget(targetId);
+    if (vm.power_state !== "running") return false;
+    const meta = this.ensureMeta(targetId);
+    if (!meta.controlClient || !meta.localWorkerPort) return false;
+    return this.probeLocalHealth(meta.localWorkerPort);
   }
 
   /** Fixed, short-timeout remote command execution used by Worker preflight. */
@@ -222,6 +260,7 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
     if (!cfg) {
       throw new PersistenceError("unavailable", `SSH 目标缺少配置记录：${targetId}`);
     }
+    this.ensureMeta(targetId).profileId = cfg.profile_id;
     return { vm, cfg };
   }
 
@@ -250,40 +289,22 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
     input: { name?: string; defaultWorkspacePath?: string } = {},
   ): Promise<{ targetId: string; created: boolean }> {
     const profile = await this.profiles.requireRow(profileId);
-    const defaultWorkspace = this.validateWorkspacePath(
-      input.defaultWorkspacePath !== undefined
-        ? input.defaultWorkspacePath
-        : profile.default_workspace_path,
-    );
     const existing = await this.db
       .selectFrom("ssh_target_configs")
       .selectAll()
       .where("profile_id", "=", profileId)
       .executeTakeFirst();
     if (existing) {
-      if (input.name !== undefined || defaultWorkspace !== null) {
-        const name =
-          input.name !== undefined ? this.normalizeTargetName(input.name, profile) : undefined;
-        await this.db.transaction().execute(async (trx) => {
-          if (name) {
-            await trx
-              .updateTable("vm_instances")
-              .set({ name })
-              .where("id", "=", existing.vm_id)
-              .execute();
-          }
-          if (defaultWorkspace !== null) {
-            await trx
-              .updateTable("ssh_target_configs")
-              .set({ default_workspace_path: defaultWorkspace, updated_at: nowIso() })
-              .where("vm_id", "=", existing.vm_id)
-              .execute();
-          }
-        });
-      }
+      // Idempotent lookup: opening a terminal or re-adding a linked profile must
+      // never overwrite the target's own name or default workspace directory.
       return { targetId: existing.vm_id, created: false };
     }
 
+    const defaultWorkspace = this.validateWorkspacePath(
+      input.defaultWorkspacePath !== undefined
+        ? input.defaultWorkspacePath
+        : profile.default_workspace_path,
+    );
     const targetId = randomUUID();
     const localStorageRoot = path.join(this.database.layout.vms, targetId);
     await mkdir(localStorageRoot, { recursive: true, mode: 0o700 });
@@ -362,6 +383,18 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
     if (typeof input !== "object" || input === null)
       throw new PersistenceError("validation_failed", "配置必须是对象");
     const patch: Record<string, unknown> = { updated_at: nowIso() };
+    let nextName: string | null = null;
+    if (input.name !== undefined) {
+      if (
+        typeof input.name !== "string" ||
+        !input.name.trim() ||
+        input.name.trim().length > 64 ||
+        /[\r\n\0]/.test(input.name)
+      ) {
+        throw new PersistenceError("validation_failed", "目标名称必须为 1～64 个字符且不含换行");
+      }
+      nextName = input.name.trim();
+    }
     if (input.defaultWorkspacePath !== undefined) {
       patch.default_workspace_path =
         input.defaultWorkspacePath === null
@@ -420,11 +453,22 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
       .set(patch as never)
       .where("vm_id", "=", targetId)
       .execute();
+    if (nextName !== null) {
+      await this.db
+        .updateTable("vm_instances")
+        .set({ name: nextName })
+        .where("id", "=", targetId)
+        .execute();
+    }
     return this.getInfo(targetId);
   }
 
   async rebindProfile(targetId: string, profileId: string): Promise<SshTargetInfo> {
-    const { vm } = await this.requireTarget(targetId);
+    await this.recoverInterruptedStates(false);
+    const { vm, cfg } = await this.requireTarget(targetId);
+    if (this.inFlight.has(targetId)) {
+      throw new PersistenceError("conflict", "目标正在连接中，请稍后再更换绑定的连接档案");
+    }
     if (vm.power_state !== "stopped" && vm.power_state !== "error") {
       throw new PersistenceError("conflict", "请先断开 SSH 目标连接后再更换绑定的连接档案");
     }
@@ -455,7 +499,7 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
         host: profile.host,
         port: profile.port,
         username: profile.username,
-        default_workspace_path: profile.default_workspace_path,
+        default_workspace_path: cfg.default_workspace_path ?? profile.default_workspace_path,
         desired_state: "disconnected",
         updated_at: nowIso(),
       })
@@ -493,6 +537,7 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
       (phase === "error" || vm.provisioning_state === "failed" ? vm.provisioning_message : null);
     return {
       targetId,
+      name: vm.name,
       profileId: cfg.profile_id,
       profileName: profile?.name ?? null,
       host: cfg.host,
@@ -507,6 +552,19 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
       desiredState: cfg.desired_state === "connected" ? "connected" : "disconnected",
       connectionPhase: phaseValue,
       progressMessage: progress,
+      progressStep:
+        phaseValue === "connecting"
+          ? meta.progressStep
+          : phaseValue === "connected"
+            ? "ready"
+            : null,
+      progressPercent:
+        phaseValue === "connecting"
+          ? meta.progressPercent
+          : phaseValue === "connected"
+            ? 100
+            : null,
+      hostKeyChallenge: phaseValue === "connecting" ? null : (meta.hostKeyChallenge ?? null),
       lastError: lastError ? scrubSshError(lastError, [], 1000) : null,
       workerRpcHealthy: meta.workerRpcHealthy && vm.power_state === "running",
       remoteArch: meta.remoteArch,
@@ -559,8 +617,50 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  start(targetId: string): Promise<SshTargetInfo> {
+  start(targetId: string, options: { force?: boolean } = {}): Promise<SshTargetInfo> {
+    const existing = this.inFlight.get(targetId);
+    if (existing) return existing;
+    if (!options.force) {
+      return (async () => {
+        if (await this.isHealthyConnected(targetId)) return this.getInfo(targetId);
+        return this.runConnect(targetId, false);
+      })();
+    }
     return this.runConnect(targetId, false);
+  }
+
+  /** Non-blocking connect entry: returns immediately with connectionPhase=connecting. */
+  async requestConnect(
+    targetId: string,
+    options: { force?: boolean } = {},
+  ): Promise<SshTargetInfo> {
+    const { cfg } = await this.requireTarget(targetId);
+    if (!cfg.profile_id) await this.profileForTarget(targetId);
+    if (
+      !this.inFlight.has(targetId) &&
+      options.force !== true &&
+      (await this.isHealthyConnected(targetId))
+    ) {
+      return this.getInfo(targetId);
+    }
+    if (!this.inFlight.has(targetId)) {
+      const meta = this.ensureMeta(targetId);
+      meta.progressStep = "login";
+      meta.progressPercent = 5;
+      meta.lastProgressMessage = null;
+      meta.lastProgressWriteAt = 0;
+      meta.stateSince = Date.now();
+      await this.persistState(targetId, {
+        power_state: "starting",
+        guest_health: "unknown",
+        provisioning_state: "installing",
+        provisioning_message: "正在连接 SSH 主机…",
+        desired_state: "connected",
+        clearError: true,
+      });
+      void this.runConnect(targetId, false).catch(() => undefined);
+    }
+    return this.getInfo(targetId);
   }
 
   /** Fixed server-side paths to bundled node/exec-runner/verify-evidence/shell on the remote host. */
@@ -654,7 +754,17 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
     if (this.destroyed) throw new PersistenceError("unavailable", "控制平面正在关闭");
     const wasOfflineDisconnected = initialVm.provisioning_message === OFFLINE_DISCONNECTED_MESSAGE;
     const meta = this.ensureMeta(targetId);
+    const connectToken = meta.connectToken;
     meta.lastError = null;
+    meta.hostKeyChallenge = null;
+    meta.progressStep = "login";
+    meta.progressPercent = 5;
+    meta.stateSince = Date.now();
+    const assertNotCancelled = (): void => {
+      if (this.destroyed || meta.connectToken !== connectToken) {
+        throw new SshConnectCancelledError();
+      }
+    };
     await this.persistState(targetId, {
       power_state: "starting",
       guest_health: "unknown",
@@ -679,6 +789,7 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
         .where("vm_id", "=", targetId)
         .execute();
 
+      assertNotCancelled();
       const preflight = await this.installer.preflight(targetId);
       this.installer.assertSupported(preflight);
       meta.remoteArch = preflight.unameM;
@@ -704,10 +815,55 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
         .where("vm_id", "=", targetId)
         .execute();
 
+      // Fail fast on local bundle / SFTP / forwarding / noexec / disk issues before
+      // spending bandwidth uploading an ~83 MB runtime archive.
+      if (typeof this.installer.localBundleCheck === "function") {
+        const bundleCheck = await this.installer.localBundleCheck();
+        if (!bundleCheck.ok) {
+          throw new PersistenceError(
+            "unavailable",
+            `本机运行时安装包未就绪：${bundleCheck.detail}`,
+          );
+        }
+      }
+      assertNotCancelled();
+      await this.setProgress(targetId, "workspace", 25, "正在检查远端工作目录、SFTP 与端口转发…");
+      if (
+        typeof this.installer.runDeploymentChecks === "function" &&
+        typeof this.connections.withOpsClient === "function"
+      ) {
+        try {
+          const deployChecks = await this.connections.withOpsClient(targetId, (client) =>
+            this.installer.runDeploymentChecks(client, preflight, {
+              stateRoot,
+              workspacePath: defaultWorkspace,
+              createWorkspace: true,
+              localForwardTestPort: remoteWorkerPort,
+              checkLocalBundle: false, // already verified above
+            }),
+          );
+          if (!deployChecks.ok) {
+            throw new PersistenceError(
+              "validation_failed",
+              `远端部署预检未通过：\n- ${deployChecks.failures.join("\n- ")}`,
+              { checks: deployChecks.checks },
+            );
+          }
+        } catch (error) {
+          if (error instanceof PersistenceError) throw error;
+          // Probe transport hiccup: preflight already passed, log and continue to install.
+          this.logger.warn(
+            `SSH 部署扩展预检执行异常（继续部署流程）：${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+      assertNotCancelled();
+      await this.setProgress(targetId, "runtime", 30, "正在检查远端运行时版本…");
+
       const installed = this.options.skipBundleInstall
         ? this.syntheticInstalled(stateRoot)
         : await this.installer.ensureInstalled(targetId, stateRoot, preflight.hasSha256sum, (msg) =>
-            this.persistProgress(targetId, msg),
+            this.handleInstallProgress(targetId, msg),
           );
       meta.installed = installed;
       await this.installer.ensureRemoteDirs(targetId, [
@@ -715,6 +871,8 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
         path.posix.join(stateRoot, "logs"),
       ]);
 
+      assertNotCancelled();
+      await this.setProgress(targetId, "tunnel", 82, "正在建立本地与反向加密隧道…");
       // Open dedicated tunnel control connection (kept separate from ops pool and terminal).
       const controlConn = await this.connections.openDedicatedForTarget(targetId);
       const workspaceLocalPort = this.workspaceBrokerPortProvider
@@ -757,7 +915,8 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
         .where("vm_id", "=", targetId)
         .execute();
 
-      await this.persistProgress(targetId, "正在配置远端 Worker RPC 令牌与 Supervisor…");
+      assertNotCancelled();
+      await this.setProgress(targetId, "agent", 86, "正在配置远端 Worker RPC 令牌与 Supervisor…");
       const token = randomBytes(32).toString("base64url");
       const localTokenFile = path.join(initialVm.storage_root, "worker-rpc.token");
       await this.writeLocalSecretFile(localTokenFile, token);
@@ -790,7 +949,8 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
         0o600,
       );
 
-      await this.persistProgress(targetId, "正在启动或确认远端 Worker Supervisor…");
+      assertNotCancelled();
+      await this.setProgress(targetId, "agent", 90, "正在启动或确认远端 Worker Supervisor…");
       const status = await this.readRemoteStatus(controlConn.client, supervisorConfig.statusPath);
       const existingSupervisorPid =
         status &&
@@ -819,11 +979,20 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
             controlConn.client,
             existingSupervisorPid,
             installed.supervisor,
+            stateRoot,
           );
+          reusable = false;
         }
       }
 
       if (!reusable) {
+        // Clear orphaned Worker RPC processes from earlier crashed runs of this
+        // stateRoot so they cannot hold remoteWorkerPort or answer our handshake.
+        if (!this.options.skipBundleInstall) {
+          await this.cleanupOrphanWorkerProcesses(controlConn.client, stateRoot).catch(
+            () => undefined,
+          );
+        }
         // Skip spawning in pure unit tests that inject skipBundleInstall and fake Worker RPC directly.
         if (!this.options.skipBundleInstall) {
           const supervisorLog = path.posix.join(stateRoot, "logs", "supervisor.log");
@@ -836,6 +1005,7 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
         }
       }
 
+      await this.setProgress(targetId, "agent", 94, "正在等待远端 Agent 进程握手…");
       if (!this.options.skipBundleInstall) {
         await this.waitForWorkerRpc(
           targetId,
@@ -843,13 +1013,24 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
           localTokenFile,
           controlConn.client,
           supervisorConfig.logPath,
+          {
+            installed,
+            stateRoot,
+            remoteWorkerPort,
+            isCancelled: () => meta.connectToken !== connectToken || this.destroyed,
+          },
         );
       }
 
+      assertNotCancelled();
       meta.workerRpcHealthy = true;
       meta.lastError = null;
+      meta.hostKeyChallenge = null;
       meta.healthFailCount = 0;
       meta.nextReconnectAt = 0;
+      meta.reconnectAttempts = 0;
+      meta.progressStep = "ready";
+      meta.progressPercent = 100;
       const now = nowIso();
       await this.db
         .updateTable("ssh_target_configs")
@@ -883,6 +1064,26 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
       }
       await this.connections.closeOpsForTarget(targetId).catch(() => undefined);
       meta.workerRpcHealthy = false;
+      meta.progressStep = null;
+      meta.progressPercent = null;
+
+      if (error instanceof SshConnectCancelledError) {
+        meta.nextReconnectAt = 0;
+        if (!this.destroyed) {
+          const { cfg: latestCfg } = await this.requireTarget(targetId).catch(() => ({ cfg }));
+          await this.persistState(targetId, {
+            power_state: "stopped",
+            guest_health: "unknown",
+            provisioning_state: "none",
+            provisioning_message: null,
+            desired_state: latestCfg.desired_state === "connected" ? "connected" : "disconnected",
+            clearError: true,
+          });
+        }
+        if (this.destroyed) throw error;
+        return this.getInfo(targetId);
+      }
+
       // If remote worker port collided, clear preferred port so next click picks a new random one.
       if (
         error instanceof Error &&
@@ -896,9 +1097,29 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
       }
       const msg = scrubSshError(error, [], 1000);
       meta.lastError = msg;
+      const details =
+        error instanceof PersistenceError
+          ? (error.details as { reason?: unknown } | undefined)
+          : undefined;
+      if (details?.reason === "ssh_host_key_untrusted") {
+        meta.hostKeyChallenge =
+          error instanceof PersistenceError ? (error.details as SshHostKeyChallengeDetails) : null;
+      } else {
+        meta.hostKeyChallenge = null;
+      }
       const canRetryAuto =
-        autoReconnect && error instanceof PersistenceError && error.code === "unavailable";
-      meta.nextReconnectAt = canRetryAuto ? Date.now() + 15_000 : 0;
+        autoReconnect &&
+        error instanceof PersistenceError &&
+        error.code === "unavailable" &&
+        details?.reason !== "ssh_auth_failed" &&
+        !meta.hostKeyChallenge;
+      if (canRetryAuto) {
+        meta.reconnectAttempts += 1;
+        const backoffMs = Math.min(120_000, 15_000 * 2 ** Math.min(meta.reconnectAttempts - 1, 3));
+        meta.nextReconnectAt = Date.now() + backoffMs;
+      } else {
+        meta.nextReconnectAt = 0;
+      }
       await this.persistState(targetId, {
         power_state: "error",
         guest_health: "unreachable",
@@ -917,6 +1138,13 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
     options: { stopRemoteWorker?: boolean; markDesired?: boolean } = {},
   ): Promise<void> {
     await this.requireTarget(targetId);
+    const meta = this.ensureMeta(targetId);
+    // Invalidate any in-flight performConnect loop before awaiting slow cleanup.
+    meta.connectToken += 1;
+    meta.nextReconnectAt = 0;
+    meta.hostKeyChallenge = null;
+    meta.progressStep = null;
+    meta.progressPercent = null;
     if (options.markDesired !== false) {
       await this.db
         .updateTable("ssh_target_configs")
@@ -925,11 +1153,17 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
         .execute();
     }
     await this.updateVmRow(targetId, { power_state: "stopping" });
-    const meta = this.ensureMeta(targetId);
     if (options.stopRemoteWorker !== false) {
       await this.stopRemoteSupervisorBestEffort(targetId).catch(() => undefined);
     }
     await this.tunnels.close(targetId).catch(() => undefined);
+    if (meta.controlClient) {
+      try {
+        meta.controlClient.end();
+      } catch {
+        // already closed
+      }
+    }
     meta.controlClient = null;
     meta.localWorkerPort = null;
     meta.modelBrokerBaseUrl = null;
@@ -946,6 +1180,171 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
       clearError: true,
     });
     await this.tasks.reconcileVm(targetId).catch(() => undefined);
+  }
+
+  /**
+   * Recover targets left in starting/stopping by a process crash/restart (or a
+   * hung transition with no live in-flight promise). Never leaves a target
+   * permanently showing a disabled "连接中/断开中" button.
+   */
+  async recoverInterruptedStates(initial = false): Promise<number> {
+    const rows = await this.db
+      .selectFrom("vm_instances")
+      .innerJoin("ssh_target_configs", "ssh_target_configs.vm_id", "vm_instances.id")
+      .select([
+        "vm_instances.id as id",
+        "vm_instances.power_state as power_state",
+        "ssh_target_configs.desired_state as desired_state",
+        "ssh_target_configs.profile_id as profile_id",
+      ])
+      .where("vm_instances.target_kind", "=", "ssh")
+      .execute();
+
+    let recovered = 0;
+    for (const row of rows) {
+      if (this.inFlight.has(row.id)) continue;
+      const meta = this.ensureMeta(row.id);
+      const now = Date.now();
+      const isTransient = row.power_state === "starting" || row.power_state === "stopping";
+      const staleDesiredRunning =
+        initial &&
+        row.power_state === "running" &&
+        meta.controlClient === null &&
+        row.desired_state === "connected";
+      const staleTransient =
+        isTransient &&
+        (initial ||
+          now - meta.stateSince >
+            (row.power_state === "starting" ? STARTING_WATCHDOG_MS : STOPPING_WATCHDOG_MS));
+      if (!staleTransient && !staleDesiredRunning) continue;
+
+      meta.connectToken += 1;
+      meta.controlClient = null;
+      meta.localWorkerPort = null;
+      meta.workerRpcHealthy = false;
+      meta.progressStep = null;
+      meta.progressPercent = null;
+      meta.lastProgressMessage = null;
+      meta.healthFailCount = 0;
+      await this.tunnels.close(row.id).catch(() => undefined);
+      await this.connections.closeOpsForTarget(row.id).catch(() => undefined);
+
+      if (row.desired_state === "connected" && row.profile_id) {
+        meta.nextReconnectAt = now + (initial ? 1_500 : 3_000);
+        await this.persistState(row.id, {
+          power_state: "stopped",
+          guest_health: "unknown",
+          provisioning_state: "none",
+          provisioning_message: initial
+            ? "控制平面重启后正在恢复 SSH 连接…"
+            : "检测到中断的连接状态，已自动恢复待连接，即将重连…",
+          desired_state: "connected",
+          clearError: true,
+        });
+      } else {
+        meta.nextReconnectAt = 0;
+        await this.persistState(row.id, {
+          power_state: "stopped",
+          guest_health: "unknown",
+          provisioning_state: "none",
+          provisioning_message: null,
+          desired_state: "disconnected",
+          clearError: true,
+        });
+      }
+      recovered += 1;
+    }
+    return recovered;
+  }
+
+  private async handleProfileChange(event: SshProfileChangeEvent): Promise<void> {
+    if (event.deleted) {
+      const affected = Array.from(this.meta.entries())
+        .filter(([, m]) => m.profileId === event.profileId)
+        .map(([targetId]) => targetId);
+      for (const targetId of affected) {
+        await this.disconnect(targetId, { stopRemoteWorker: false, markDesired: true }).catch(
+          () => undefined,
+        );
+      }
+      return;
+    }
+
+    const endpointChanged = event.endpointChanged ?? event.connectionChanged ?? false;
+    // Secret/password/key/policy/name/workspace edits do NOT close live tunnels:
+    // existing authenticated SSH sessions remain valid and tasks keep running.
+    if (!endpointChanged) return;
+
+    const rows = await this.db
+      .selectFrom("ssh_target_configs")
+      .innerJoin("vm_instances", "vm_instances.id", "ssh_target_configs.vm_id")
+      .select(["ssh_target_configs.vm_id as id", "vm_instances.power_state as power_state"])
+      .where("ssh_target_configs.profile_id", "=", event.profileId)
+      .execute();
+
+    for (const row of rows) {
+      if (row.power_state !== "running" && !this.inFlight.has(row.id)) continue;
+      const runAfter = async (): Promise<void> => {
+        try {
+          // Keep desired=connected and reuse remote supervisor/workers: only the
+          // endpoint tunnel is rebuilt so active remote processes are not orphaned.
+          await this.disconnect(row.id, { stopRemoteWorker: false, markDesired: false });
+          await this.runConnect(row.id, true);
+        } catch (error) {
+          this.logger.warn(
+            `档案连接地址变更后重连目标失败 (${row.id})：${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      };
+      const pending = this.inFlight.get(row.id);
+      if (pending) {
+        void pending.then(runAfter, runAfter).catch(() => undefined);
+      } else {
+        void runAfter();
+      }
+    }
+  }
+
+  /** Ensure target is connected (idempotently) and its workspace exists and is writable. */
+  async ensureWorkspaceReady(
+    targetId: string,
+    workspacePath?: string | null,
+    options: { create?: boolean; ensureConnected?: boolean } = {},
+  ): Promise<SshWorkspaceCheckResult> {
+    const { vm } = await this.requireTarget(targetId);
+    if (options.ensureConnected !== false && vm.power_state !== "running") {
+      await this.ensureRunning(targetId);
+    }
+    const current = await this.requireTarget(targetId);
+    if (current.vm.power_state !== "running") {
+      throw new PersistenceError("conflict", "SSH 目标尚未连接，请先连接后再检查工作目录");
+    }
+    const targetPath = (workspacePath?.trim() || current.cfg.default_workspace_path || "").trim();
+    if (!targetPath) {
+      throw new PersistenceError("validation_failed", "未指定要检查的远端工作目录");
+    }
+    const meta = this.ensureMeta(targetId);
+    const client = meta.controlClient;
+    if (!client) {
+      throw new PersistenceError("unavailable", "SSH 控制连接不可用，请重新连接目标");
+    }
+    const check = await this.installer.checkDirectoryOnClient(client, targetPath, {
+      create: options.create !== false,
+      label: "工作目录",
+    });
+    if (!check.writable) {
+      throw new PersistenceError(
+        "validation_failed",
+        `远端工作目录不可用（${targetPath}）：${check.detail}。请确认目录存在且当前 SSH 用户有写权限`,
+      );
+    }
+    return {
+      targetId,
+      path: targetPath,
+      created: check.created,
+      writable: check.writable,
+      noexec: check.noexec,
+    };
   }
 
   private async stopRemoteSupervisorBestEffort(targetId: string): Promise<void> {
@@ -972,10 +1371,15 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
         status && typeof status.supervisorPid === "number" && Number.isInteger(status.supervisorPid)
           ? status.supervisorPid
           : null;
-      if (!versionDir || !isSafePosixPath(versionDir) || !pid || pid <= 1) return;
-      const supervisorPath = path.posix.join(versionDir, "remote", "supervisor.mjs");
-      if (!posixUnderBundles(supervisorPath, stateRoot)) return;
-      await this.stopVerifiedSupervisor(conn.client, pid, supervisorPath);
+      const supervisorPath =
+        versionDir && isSafePosixPath(versionDir)
+          ? path.posix.join(versionDir, "remote", "supervisor.mjs")
+          : null;
+      if (supervisorPath && posixUnderBundles(supervisorPath, stateRoot) && pid && pid > 1) {
+        await this.stopVerifiedSupervisor(conn.client, pid, supervisorPath, stateRoot);
+      } else {
+        await this.cleanupOrphanWorkerProcesses(conn.client, stateRoot).catch(() => undefined);
+      }
     } finally {
       try {
         conn.client.end();
@@ -1026,6 +1430,7 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
 
   private async healthTick(): Promise<void> {
     if (this.destroyed) return;
+    await this.recoverInterruptedStates(false).catch(() => undefined);
     const rows = await this.db
       .selectFrom("vm_instances")
       .innerJoin("ssh_target_configs", "ssh_target_configs.vm_id", "vm_instances.id")
@@ -1035,6 +1440,7 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
         "vm_instances.guest_health as guest_health",
         "ssh_target_configs.desired_state as desired_state",
         "ssh_target_configs.local_worker_port as local_worker_port",
+        "ssh_target_configs.profile_id as profile_id",
       ])
       .where("vm_instances.target_kind", "=", "ssh")
       .execute();
@@ -1043,7 +1449,10 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
       if (this.inFlight.has(row.id) || this.destroyed) continue;
       const meta = this.ensureMeta(row.id);
       const now = Date.now();
-      if (row.power_state === "running") {
+      if (
+        row.power_state === "running" &&
+        (meta.controlClient !== null || meta.nextReconnectAt === 0)
+      ) {
         const healthy = await this.probeLocalHealth(row.local_worker_port ?? meta.localWorkerPort);
         meta.workerRpcHealthy = healthy;
         if (healthy) {
@@ -1051,7 +1460,11 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
           if (row.guest_health !== "healthy") {
             await this.updateVmRow(row.id, { guest_health: "healthy" });
           }
-        } else {
+          continue;
+        }
+        // If a reconnect timer is already armed (e.g. offline worker unreachable),
+        // fall through to the reconnect scheduler below instead of skipping it.
+        if (meta.nextReconnectAt === 0) {
           meta.healthFailCount += 1;
           if (meta.healthFailCount >= 3) {
             meta.healthFailCount = 0;
@@ -1059,16 +1472,29 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
             await this.tunnels.close(row.id).catch(() => undefined);
             await this.handleTunnelsUnexpectedCloseStateOnly(row.id);
           }
+          continue;
         }
-        continue;
       }
       if (
         row.desired_state === "connected" &&
+        row.profile_id &&
         meta.nextReconnectAt > 0 &&
         meta.nextReconnectAt <= now
       ) {
         meta.nextReconnectAt = now + 60_000;
         void this.runConnect(row.id, true).catch(() => undefined);
+        continue;
+      }
+      // Desired-connected stopped targets (e.g. cleared timer after recovery) get
+      // a bounded delayed reconnect instead of sitting stopped forever.
+      if (
+        row.desired_state === "connected" &&
+        row.profile_id &&
+        row.power_state === "stopped" &&
+        meta.nextReconnectAt === 0 &&
+        !meta.hostKeyChallenge
+      ) {
+        meta.nextReconnectAt = now + 30_000;
       }
     }
   }
@@ -1155,11 +1581,34 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
     tokenFile: string,
     controlClient: Client,
     remoteLogPath: string,
+    ownershipContext?: {
+      installed: InstalledRuntimeInfo;
+      stateRoot: string;
+      remoteWorkerPort: number;
+      isCancelled?: () => boolean;
+    },
   ): Promise<void> {
-    const deadline = Date.now() + 45_000;
+    const deadline = Date.now() + 60_000;
+    const startedAt = Date.now();
     const baseUrl = `http://127.0.0.1:${localPort}`;
     let lastError = "";
+    let cleanupRounds = 0;
+    let lastProgressAt = 0;
     while (Date.now() < deadline) {
+      if (ownershipContext?.isCancelled?.() || this.destroyed) {
+        throw new SshConnectCancelledError();
+      }
+      if (Date.now() - lastProgressAt >= 4_000) {
+        lastProgressAt = Date.now();
+        const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+        const pct = Math.min(98, 94 + Math.floor(elapsedSec / 8));
+        this.ensureMeta(targetId).progressPercent = pct;
+        await this.persistProgress(
+          targetId,
+          `正在等待远端 Agent 进程握手（已等待 ${elapsedSec} 秒）…`,
+          true,
+        );
+      }
       if (await this.probeLocalHealth(localPort)) {
         try {
           const rpc = new WorkerRpcClient({ baseUrl, tokenFile });
@@ -1170,6 +1619,31 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
             handshake.sessionVersion === PI_SESSION_FORMAT_VERSION &&
             handshake.features?.includes("workspace_broker")
           ) {
+            if (ownershipContext) {
+              const check = await this.checkSupervisorOwnership(
+                controlClient,
+                ownershipContext.installed,
+                ownershipContext.stateRoot,
+                ownershipContext.remoteWorkerPort,
+              ).catch(() => ({
+                verified: null as boolean | null,
+                squatters: [] as number[],
+                summary: "",
+              }));
+              if (check.verified === false) {
+                lastError = check.summary || "远端端口当前由旧进程占用";
+                if (check.squatters.length > 0 && cleanupRounds < 3) {
+                  cleanupRounds += 1;
+                  await execOnClient(
+                    controlClient,
+                    `kill -KILL ${check.squatters.map((p) => String(p)).join(" ")} 2>/dev/null || true`,
+                    { timeoutMs: 5_000, maxOutputBytes: 256 },
+                  ).catch(() => undefined);
+                }
+                await new Promise((resolve) => setTimeout(resolve, 500));
+                continue;
+              }
+            }
             return;
           }
           throw new PersistenceError(
@@ -1219,23 +1693,86 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
     client: Client,
     pid: number,
     supervisorPath: string,
+    stateRoot?: string,
   ): Promise<void> {
-    if (!(await this.isVerifiedSupervisor(client, pid, supervisorPath))) return;
+    if (!(await this.isVerifiedSupervisor(client, pid, supervisorPath))) {
+      if (stateRoot) {
+        await this.cleanupOrphanWorkerProcesses(client, stateRoot).catch(() => undefined);
+      }
+      return;
+    }
     await execOnClient(client, `kill -TERM ${pid} 2>/dev/null || true`, { timeoutMs: 5_000 });
-    for (let i = 0; i < 12; i += 1) {
+    let exited = false;
+    // Supervisor's graceful path gives its worker group 8s and hard-exits by 10s;
+    // wait slightly longer before SIGKILL so we never orphan a live Worker RPC.
+    for (let i = 0; i < 26; i += 1) {
       const alive = await execOnClient(client, `if kill -0 ${pid} 2>/dev/null; then printf 1; fi`, {
         timeoutMs: 3_000,
         maxOutputBytes: 16,
       });
-      if (!alive.stdout.includes("1")) return;
+      if (!alive.stdout.includes("1")) {
+        exited = true;
+        break;
+      }
       await new Promise((resolve) => setTimeout(resolve, 400));
     }
     // Still our exact supervisor script? Escalate to SIGKILL on verified PID only.
-    if (await this.isVerifiedSupervisor(client, pid, supervisorPath)) {
+    if (!exited && (await this.isVerifiedSupervisor(client, pid, supervisorPath))) {
       await execOnClient(client, `kill -KILL ${pid} 2>/dev/null || true`, {
         timeoutMs: 5_000,
       }).catch(() => undefined);
     }
+    if (stateRoot) {
+      await this.cleanupOrphanWorkerProcesses(client, stateRoot).catch(() => undefined);
+    }
+  }
+
+  /** Kill leftover worker-rpc-main processes under <stateRoot>/bundles only (never touch unrelated PIDs). */
+  private async cleanupOrphanWorkerProcesses(client: Client, stateRoot: string): Promise<void> {
+    if (!isSafePosixPath(stateRoot, 400)) return;
+    const prefixPattern = `${posixQuote(`${stateRoot}/bundles/`)}*/worker-rpc-main.js`;
+    const tmpBase = `/tmp/.aib-oc-${process.pid}-${randomBytes(3).toString("hex")}`;
+    const script = [
+      `t=${posixQuote(tmpBase)}`,
+      'pids=""',
+      'for d in /proc/[0-9]*; do p=${d#/proc/}; case "$p" in (*[!0-9]*|"") continue ;; esac; [ "$p" -le 1 ] && continue; [ "$p" = "$$" ] && continue; c="$t.$p"; if tr \'\\0\' \'\\n\' < "$d/cmdline" > "$c" 2>/dev/null; then hit=0; while IFS= read -r a; do case "$a" in ' +
+        prefixPattern +
+        ') hit=1; break ;; esac; done < "$c"; if [ "$hit" = "1" ]; then pids="$pids $p"; fi; fi; rm -f -- "$c" 2>/dev/null || true; done',
+      'for p in $pids; do kill -TERM "$p" 2>/dev/null || true; done',
+      "sleep 1",
+      'for p in $pids; do if [ -r "/proc/$p/cmdline" ]; then kill -KILL "$p" 2>/dev/null || true; fi; done',
+      'printf "DONE\\n"',
+    ].join("; ");
+    await execOnClient(client, script, { timeoutMs: 15_000, maxOutputBytes: 1024 });
+  }
+
+  private async checkSupervisorOwnership(
+    client: Client,
+    installed: InstalledRuntimeInfo,
+    stateRoot: string,
+    remoteWorkerPort: number,
+  ): Promise<{ verified: boolean | null; squatters: number[]; summary: string }> {
+    const statusPath = path.posix.join(stateRoot, "status.json");
+    const cmd = `${posixQuote(installed.nodeBin)} -e ${posixQuote(SUPERVISOR_OWNERSHIP_PROBE_SOURCE)} ${posixQuote(statusPath)} ${remoteWorkerPort} ${posixQuote(installed.supervisor)} ${posixQuote(installed.workerMain)}`;
+    const res = await execOnClient(client, cmd, { timeoutMs: 6_000, maxOutputBytes: 64 * 1024 });
+    const parsed = parseSupervisorOwnershipProbe(res.stdout);
+    if (!parsed) return { verified: null, squatters: [], summary: "" };
+    const owners = parsed.owners;
+    const portOk = owners.length === 0 || owners.some((o) => o.pid === parsed.wpid);
+    const verified = parsed.state === "running" && parsed.sOk && parsed.wOk && portOk;
+    const squatters = verified
+      ? []
+      : owners
+          .filter((o) => o.worker && o.pid !== parsed.wpid && o.pid !== parsed.spid && o.pid > 1)
+          .map((o) => o.pid)
+          .filter((p) => Number.isInteger(p) && p > 1 && p <= 4_194_304);
+    return {
+      verified,
+      squatters,
+      summary: verified
+        ? ""
+        : `远端 Worker 与当前 Supervisor 状态未对齐（state=${parsed.state}, supervisorOk=${parsed.sOk}, workerOk=${parsed.wOk}, portOwners=${owners.map((o) => o.pid).join(",") || "unknown"}）`,
+    };
   }
 
   private async probeRemoteWorkerTools(client: Client): Promise<RemoteWorkerToolPaths> {
@@ -1351,6 +1888,42 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
     return Number.isInteger(raw) && raw > 0 && raw <= 65535 ? raw : 6724;
   }
 
+  private setMetaProgress(
+    targetId: string,
+    step: SshTargetProgressStep,
+    percent: number,
+  ): RuntimeMeta {
+    const meta = this.ensureMeta(targetId);
+    meta.progressStep = step;
+    meta.progressPercent = Math.max(0, Math.min(100, Math.round(percent)));
+    return meta;
+  }
+
+  private async setProgress(
+    targetId: string,
+    step: SshTargetProgressStep,
+    percent: number,
+    message: string,
+  ): Promise<void> {
+    this.setMetaProgress(targetId, step, percent);
+    await this.persistProgress(targetId, message, true);
+  }
+
+  private async handleInstallProgress(targetId: string, message: string): Promise<void> {
+    const meta = this.ensureMeta(targetId);
+    meta.progressStep = "runtime";
+    const pctMatch = /（(\d+)%）/.exec(message);
+    if (pctMatch) {
+      const pct = Math.min(99, Math.max(0, Number(pctMatch[1])));
+      meta.progressPercent = Math.min(80, Math.round(30 + pct * 0.5));
+    } else if (message.includes("已存在") || message.includes("安装完成")) {
+      meta.progressPercent = 80;
+    } else if (meta.progressPercent !== null) {
+      meta.progressPercent = Math.max(meta.progressPercent, 35);
+    }
+    await this.persistProgress(targetId, message);
+  }
+
   private ensureMeta(targetId: string): RuntimeMeta {
     let m = this.meta.get(targetId);
     if (!m) {
@@ -1372,6 +1945,12 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
         lastProgressWriteAt: 0,
         lastProgressMessage: null,
         installed: null,
+        progressStep: null,
+        progressPercent: null,
+        hostKeyChallenge: null,
+        connectToken: 0,
+        stateSince: Date.now(),
+        reconnectAttempts: 0,
       };
       this.meta.set(targetId, m);
     }
@@ -1397,6 +1976,9 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
     const from = current?.power_state ?? "stopped";
     const now = nowIso();
     const powerChanged = from !== patch.power_state;
+    if (powerChanged) {
+      this.ensureMeta(targetId).stateSince = Date.now();
+    }
     await this.db.transaction().execute(async (trx) => {
       await trx
         .updateTable("vm_instances")
@@ -1425,7 +2007,9 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
               vmId: targetId,
               from,
               to: patch.power_state,
-              ...(patch.provisioning_message ? { error: patch.provisioning_message } : {}),
+              ...(patch.power_state === "error" && patch.provisioning_message
+                ? { error: patch.provisioning_message }
+                : {}),
             }),
             created_at: now,
             published_at: null,
@@ -1438,11 +2022,13 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  private async persistProgress(targetId: string, message: string): Promise<void> {
+  private async persistProgress(targetId: string, message: string, force = false): Promise<void> {
     const meta = this.ensureMeta(targetId);
     const nowMs = Date.now();
-    if (meta.lastProgressMessage === message && nowMs - meta.lastProgressWriteAt < 5_000) return;
-    if (nowMs - meta.lastProgressWriteAt < 1_000 && meta.lastProgressMessage !== null) return;
+    if (!force) {
+      if (meta.lastProgressMessage === message && nowMs - meta.lastProgressWriteAt < 5_000) return;
+      if (nowMs - meta.lastProgressWriteAt < 1_000 && meta.lastProgressMessage !== null) return;
+    }
     meta.lastProgressWriteAt = nowMs;
     meta.lastProgressMessage = message;
     await this.db
@@ -1455,12 +2041,14 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
   private async updateVmRow(
     targetId: string,
     patch: {
+      name?: string;
       power_state?: string;
       guest_health?: string;
       provisioning_state?: string;
       provisioning_message?: string | null;
     },
   ): Promise<void> {
+    if (patch.power_state) this.ensureMeta(targetId).stateSince = Date.now();
     await this.db
       .updateTable("vm_instances")
       .set({ ...patch })
@@ -1639,4 +2227,109 @@ function posixUnderBundles(p: string, stateRoot: string): boolean {
     p.endsWith("/remote/supervisor.mjs") &&
     !p.includes("..")
   );
+}
+
+/**
+ * Remote Node one-liner verifying that (a) status.json points at the live
+ * supervisor script and workerMain, and (b) the TCP listener on our forwarded
+ * port belongs to status.workerPid — not an orphaned RPC from a previous run.
+ * Invoked with argv: [statusPath, port, supervisorPath, workerMain].
+ */
+export const SUPERVISOR_OWNERSHIP_PROBE_SOURCE = String.raw`
+'use strict';
+const fs = require('node:fs');
+function argvOf(pid) {
+  try {
+    return fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').split('\0').filter(Boolean);
+  } catch { return null; }
+}
+function listeningInodes(portHex) {
+  const inodes = new Set();
+  for (const file of ['/proc/net/tcp', '/proc/net/tcp6']) {
+    let text = '';
+    try { text = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    for (const line of text.split('\n').slice(1)) {
+      const p = line.trim().split(/\s+/);
+      if (p.length > 9 && p[1] && p[1].split(':')[1] === portHex && p[3] === '0A') inodes.add(p[9]);
+    }
+  }
+  return inodes;
+}
+try {
+  const statusPath = process.argv[1];
+  const port = Number(process.argv[2]);
+  const supervisorPath = process.argv[3];
+  const workerMain = process.argv[4];
+  const status = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
+  const spid = Number(status.supervisorPid);
+  const wpid = Number(status.workerPid);
+  const portHex = port.toString(16).toUpperCase().padStart(4, '0');
+  const sArgv = Number.isInteger(spid) && spid > 1 ? argvOf(spid) : null;
+  const wArgv = Number.isInteger(wpid) && wpid > 1 ? argvOf(wpid) : null;
+  const sOk = Boolean(sArgv && sArgv.includes(supervisorPath));
+  const wOk = Boolean(wArgv && wArgv.includes(workerMain));
+  const inodes = listeningInodes(portHex);
+  const owners = [];
+  if (inodes.size > 0) {
+    for (const entry of fs.readdirSync('/proc')) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      let fds = [];
+      try { fds = fs.readdirSync('/proc/' + entry + '/fd'); } catch { continue; }
+      let hit = false;
+      for (const fd of fds) {
+        try {
+          const link = fs.readlinkSync('/proc/' + entry + '/fd/' + fd);
+          const m = /^socket:\[(\d+)\]$/.exec(link);
+          if (m && inodes.has(m[1])) { hit = true; break; }
+        } catch {}
+      }
+      if (hit) {
+        const a = argvOf(pid) || [];
+        const isWorker = a.some((arg) => /(^|\/)worker-rpc-main(\.js)?$/.test(arg)) || a.some((arg) => arg.endsWith('/worker/dist/worker-rpc-main.js'));
+        owners.push({ pid, worker: isWorker });
+      }
+    }
+  }
+  process.stdout.write(JSON.stringify({ state: String(status.state || ''), spid, wpid, sOk, wOk, owners }) + '\n');
+} catch (err) {
+  process.stdout.write(JSON.stringify({ error: String((err && err.message) || err) }) + '\n');
+}
+`.trim();
+
+export function parseSupervisorOwnershipProbe(stdout: string): {
+  state: string;
+  spid: number;
+  wpid: number;
+  sOk: boolean;
+  wOk: boolean;
+  owners: Array<{ pid: number; worker: boolean }>;
+} | null {
+  const lines = String(stdout ?? "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    try {
+      const raw: unknown = JSON.parse(lines[i]!);
+      if (!raw || typeof raw !== "object") continue;
+      const r = raw as Record<string, unknown>;
+      if (typeof r.state !== "string" || !Array.isArray(r.owners)) continue;
+      const owners = (r.owners as unknown[])
+        .filter((o): o is { pid: unknown; worker: unknown } => Boolean(o && typeof o === "object"))
+        .map((o) => ({ pid: Number(o.pid), worker: o.worker === true }))
+        .filter((o) => Number.isInteger(o.pid) && o.pid > 1 && o.pid <= 4_194_304);
+      return {
+        state: r.state,
+        spid: Number(r.spid),
+        wpid: Number(r.wpid),
+        sOk: r.sOk === true,
+        wOk: r.wOk === true,
+        owners,
+      };
+    } catch {
+      // try previous line
+    }
+  }
+  return null;
 }

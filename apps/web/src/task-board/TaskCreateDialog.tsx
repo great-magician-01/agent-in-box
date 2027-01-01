@@ -54,6 +54,13 @@ export function TaskCreateDialog({
 }): React.JSX.Element {
   const selectedBinding =
     selectedProject?.bindings.find((item) => item.vm.id === selectedVmId) ?? null;
+  const targetWorkers = (board?.workers ?? []).filter(
+    (worker) =>
+      worker.projectId === selectedProject?.project.id &&
+      worker.vmId === selectedVmId &&
+      worker.archivedAt === null &&
+      ["idle", "running", "starting", "restoring"].includes(worker.status),
+  );
   return (
     <div
       className="dlg-backdrop"
@@ -105,14 +112,14 @@ export function TaskCreateDialog({
                     {item.vm.name} · {item.vm.targetKind === "ssh" ? "SSH 远程主机 · " : ""}
                     {executionTargetStatusLabel(item.vm)}
                     {item.vm.targetKind === "ssh" && item.vm.powerState !== "running"
-                      ? "（启动时自动连接）"
+                      ? "（连接后可执行）"
                       : ""}
                   </option>
                 ))}
               </Select>
               {selectedBinding?.vm.targetKind === "ssh" &&
               selectedBinding.vm.powerState !== "running" ? (
-                <span className="field-help">SSH 主机 · 未连接（启动时自动连接）</span>
+                <span className="field-help">SSH 主机 · 未连接，请先在「虚拟机」页连接主机</span>
               ) : null}
             </label>
             <label className="field">
@@ -211,12 +218,21 @@ export function TaskCreateDialog({
             </label>
           </div>
           <p className="field-help">
-            停止虚拟机上的任务会进入「等待虚拟机」；资源预算不足时进入「等待资源」；
-            依赖未完成时保持「已创建」。任务仍由服务端队列和 Worker 认领执行。
+            {selectedVmId
+              ? targetWorkers.length > 0
+                ? `该目标当前有 ${targetWorkers.length} 个可用或正在启动的 Worker，创建后将优先复用并按虚拟机队列执行。`
+                : "该目标当前还没有运行中的 Worker，创建任务后会自动复用归档或新建合适的受管 Worker。"
+              : "任务创建后会自动准备合适的 Worker。"}
+          </p>
+          <p className="field-help">
+            任务创建后会自动准备受管 Worker（不绕过审批与授权），并在详情页显示准备进度。
+            停止的虚拟机按自动启动策略处理：手动策略需先启动虚拟机，目标就绪后 Worker
+            会自动启动并认领。
+            准备失败可在任务详情重试，不会重复创建任务。依赖未完成时保持「已创建」。
           </p>
         </div>
         <div className="dlg-foot">
-          <button type="button" className="secondary" onClick={closeCreate}>
+          <button type="button" className="secondary" onClick={closeCreate} disabled={busy}>
             取消
           </button>
           <button
@@ -224,7 +240,7 @@ export function TaskCreateDialog({
             className="primary"
             disabled={busy || !canCreate || !selectedVmId || !objective.trim()}
           >
-            创建并入队
+            {busy ? "正在创建…" : "创建并自动准备 Worker"}
           </button>
         </div>
       </form>

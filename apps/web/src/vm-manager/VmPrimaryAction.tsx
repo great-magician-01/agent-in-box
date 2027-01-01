@@ -99,6 +99,19 @@ export function VmPrimaryAction({
     );
   }
   if (selectedPower === "running") {
+    if (selectedView.vm.edition === "server") {
+      return (
+        <button
+          type="button"
+          className="primary"
+          disabled
+          title="服务器版没有图形控制台；请在项目中启动 Worker 使用文件与命令行工具"
+        >
+          <Monitor aria-hidden="true" />
+          运行中（无桌面）
+        </button>
+      );
+    }
     return (
       <button
         type="button"

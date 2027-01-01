@@ -6,6 +6,7 @@ import {
   deriveVmCreatePolicy,
   diskUsagePercent,
   effectivePower,
+  imagesForEdition,
   isAbsolutePath,
   parseInteger,
   windowsImageDefaults,
@@ -144,5 +145,60 @@ describe("VM manager policy", () => {
     const original = { a: 1, b: 2 };
     expect(withoutKey(original, "a")).toEqual({ b: 2 });
     expect(original).toEqual({ a: 1, b: 2 });
+  });
+
+  it("filters images per edition profile and explains missing compatible images", () => {
+    const desktopImg = {
+      ...image("linux"),
+      id: "desk",
+      provisioningProfile: "linux-desktop-worker",
+    };
+    const serverImg = { ...image("linux"), id: "srv", provisioningProfile: "linux-server-worker" };
+    const plainLinux = { ...image("linux"), id: "plain", provisioningProfile: null };
+    const win = image("windows");
+    const all = [desktopImg, serverImg, plainLinux, win];
+
+    expect(imagesForEdition(all, "server").map((item) => item.id)).toEqual(["srv", "plain"]);
+    expect(imagesForEdition(all, "desktop").map((item) => item.id)).toEqual([
+      "desk",
+      "plain",
+      "windows",
+    ]);
+
+    const onlyServerForDesktop = deriveVmCreatePolicy({
+      ...policyInput([serverImg]),
+      editionInput: "desktop",
+    });
+    expect(onlyServerForDesktop.canCreate).toBe(false);
+    expect(onlyServerForDesktop.selectedImageId).toBe("");
+    expect(onlyServerForDesktop.createDisabledReason).toContain("桌面版");
+
+    const onlyDesktopForServer = deriveVmCreatePolicy({
+      ...policyInput([desktopImg]),
+      editionInput: "server",
+    });
+    expect(onlyDesktopForServer.canCreate).toBe(false);
+    expect(onlyDesktopForServer.createDisabledReason).toContain("服务器版");
+  });
+
+  it("explains every disabled reason and blocks memory above physical host budget", () => {
+    expect(
+      deriveVmCreatePolicy({ ...policyInput(), nameInput: "  " }).createDisabledReason,
+    ).toContain("名称");
+    expect(
+      deriveVmCreatePolicy({ ...policyInput(), cpuInput: "0" }).createDisabledReason,
+    ).toContain("CPU");
+    expect(
+      deriveVmCreatePolicy({ ...policyInput(), diskInput: "99999" }).createDisabledReason,
+    ).toContain("磁盘");
+
+    const overMemory = deriveVmCreatePolicy({
+      ...policyInput(),
+      memoryInput: "16",
+      hostReserveBytes: 4 * GIB,
+    });
+    expect(overMemory.canCreate).toBe(false);
+    expect(overMemory.createDisabledReason).toContain("物理内存上限");
+    expect(createVmRequest(overMemory)).toBeNull();
   });
 });

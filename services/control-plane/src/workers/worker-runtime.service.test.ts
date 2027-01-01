@@ -624,7 +624,9 @@ describe("WorkerRuntimeService", () => {
     );
     const task = await harness.tasks.get(prompted.taskId);
     expect(task).toMatchObject({ status: "blocked", errorCode: "awaiting_verification" });
-    expect(harness.connection.prompts).toEqual(["Open the file manager"]);
+    expect(harness.connection.prompts).toHaveLength(1);
+    expect(harness.connection.prompts[0]).toContain("Open the file manager");
+    expect(harness.connection.prompts[0]).toContain("vm_task_complete");
 
     const detail = await harness.tasks.detail(prompted.taskId);
     expect(detail.events.map((event) => event.type)).toEqual(

@@ -55,7 +55,13 @@ export class SshConnectionManager implements OnModuleDestroy {
   ) {
     this.maxOpsClients = Math.max(1, Math.min(8, options.maxOpsClients ?? 4));
     this.profiles.onChange((event) => {
-      void this.closeOpsForProfile(event.profileId).catch(() => undefined);
+      // Metadata/policy/secret-only edits keep existing authenticated tunnels and
+      // in-flight exec channels alive. Only endpoint changes and deletions close pools.
+      const closePools =
+        event.deleted || (event.endpointChanged ?? event.connectionChanged ?? true);
+      if (closePools) {
+        void this.closeOpsForProfile(event.profileId).catch(() => undefined);
+      }
     });
     this.knownHosts.onChange(() => {
       // Trust store changes must not reuse sockets negotiated before the change.
@@ -101,6 +107,14 @@ export class SshConnectionManager implements OnModuleDestroy {
         lastError = error;
         // Host key trust/verification failures are deterministic and never retried on other IPs.
         if (error instanceof PersistenceError && error.code === "conflict" && error.details) {
+          throw error;
+        }
+        // Authentication or local key-format failures also won't succeed on another address
+        // and hammering them can trigger sshd MaxAuthTries / fail2ban lockouts.
+        if (
+          error instanceof PersistenceError &&
+          (error.details as { reason?: unknown } | undefined)?.reason === "ssh_auth_failed"
+        ) {
           throw error;
         }
         if (options.signal?.aborted) throw abortError("SSH 连接已取消");
@@ -346,9 +360,16 @@ export class SshConnectionManager implements OnModuleDestroy {
     signal?: AbortSignal,
   ): Promise<DedicatedConnection> {
     const isPassword = row.auth_type === "password";
+    const isAgent = row.auth_type === "agent";
+    const agentSocket = this.resolveAgentSocket();
     let serverInfo: { keyType: string; fingerprint: string } | null = null;
     let hostKeyError: unknown = null;
+    let unansweredPrompt: string | null = null;
     let settled = false;
+
+    const authHandler: Array<"password" | "publickey" | "keyboard-interactive"> = isPassword
+      ? ["password", "keyboard-interactive"]
+      : ["publickey", "keyboard-interactive", ...(secrets.password ? (["password"] as const) : [])];
 
     const config: ConnectConfig = {
       host: pinnedAddress,
@@ -360,15 +381,16 @@ export class SshConnectionManager implements OnModuleDestroy {
       keepaliveInterval: 15_000,
       keepaliveCountMax: 3,
       agentForward: false,
-      tryKeyboard: isPassword,
-      authHandler: isPassword ? ["password", "keyboard-interactive"] : ["publickey"],
+      tryKeyboard: true,
+      authHandler,
       ...(isPassword && secrets.password !== undefined ? { password: secrets.password } : {}),
-      ...(!isPassword && secrets.privateKey !== undefined
+      ...(row.auth_type === "private_key" && secrets.privateKey !== undefined
         ? { privateKey: secrets.privateKey }
         : {}),
-      ...(!isPassword && secrets.passphrase !== undefined
+      ...(row.auth_type === "private_key" && secrets.passphrase !== undefined
         ? { passphrase: secrets.passphrase }
         : {}),
+      ...(isAgent && agentSocket ? { agent: agentSocket } : {}),
       hostVerifier: (key: Buffer, verify: (valid: boolean) => void) => {
         this.knownHosts
           .verifyHostKey(row.host, row.port, key)
@@ -406,10 +428,21 @@ export class SshConnectionManager implements OnModuleDestroy {
           return;
         }
         const rawMessage = cause instanceof Error ? cause.message : String(cause);
+        const friendly = this.friendlyMessage(rawMessage, { isAgent });
+        const isAuthLike =
+          /all configured authentication methods failed|authentication failed|authentication timeout|encrypted private key|bad passphrase|cannot parse privatekey|too many authentication failures|不支持|私钥|口令/i.test(
+            friendly,
+          );
+        const promptHint =
+          unansweredPrompt && isAuthLike
+            ? `；服务器要求进行交互式输入（提示：${unansweredPrompt}），当前自动模式仅支持密码类提示，请在密码认证档案中保存登录密码或改用私钥/ssh-agent`
+            : "";
+        const details = isAuthLike ? { reason: "ssh_auth_failed" as const } : undefined;
         reject(
           new PersistenceError(
             "unavailable",
-            scrubSshError(new Error(this.friendlyMessage(rawMessage)), allSecretValues, 600),
+            scrubSshError(new Error(`${friendly}${promptHint}`), allSecretValues, 600),
+            details,
           ),
         );
       };
@@ -424,17 +457,39 @@ export class SshConnectionManager implements OnModuleDestroy {
       );
 
       client.on("keyboard-interactive", (_name, _instructions, _lang, prompts, finish) => {
-        if (
-          isPassword &&
-          secrets.password !== undefined &&
-          prompts.length >= 1 &&
-          prompts.length <= 3 &&
-          prompts.every((p) => p.echo === false && /pass(word|phrase)|密码|口令/i.test(p.prompt))
-        ) {
-          finish(prompts.map(() => secrets.password!));
-        } else {
-          finish([]);
+        const list = Array.isArray(prompts) ? prompts : [];
+        const answers: string[] = [];
+        let unsupported: string | null = null;
+        for (const prompt of list) {
+          const text = typeof prompt?.prompt === "string" ? prompt.prompt : "";
+          if (
+            !prompt?.echo &&
+            /pass(word|phrase)|密码|口令/i.test(text) &&
+            secrets.password !== undefined
+          ) {
+            answers.push(secrets.password);
+          } else if (prompt?.echo && /user(name)?|log ?in|用户名|账号/i.test(text)) {
+            answers.push(row.username);
+          } else {
+            unsupported = text;
+            break;
+          }
         }
+        if (unsupported !== null) {
+          // Strip control characters so server-controlled prompt text cannot forge log lines.
+          unansweredPrompt = scrubSshError(
+            unsupported
+              .replace(/[\u0000-\u001f\u007f]+/g, " ")
+              .trim()
+              .slice(0, 120) || "交互验证",
+            allSecretValues,
+            160,
+          );
+          finish([]);
+          return;
+        }
+        unansweredPrompt = null;
+        finish(answers);
       });
       client.once("ready", () => {
         if (settled) return;
@@ -471,19 +526,49 @@ export class SshConnectionManager implements OnModuleDestroy {
     }
   }
 
-  private friendlyMessage(raw: string): string {
+  private resolveAgentSocket(): string | null {
+    const explicit = this.options.agentSocket?.trim() || process.env.SSH_AUTH_SOCK?.trim();
+    if (explicit) return explicit;
+    if (process.platform === "win32") return "\\\\.\\pipe\\openssh-ssh-agent";
+    return null;
+  }
+
+  private friendlyMessage(raw: string, options: { isAgent?: boolean } = {}): string {
     if (
-      /all configured authentication methods failed|authentication failed|authentication timeout/i.test(
+      options.isAgent &&
+      /enoent|econnrefused|agent|pipe|connect.*failed/i.test(raw) &&
+      !/all configured authentication methods failed/i.test(raw)
+    ) {
+      return "无法连接本机 ssh-agent：请确认 ssh-agent（OpenSSH Authentication Agent）已启动并已添加密钥（ssh-add），或改用密码/私钥认证";
+    }
+    if (/encrypted private key.*no passphrase|no passphrase given/i.test(raw)) {
+      return "私钥已加密但未提供口令，请填写私钥口令后重试";
+    }
+    if (/bad passphrase|incorrect passphrase|unable to decrypt.*key/i.test(raw)) {
+      return "私钥口令不正确，无法解密私钥";
+    }
+    if (
+      /cannot parse privatekey|unsupported.*key.*format|key format.*(invalid|unsupported)/i.test(
         raw,
       )
     ) {
-      return "SSH 认证失败：请检查用户名、密码或私钥（及口令）";
+      return "私钥格式无法解析：请提供完整的 PEM / OpenSSH 私钥（勿选择 .pub 公钥文件）";
+    }
+    if (/too many authentication failures/i.test(raw)) {
+      return "SSH 服务器因认证尝试次数过多拒绝连接（Too many authentication failures）：请核对用户名与认证方式";
+    }
+    if (/authentication timeout/i.test(raw)) {
+      return "SSH 认证超时：服务器未及时完成认证，请检查网络或稍后重试";
+    }
+    if (/all configured authentication methods failed|authentication failed/i.test(raw)) {
+      return "SSH 认证失败：用户名、密码或私钥与服务器要求不匹配，请检查凭据或确认服务器允许的认证方式";
     }
     if (/handshake failed.*host key|host key verification failed/i.test(raw)) {
       return "SSH 主机密钥校验失败";
     }
     if (/econnrefused/i.test(raw)) return "远端 SSH 端口拒绝连接（请确认地址、端口和 sshd 状态）";
-    if (/etimedout|timed out|timeout/i.test(raw)) return "连接或握手超时";
+    if (/etimedout|timed out|timeout/i.test(raw))
+      return "连接或握手超时（可在高级设置调大连接超时）";
     if (/enotfound|eai_again/i.test(raw)) return "域名解析失败";
     return raw.slice(0, 500);
   }

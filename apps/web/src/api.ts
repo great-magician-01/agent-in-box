@@ -145,12 +145,17 @@ import type {
   SshProfileTestResult,
   SshProfileUpdateRequest,
   SshProfileView,
+  SshTargetConnectRequest,
   SshTargetCreateRequest,
+  SshTargetDisconnectRequest,
   SshTargetEnsureResponse,
+  SshTargetInfo,
   SshTargetRebindRequest,
   SshTargetUpdateRequest,
   SshTerminalOpenRequest,
   SshTerminalSession,
+  SshWorkspaceCheckRequest,
+  SshWorkspaceCheckResult,
 } from "@agent-in-box/protocol";
 
 export class ApiRequestError extends Error {
@@ -174,6 +179,15 @@ let csrfToken: string | null = null;
 interface ApiFetchOptions {
   /** Null disables the default client timeout for operations whose duration is data-dependent. */
   timeoutMs?: number | null;
+  /** Chinese message shown when the client timeout fires (background work may still be running). */
+  timeoutMessage?: string;
+}
+
+const DEFAULT_TIMEOUT_MESSAGE =
+  "请求超时：后台操作可能仍在执行，请刷新查看最新状态后再重试（重试会复用已完成的准备进度）";
+
+export function isApiTimeoutError(error: unknown): boolean {
+  return error instanceof ApiRequestError && error.code === "timeout";
 }
 
 export function setCsrfToken(value: string | null): void {
@@ -222,11 +236,24 @@ async function apiFetch<T>(
 ): Promise<T> {
   const timeoutMs = options.timeoutMs === undefined ? DEFAULT_API_TIMEOUT_MS : options.timeoutMs;
   const signal = init.signal ?? (timeoutMs === null ? undefined : AbortSignal.timeout(timeoutMs));
-  const response = await fetch(path, {
-    ...prepareApiInit(init, "application/json"),
-    // An explicit caller signal always wins, including when a timeout is configured.
-    ...(signal ? { signal } : {}),
-  });
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      ...prepareApiInit(init, "application/json"),
+      // An explicit caller signal always wins, including when a timeout is configured.
+      ...(signal ? { signal } : {}),
+    });
+  } catch (cause) {
+    const name = (cause as { name?: unknown } | null)?.name;
+    const isAbortLike = name === "TimeoutError" || name === "AbortError";
+    if (isAbortLike && !init.signal?.aborted) {
+      throw new ApiRequestError("timeout", options.timeoutMessage ?? DEFAULT_TIMEOUT_MESSAGE, 0, {
+        reason: "request_timeout",
+        timeoutMs,
+      });
+    }
+    throw cause;
+  }
   if (response.status === 401 && !path.endsWith("/auth/login")) {
     // App owns CSRF updates. A late 401 must not clear a token installed by a
     // newer authentication response before App can sequence the session query.
@@ -703,14 +730,19 @@ export const api = {
       method: "DELETE",
     }),
   bindProjectVm: (id: string, body: ProjectBindingRequest) =>
-    apiFetch<ProjectDetail>(`/api/v1/projects/${encodeURIComponent(id)}/bindings`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
+    apiFetch<ProjectDetail>(
+      `/api/v1/projects/${encodeURIComponent(id)}/bindings`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+      { timeoutMs: 90_000, timeoutMessage: "绑定执行目标超时：请刷新项目确认是否已绑定成功" },
+    ),
   updateProjectVmBinding: (id: string, bindingId: string, body: ProjectBindingUpdateRequest) =>
     apiFetch<ProjectDetail>(
       `/api/v1/projects/${encodeURIComponent(id)}/bindings/${encodeURIComponent(bindingId)}`,
       { method: "PATCH", body: JSON.stringify(body) },
+      { timeoutMs: 90_000 },
     ),
   unbindProjectVm: (id: string, bindingId: string) =>
     apiFetch<ProjectDetail>(
@@ -775,8 +807,18 @@ export const api = {
     apiFetch<WorkerView[]>(
       `/api/v1/workers${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`,
     ),
-  createWorker: (body: WorkerCreateRequest) =>
-    apiFetch<WorkerView>("/api/v1/workers", { method: "POST", body: JSON.stringify(body) }),
+  createWorker: (body: WorkerCreateRequest, options: { timeoutMs?: number } = {}) =>
+    apiFetch<WorkerView>(
+      "/api/v1/workers",
+      { method: "POST", body: JSON.stringify(body) },
+      {
+        // First-time SSH connection deploys the remote runtime, tunnels and Supervisor;
+        // 30s aborts created false "failed" states and duplicate retries.
+        timeoutMs: options.timeoutMs ?? 10 * 60_000,
+        timeoutMessage:
+          "启动 Worker 等待时间较长或已超时：后台可能仍在部署或启动环境。请查看下方 Worker 列表与目标连接状态，再点击重试（会优先复用已就绪环境，不会重复部署）。",
+      },
+    ),
   worker: (id: string) => apiFetch<WorkerView>(`/api/v1/workers/${encodeURIComponent(id)}`),
   workerMessages: (id: string) =>
     apiFetch<ConversationMessageRecord[]>(`/api/v1/workers/${encodeURIComponent(id)}/messages`),
@@ -804,11 +846,22 @@ export const api = {
     apiFetch<WorkerView>(`/api/v1/workers/${encodeURIComponent(id)}/archive`, {
       method: "POST",
     }),
-  workerResume: (id: string, body: WorkerResumeRequest = {}) =>
-    apiFetch<WorkerResumeResult>(`/api/v1/workers/${encodeURIComponent(id)}/resume`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
+  workerResume: (
+    id: string,
+    body: WorkerResumeRequest = {},
+    options: { timeoutMs?: number } = {},
+  ) =>
+    apiFetch<WorkerResumeResult>(
+      `/api/v1/workers/${encodeURIComponent(id)}/resume`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+      {
+        timeoutMs: options.timeoutMs ?? 5 * 60_000,
+        timeoutMessage: "恢复 Worker 超时：远端环境可能仍在准备，请刷新 Worker 状态后再试",
+      },
+    ),
   workerSwitchModel: (id: string, body: WorkerModelSwitchRequest) =>
     apiFetch<WorkerView>(`/api/v1/workers/${encodeURIComponent(id)}/switch-model`, {
       method: "POST",
@@ -1187,7 +1240,12 @@ export const api = {
       {
         method: "POST",
       },
-      { timeoutMs: options.timeoutMs ?? 30_000 },
+      {
+        // SSH targets deploy runtime + tunnels + Supervisor inside start.
+        timeoutMs: options.timeoutMs ?? 10 * 60_000,
+        timeoutMessage:
+          "连接/启动请求超时：后台部署可能仍在继续，请刷新目标状态查看实时进度（也可重试，会复用进行中的连接）",
+      },
     ),
   stopVm: (id: string, mode: "graceful" | "force", options: { timeoutMs?: number } = {}) =>
     apiFetch<VmInstanceView>(
@@ -1196,7 +1254,10 @@ export const api = {
         method: "POST",
         body: JSON.stringify({ mode }),
       },
-      { timeoutMs: options.timeoutMs ?? 30_000 },
+      {
+        timeoutMs: options.timeoutMs ?? 120_000,
+        timeoutMessage: "停止/断开等待超时，请稍后刷新目标状态",
+      },
     ),
   suspendVm: (id: string) =>
     apiFetch<VmInstanceView>(`/api/v1/vms/${encodeURIComponent(id)}/suspend`, {
@@ -1250,17 +1311,57 @@ export const api = {
       `/api/v1/ssh/profiles/${encodeURIComponent(id)}`,
       { method: "DELETE" },
     ),
-  testSshProfile: (id: string) =>
+  testSshProfile: (id: string, options: { timeoutMs?: number } = {}) =>
     apiFetch<SshProfileTestResult>(
       `/api/v1/ssh/profiles/${encodeURIComponent(id)}/test`,
       { method: "POST", body: JSON.stringify({}) },
-      // TOFU confirmation reconnects and SSH banner/key exchange can exceed 30s.
-      { timeoutMs: 90_000 },
+      {
+        // TOFU confirmation reconnects and full deployment prechecks (SFTP, forwarding, disk).
+        timeoutMs: options.timeoutMs ?? 180_000,
+        timeoutMessage: "连接测试超时：请检查远端网络、防火墙及 sshd 响应状态后重试",
+      },
     ),
   ensureSshTarget: (profileId: string) =>
     apiFetch<SshTargetEnsureResponse>(
       `/api/v1/ssh/profiles/${encodeURIComponent(profileId)}/ensure-target`,
       { method: "POST", body: JSON.stringify({}) },
+      { timeoutMs: 60_000 },
+    ),
+  listSshTargets: () => apiFetch<SshTargetInfo[]>("/api/v1/ssh/targets", {}, { timeoutMs: 30_000 }),
+  getSshTarget: (id: string) =>
+    apiFetch<SshTargetInfo>(
+      `/api/v1/ssh/targets/${encodeURIComponent(id)}`,
+      {},
+      { timeoutMs: 30_000 },
+    ),
+  connectSshTarget: (
+    id: string,
+    body: SshTargetConnectRequest = {},
+    options: { timeoutMs?: number } = {},
+  ) =>
+    apiFetch<SshTargetInfo>(
+      `/api/v1/ssh/targets/${encodeURIComponent(id)}/connect`,
+      { method: "POST", body: JSON.stringify(body) },
+      {
+        timeoutMs: options.timeoutMs ?? (body.background ? 30_000 : 10 * 60_000),
+        timeoutMessage:
+          "连接请求等待超时：后台部署可能仍在执行，请根据进度条查看目标状态，不要重复创建目标",
+      },
+    ),
+  disconnectSshTarget: (id: string, body: SshTargetDisconnectRequest = {}) =>
+    apiFetch<SshTargetInfo>(
+      `/api/v1/ssh/targets/${encodeURIComponent(id)}/disconnect`,
+      { method: "POST", body: JSON.stringify(body) },
+      { timeoutMs: 120_000, timeoutMessage: "断开连接超时，请刷新目标状态确认" },
+    ),
+  checkSshTargetWorkspace: (id: string, body: SshWorkspaceCheckRequest = {}) =>
+    apiFetch<SshWorkspaceCheckResult>(
+      `/api/v1/ssh/targets/${encodeURIComponent(id)}/workspace`,
+      { method: "POST", body: JSON.stringify(body) },
+      {
+        timeoutMs: 10 * 60_000,
+        timeoutMessage: "远端工作目录检查超时：请稍后重试或检查目标网络状态",
+      },
     ),
   listSshHostKeys: () => apiFetch<SshHostKeyView[]>("/api/v1/ssh/host-keys"),
   confirmSshHostKey: (challengeId: string) =>
@@ -1283,10 +1384,14 @@ export const api = {
       body: JSON.stringify(body),
     }),
   rebindSshTarget: (id: string, body: SshTargetRebindRequest) =>
-    apiFetch<VmInstanceView>(`/api/v1/ssh/targets/${encodeURIComponent(id)}/rebind`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
+    apiFetch<VmInstanceView>(
+      `/api/v1/ssh/targets/${encodeURIComponent(id)}/rebind`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+      { timeoutMs: 90_000 },
+    ),
   openSshTerminal: (id: string, body: SshTerminalOpenRequest = {}) =>
     apiFetch<SshTerminalSession>(
       `/api/v1/vms/${encodeURIComponent(id)}/terminal/sessions`,

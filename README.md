@@ -55,8 +55,8 @@
 | 模块                | 你能得到什么                                                                                                                                                           |
 | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 🖥️ **工作区**       | Codex 式三栏：左侧项目 / Worker 会话，中间 Router 或 Worker 主会话，右侧可展开只读观察栏；通知中心、文件投递和原生桌面通知                                             |
-| 📁 **项目与任务**   | 多项目、项目与 Linux / Windows VM 多对多绑定、持久任务队列、依赖与优先级、跨项目串行、任务看板、Trace / 截图 / 审批 / 产物                                             |
-| 📦 **虚拟机**       | Ubuntu 24.04 一键创建、Windows Golden Image、QEMU / WHPX 生命周期、快照、项目目录备份、共享 VM 影响确认、资源预算与空闲休眠                                            |
+| 📁 **项目与任务**   | 多项目、项目与本地 VM / SSH 目标多对多绑定、持久任务队列、依赖与优先级、跨目标并发与同目标串行、任务看板显式建任务自动准备受管 Worker（幂等防重、失败可重试）、Trace / 截图 / 审批 / 产物                                             |
+| 📦 **虚拟机**       | Ubuntu 24.04 桌面版与内置服务器版（无桌面）镜像开箱可下、按宿主资源推荐档位、cloud-init 失败可原 VM 重试、真实握手与截图自检后 execution_ready、Windows Golden Image、QEMU / WHPX 生命周期、快照、项目目录备份、共享 VM 影响确认、资源预算与空闲休眠                                            |
 | 🤖 **Agent**        | 宿主 Router + Guest Worker、Pi 运行时、原生 / 摘要恢复、自动归档、Active Roster、可搜索 Archive Registry、按项目开启 MCP / 默认 Subagent                               |
 | 🖱️ **Computer Use** | 截图、点击 / 双击、移动、输入、按键、滚动、拖拽、等待、完成；每一步动作与前后截图入库，受步数 / 时长 / 无进展保护；遇到扫码 / CAPTCHA / 手机验证码会暂停并通知人工处理 |
 | 🔐 **安全**         | 只监听回环、本机访问密钥、HttpOnly 会话、CSRF / Origin 校验、Per-VM Lease、人工审批、Guest 证据校验、受保护的管理停止、日志与诊断脱敏                                  |
@@ -108,15 +108,26 @@ Electron + NestJS + React + Go + QEMU，没有隐藏云服务。数据目录、�
 
 除了本地 QEMU VM，`vm_instances` 也保存 `target_kind='ssh'` 的执行目标（`image_id` 为空，不调用本地 Go Supervisor）。两者共享项目绑定、会话选择目标、单目标串行队列、`vm_leases` 人机互斥、审批、Trace/回放与任务产物闭环：
 
-- **Worker 直接运行在远端 Linux 主机**：远端用户态 Supervisor（自带 Node，不依赖 systemd、不需要 root/sudo 安装）托管 `WorkerRpcServer` 与 Pi，仅绑远端 `127.0.0.1`。首版支持 **Linux x86_64 (amd64) + glibc**；musl/Alpine 与非 x86_64 在预检时明确拒绝，不留半装目录。
+- **一键「连接并准备」与真实预检**：在「设置 → SSH 远程主机」一键完成连接测试、TOFU、执行目标准备、后台运行时部署与工作目录检查，也可直接在「虚拟机」页点「添加 SSH 远程主机」（弹窗「连接远程电脑」，默认立即连接部署）。支持粘贴 `ssh -p 2222 user@host` / `ssh://user@host:port` 命令自动识别地址端口用户名。首版支持 **Linux x86_64 (amd64) + glibc ≥ 2.28**；预检在上传约 83 MB 运行时前实际检查本机运行时包是否就绪、glibc 版本、SFTP、本地与反向 TCP 转发（能区分端口未监听的管理允许与策略禁止）、工作目录与运行时目录可写且非 `noexec` 及磁盘 ≥384 MiB，任一不满足则 `supported=false` 记为测试失败并逐项列出原因，不报虚假绿色成功；musl/Alpine、ARM 与旧 glibc 明确拒绝，不留半装目录。
+- **Worker 直接运行在远端 Linux 主机**：远端用户态 Supervisor（自带 Node，不依赖 systemd、普通隧道模式不需要 root/sudo）托管 `WorkerRpcServer` 与 Pi，仅绑远端 `127.0.0.1`。认证支持密码、私钥（支持无扩展名 `id_ed25519`/`id_rsa` 文件读取，拦截 `.pub` 公钥）和本机 SSH Agent（`authType=agent` 用本机 ssh-agent 登录，始终 `agentForward: false` 不转发 agent）；`keyboard-interactive` 自动回答密码类与回显用户名提示，OTP/自定义 PAM 提示给出带具体提示文本的明确错误，密钥/口令/认证尝试过多等失败分类清晰，确定性认证失败不换 IP 重试触发封禁。
 - **工具不直连绕过审批**：远端 Pi 以 `capabilities=["remote_workspace"]` 启动（`--no-builtin-tools`），内建 `bash`/`read`/`write`/`edit`/`grep`/`find`/`ls` 由 `workspace-extension.js` 同名覆盖为 Broker 客户端，另提供 `task_complete`、`push_file`、`pull_file`。命令与文件操作经 SSH 反向隧道回到宿主 **Workspace Broker**（仅绑宿主回环，默认端口 `6724`）完成令牌受众（`audience='workspace'`）、任务代际、Lease、预算、路径根与审批检查后，再由宿主持有的 `ssh2` 连接池通过 SSH/SFTP 回到目标远端执行。
 - **凭据与模型 Key 分离**：SSH 密码/私钥/口令用 AES-256-GCM 加密存 SQLite，主密钥是独立本地文件 `<config-dir>/ssh-credentials.key`（POSIX 0600，默认在数据根之外）；这与 Electron `safeStorage`（保护模型/机器人 Key）是两套独立机制，浏览器开发模式也可用。长期 SSH 秘密绝不写入远端文件、环境变量或命令行，也不做 `agentForward`。Provider Key 仍只在宿主 Model Broker；只有显式开启的"直连"档案会把子密钥或主密钥放进远端进程内存（不落盘）。
-- **主机指纹与地址安全**：兼容读取 `~/.ssh/known_hosts`（含 `|1|` 哈希条目）+ TOFU 首次确认；已钉住指纹变化时拒绝且不提供一键信任，必须在主机密钥管理中显式删除旧记录。连接直连解析校验后的数字 IP（允许公网/内网/CGNAT/回环，拒绝链路本地 `169.254/16`/`fe80::` 与保留段），防 DNS rebinding。
-- **生命周期只是连接映射**：启动 = 建立 SSH、按需上传并校验自包含运行时包、建立隧道并确认远端 Worker RPC 健康；停止 = 停止调度、停止托管 Worker 进程并断开托管连接。**绝不关闭远端机器电源**；快照、休眠、镜像重装、项目目录整机备份与图形桌面 Computer Use 在 UI 隐藏并在服务端拒绝。
+- **主机指纹与地址安全**：兼容读取 `~/.ssh/known_hosts`（含 `|1|` 哈希条目）+ TOFU 首次确认；已钉住指纹变化时拒绝且不提供一键信任，必须在「设置 → SSH 远程主机 → 已信任主机指纹」列表显式删除旧记录。连接直连解析校验后的数字 IP（允许公网/内网/CGNAT/回环，拒绝链路本地 `169.254/16`/`fe80::` 与保留段），防 DNS rebinding。
+- **生命周期、进度与重启恢复**：已健康连接的目标 `ensureRunning`/`start` 幂等返回，不会为第二个 Worker 重建隧道掐断现有连接；连接通过后台任务执行并持久化 `progressPercent`/`progressMessage` 供前端轮询展示，不再受 30 秒页面默认超时误报。控制平面重启会恢复卡住的 `starting`/`stopping`（含孤儿 `running` 隧道缺失目标）并按 `desired_state` 自动重连，运行时看门狗处理超时残留；连接中也可手动「取消连接」。停止 = 停止调度、优雅停止托管 Worker 进程并断开托管连接（等待覆盖 Supervisor 自身退出预算，并清理该运行时根下残留 `worker-rpc-main.js`；Worker RPC 就绪还核对 `status.json` PID 与监听端口属主防旧孤儿假健康）。**绝不关闭远端机器电源**；快照、休眠、镜像重装、项目目录整机备份与图形桌面 Computer Use 在 UI 隐藏并在服务端拒绝。
+- **工作目录优先级与预检**：项目绑定 `guestWorkspacePath` 优先于目标 `defaultWorkspacePath`，Pi 的 cwd、文件工具相对路径、`bash` 默认 cwd 和允许根统一指向项目绑定目录；允许根还包含目标默认目录、`/tmp` 与 `additionalAllowedRoots`（词法 + SFTP `realpath` 校验）。已连接目标绑定/改绑目录会先验证目录可写（不存在则自动创建）；未连接目标可先绑定，启动 Worker 前会自动确保连接与目录可用，不会在 Pi `spawn ENOENT` 后才报错。会话下拉框会预过滤禁用「单会话单主机」冲突的 SSH 目标并写明占用主机名；会话页 `createWorker` 超时会先对账已有 Worker 避免重复创建。
+- **档案修改不随意断连，重绑与目标设置有界面**：零改动保存是后端纯 no-op（前端也不发空 PATCH）；改名称、审批策略、工作目录或密码/私钥**不会断开现有隧道和运行任务**（新连接自动用新凭据），只有改地址/端口/用户名才优雅重建隧道并尽量复用远端 Supervisor。`ensureTargetForProfile` 不覆盖已有目标名称/目录，重复 `POST /ssh/targets` 返回 409。**设置 → SSH 远程主机 → SSH 执行目标**提供完整的「目标设置」（名称、`defaultWorkspacePath`、`additionalAllowedRoots`、`remoteRuntimeRoot`、`maxToolCalls`、时长和传输上限）和「重绑档案」入口——档案删除后留下的未绑定目标可直接在界面重新指向其他档案。
 - **审批与人工独占**：档案默认 `non_readonly`（保守白名单只读命令与只读文件工具自动，其余审批），可切 `all`（所有 bash 与写操作审批）或 `none`（免审批，UI 强风险提示），或开启 `readOnly` 硬禁变更。打开交互式 SSH 终端即获取 human Lease 独占接管：中止同目标正在执行的 AI 远程命令，将在跑任务置为 `Blocked`（`human_control_active`）；关闭终端释放 Lease 后在任务看板“重新排队”即可恢复。
 - **出站 SSH ≠ 入站远程访问**：连接 SSH 服务器是本机控制平面向外发起的出站连接，不会改变 `CONTROL_PLANE_HOST` 必须为本机回环的限制；远程 Web / Relay 仍未实现。
 
-使用步骤、TOFU、故障排查与限制见 [用户指南 · SSH 远程主机](docs/04-user-guide.md#12-ssh-远程主机执行目标)，技术细节见 [技术设计 · 第 20 节](docs/02-technical-design.md#20-ssh-远程主机执行目标026)，验收记录见 [`tests/phase15/`](tests/phase15/summary.md)。
+一键连接并准备、预检明细、目标设置与重绑、TOFU、档案修改影响和故障排查见 [用户指南 · SSH 远程主机](docs/04-user-guide.md#12-ssh-远程主机执行目标)，技术细节见 [技术设计 · 第 20 节](docs/02-technical-design.md#20-ssh-远程主机执行目标026)，验收记录见 [`tests/phase15/`](tests/phase15/summary.md)。
+
+### 任务看板自动准备 Worker（显式用户任务）
+
+在任务看板点「新建任务」（`POST /api/v1/tasks`），或对待入队未分配 Worker 的任务执行「重试」/「重新排队」时，控制平面会在**后台异步准备受管 Worker** 并立即返回任务，慢速 SSH 首次部署不会让建任务请求超时：
+
+- **防重复与持久进度**：同一未改动草稿复用 `Idempotency-Key`，超时重试或连点返回原任务；准备状态（`preparing` / `waiting_dependencies` / `waiting_vm` / `ready` / `failed`）和说明持久写入任务事件与摘要，任务详情横幅随时显示进度并提供「重试准备 Worker / 重新检查」。
+- **先复用再恢复最后新建**：优先用同目标已连接的空闲/串行队列 Worker → 等刚启动（120 秒内）的 Worker 接入 → 恢复已有受管会话 → 新建受管 Worker；同一任务并发请求合并、同一目标串行准备。**只自动使用受管（Broker）档案**：若默认档案是直连/原生离线模式会找其他启用的受管档案，一个受管档案都没有时明确报错，绝不自动开直连离线或 Claude Code 会话（云端离线会话本身也不支持恢复原会话）。
+- **启动策略**：默认手动启动。机器未启动或 SSH 主机未连接时，任务会等待；在「虚拟机」页启动或连接后，系统会继续准备。按需启动策略会在资源预算允许时尝试启动目标。
 
 ## 🛡️ 盒子里的安全边界
 
@@ -219,13 +230,25 @@ pnpm install
 pnpm dev:desktop
 ```
 
-这个脚本会构建共享包、Web、控制平面和 VM Supervisor，然后启动 Electron。Electron 会监管控制平面，并在资源就绪时托管 Go VM Supervisor。
+`pnpm dev:desktop` 会**自动准备开发所需的全部运行时与组件资产**，全新克隆仓库第一次跑也不需要先手动执行打包命令：
 
-如果只想开发 Web 与控制平面：
+- 先构建共享 `packages/**`，再执行 SSH 远端 Worker 运行时打包（`package-remote-worker-runtime.mjs`）和 VM Supervisor 打包（`package:vm-supervisor`）；
+- 随后检查 `release/router-runtime`（宿主 Router Pi CLI）和 `release/guest-runtime/linux-amd64/manifest.json`（VM cloud-init 初始化资产）**是否已存在**：缺失时自动运行 `package-router-runtime.mjs` 和 `package-guest-runtime.mjs` 补齐（首次需联网下载固定版本 Node / Pi 等依赖并进入本地缓存，后续命中缓存更快）；
+- 最后构建 Web、控制平面、桌面壳并启动 Electron。Electron 会监管控制平面，并在资源就绪时托管 Go VM Supervisor。
+- 控制这两个自动补齐步骤的环境变量：`AGENT_IN_BOX_SKIP_DEV_RUNTIME_PACKAGE=1` 跳过自动补齐（例如完全离线且确认 `release/` 已备好）；`AGENT_IN_BOX_FORCE_DEV_RUNTIME_PACKAGE=1` 强制重打包 Router Pi 与 Guest 资产。
+
+如果只想在浏览器里开发 Web 与控制平面：
 
 ```bash
 pnpm dev
 ```
+
+注意 `pnpm dev` 与 `pnpm dev:desktop` 的职责不同（纠正“所有开发模式都已自动打包”或“桌面开发仍需手动打包”两种误解）：根 `package.json` 的 `dev` 脚本只做 `pnpm build:packages` 并并行启动 Web Vite 开发服务（`http://127.0.0.1:5173`）和控制平面（`http://127.0.0.1:3000`），**不会**启动 Electron / 桌面托管的 Supervisor，也**不会**自动把 Router Pi、Guest 初始化资产、VM Supervisor 二进制或 SSH 远端运行时包写进 `release/`。因此：
+
+- 只改纯页面 / 普通 API 逻辑时，`pnpm dev` 即可直接开发。
+- 若要在纯浏览器开发里实际跑本地 VM 准备、宿主 Router Pi 或 SSH 远端部署：先跑一次 `pnpm dev:desktop` 让它把 `release/` 资产备好（会复用缓存），再改用 `pnpm dev`；或按需手动执行一次对应的 `pnpm package:guest-runtime` / `package:router-runtime` / `package:remote-worker-runtime`（打包脚本是离线开发补齐时的备选手段，而不是每次桌面开发的必做前置）。
+- 单独 `pnpm dev` 需要本地 VM 时，按下方命令单独启动 `go run` VM Supervisor 即可：控制平面 `supervisor.client` 默认连 `127.0.0.2:7610`，在未显式配置 URL 时会自动回退重试 `127.0.0.1:7610`（`go run` 默认绑定地址），并认 `AGENT_IN_BOX_DATA_ROOT` / 配置目录对应的 ACL token 身份，只需与控制平面共用同一个数据根即可对上。
+- 在 SSH 场景下，如果忘记准备 `release/remote-worker-runtime/`，SSH「测试连接 / 连接并准备」预检会提前明确报出缺包原因和应运行的打包命令，不会再显示“测试连接成功”后等到部署或建 Worker 才失败。
 
 - Web：`http://127.0.0.1:5173`
 - 控制平面：`http://127.0.0.1:3000`
@@ -278,12 +301,14 @@ pnpm smoke:ssh                # 真实 OpenSSH 端到端 Smoke（Windows 默认�
 pnpm package:desktop:dir      # 当前平台目录包
 pnpm package:desktop:win:portable
 pnpm package:desktop:win      # Windows 或可用的 wine；NSIS 安装包
-pnpm package:guest-runtime    # Linux Guest Agent / Worker / Node / Pi / cloud-init 资产
-pnpm package:router-runtime   # 宿主 Router Pi 与 Windows/Linux 生产依赖
-pnpm package:remote-worker-runtime # SSH 远端自包含 Worker 运行时包（linux x64 glibc）
+pnpm package:guest-runtime    # Linux Guest Agent / Worker / Node / Pi / cloud-init 资产（dev:desktop 缺时自动准备）
+pnpm package:router-runtime   # 宿主 Router Pi 与 Windows/Linux 生产依赖（dev:desktop 缺时自动准备）
+pnpm package:remote-worker-runtime # SSH 远端自包含 Worker 运行时包（linux x64 glibc；dev:desktop 每次自动打包）
 pnpm package:vm-supervisor    # Windows / Linux Supervisor 二进制
 pnpm release:checksums        # release/SHA256SUMS 与 build-manifest.json
 ```
+
+上面这些 `package:*` 单步脚本主要用于 CI / 发布打包（`package:prepare` 会把控制平面、Supervisor、Guest、Router 和 SSH 远端运行时全部打包后装入桌面安装包，安装包用户无需手动执行），以及单独用 `pnpm dev` 做浏览器开发时按需补齐缺失资产；日常 `pnpm dev:desktop` 已自动执行其中必需的几步。
 
 阶段 Smoke 的完整清单、各项断言和未关闭门槛见 [`tests/`](tests) 与 [`scripts/`](scripts)。CI 在 `.github/workflows/ci.yml` 中运行 `pnpm check`、`go vet`、关键 Go 包 race 测试和阶段 2～14 服务 Smoke；Windows / Linux 双矩阵使用固定 pnpm、Node 和 `go.mod` 中的 Go 版本。
 
@@ -390,8 +415,8 @@ agent-in-box/
 - 真实飞书 / QQ 应用凭据、平台权限矩阵、网络重推与长时连接稳定性。
 - 真实更新源与 Windows 替换 / 回滚实测；回滚替换 `app.asar` 可能受文件锁影响。
 - 远程 Relay / 远程 Web / 设备授权 / 端到端加密未实现；只支持本机回环，非回环监听会拒绝启动（出站 SSH 远程执行目标不受影响，也不提供入站 Web 访问）。
-- SSH 远程主机目标首版仅支持 Linux x86_64 + glibc，不支持图形桌面 Computer Use、整机电源开关 / 休眠 / 快照 / 镜像操作或项目目录备份，也不支持 AI 插件开发模式（Development Worker）；用户手动启用的普通插件扩展仍在远端 Worker 进程内运行，属于模型可调用代码之外的信任面，需自行审查。
-- 服务器版（无桌面）本地 VM 与浏览器工具集只做了单元测试验证：仓库不含服务器版镜像，本机没有 QEMU 与真实 Linux 镜像，真实无显示 QEMU 启动、首启 provisioning 与真实网页操作需在验收环境确认。
+- SSH 远程主机目标首版仅支持 Linux x86_64 + glibc ≥ 2.28（要求可用 SFTP、正反向回环 TCP 转发与非 `noexec` 可执行目录），不支持图形桌面 Computer Use、整机电源开关 / 休眠 / 快照 / 镜像操作或项目目录备份，也不支持 AI 插件开发模式（Development Worker）；用户手动启用的普通插件扩展仍在远端 Worker 进程内运行，属于模型可调用代码之外的信任面，需自行审查。键盘交互自动登录只自动应答密码与回显用户名提示，动态口令类 OTP 仍需改用密码档案或密钥/agent。
+- 服务器版（无桌面）本地 VM **默认清单已内置 `linux-server-worker` 镜像条目**（复用固定版本官方 Ubuntu 24.04 Cloud Image，按无桌面 cloud-init 配方自动初始化），其清单、表单版本过滤与自检逻辑已有单元测试覆盖；但服务器版在真实 QEMU 上的首次启动 provisioning、配合真实 Worker/Guest 自检的端到端执行，以及带 `browser` 能力档案在真实浏览器上的网页操作，仍需在实机验收环境确认（本文档更新仅做静态代码核对，不替代实机验收结论）。
 - Claude Code 适配器只支持直连/离线（SSH 目标 + 直连档案），不支持隧道模式与恢复；强杀进程后对话上下文丢失；真实 CLI 验证只在 Windows 上做了（2.1.358），POSIX 的进程组终止分支未在 Linux 实跑。
 - 真实浏览器与打包 Electron 的人工可访问性 / 响应式验收；前端未做路由级代码分割。
 - 存储迁移不重写 qcow2 backing file 路径；迁移进度不流式；下载文件锁只覆盖单控制平面进程。

@@ -1,4 +1,16 @@
-import { Body, Controller, Get, Headers, Param, Patch, Post, Query, Res } from "@nestjs/common";
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  Inject,
+  Optional,
+  Param,
+  Patch,
+  Post,
+  Query,
+  Res,
+} from "@nestjs/common";
 import type { Response } from "express";
 import {
   IDEMPOTENCY_KEY_HEADER,
@@ -16,14 +28,22 @@ import {
 import { PersistenceError } from "../persistence/errors";
 import { TaskService } from "../persistence/services/task-service";
 import { ResourceManagerService } from "../resources/resource-manager.service";
+import {
+  WorkerTaskProvisioningService,
+  isPreQueueTaskStatus,
+  type TaskWorkerProvisioning,
+} from "../workers/worker-provisioning.service";
 import { TaskFileService } from "./task-file.service";
 
 @Controller("/api/v1/tasks")
 export class TaskController {
   constructor(
-    private readonly tasks: TaskService,
-    private readonly resources: ResourceManagerService,
-    private readonly files: TaskFileService,
+    @Inject(TaskService) private readonly tasks: TaskService,
+    @Inject(ResourceManagerService) private readonly resources: ResourceManagerService,
+    @Inject(TaskFileService) private readonly files: TaskFileService,
+    @Optional()
+    @Inject(WorkerTaskProvisioningService)
+    private readonly provisioning?: WorkerTaskProvisioningService,
   ) {}
 
   @Get("board")
@@ -59,11 +79,23 @@ export class TaskController {
   }
 
   @Post()
-  create(
+  async create(
     @Body() input: TaskCreateRequest,
     @Headers(IDEMPOTENCY_KEY_HEADER) idempotencyKey?: string,
-  ): Promise<TaskCreateResult> {
-    return this.tasks.create({ ...input, idempotencyKey: idempotencyKey ?? "" });
+  ): Promise<TaskCreateResult & { workerProvisioning?: TaskWorkerProvisioning }> {
+    const result = await this.tasks.create({
+      ...input,
+      idempotencyKey: idempotencyKey ?? "",
+    });
+    if (!this.provisioning) return result;
+    // POST /api/v1/tasks is the explicit user task-creation route. Router tools,
+    // task rules and Worker prompts call TaskService directly and keep their own
+    // Worker management. Prepare asynchronously so slow handshakes never block
+    // or time out the task-creation response.
+    const workerProvisioning = this.provisioning.startInBackground(result.task.id, {
+      status: result.task.status,
+    });
+    return { ...result, workerProvisioning };
   }
 
   @Get(":id")
@@ -91,13 +123,28 @@ export class TaskController {
   }
 
   @Post(":id/retry")
-  retry(@Param("id") id: string): Promise<TaskRecord> {
+  async retry(@Param("id") id: string): Promise<TaskRecord> {
+    if (!this.provisioning) return this.tasks.retry(id);
+    const current = await this.tasks.get(id);
+    if (current?.status === "failed") {
+      const updated = await this.tasks.retry(id);
+      this.provisioning.startInBackground(updated.id, { status: updated.status });
+      return updated;
+    }
+    if (current && isPreQueueTaskStatus(current.status) && !current.assignedWorkerId) {
+      // Retry of Worker preparation on a task that has not started yet: never
+      // create another task row, just re-run ensure with a manual trigger.
+      this.provisioning.startInBackground(current.id, { status: current.status });
+      return (await this.tasks.get(id).catch(() => undefined)) ?? current;
+    }
     return this.tasks.retry(id);
   }
 
   @Post(":id/requeue")
-  requeue(@Param("id") id: string): Promise<TaskRecord> {
-    return this.tasks.requeue(id);
+  async requeue(@Param("id") id: string): Promise<TaskRecord> {
+    const updated = await this.tasks.requeue(id);
+    this.provisioning?.startInBackground(updated.id, { status: updated.status });
+    return updated;
   }
 
   @Get(":id/artifacts/:artifactId/content")

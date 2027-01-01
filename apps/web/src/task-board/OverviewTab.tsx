@@ -3,15 +3,23 @@ import { isWorkspaceTraceActionType } from "@agent-in-box/protocol";
 import type {
   CuaApprovalRecord,
   HumanVerificationRecord,
+  TaskDecisionRequestRecord,
   TaskDetail,
   TaskTraceView,
+  WorkerRecord,
 } from "@agent-in-box/protocol";
 import { formatDate } from "../format";
 import { LoadingState } from "../ui";
+import { PendingDecisionList } from "./PendingApprovals";
 import { PriorityEditor } from "./PriorityEditor";
 import { TaskStatusPill } from "./TaskStatusPill";
 import { WorkspaceActionDetails } from "./WorkspaceActionDetails";
 import { ACTION_TYPE_LABELS, type RunAction, screenshotUrl } from "./taskBoardModel";
+import {
+  findSuitableWorkers,
+  isPreQueueTaskStatus,
+  type TaskWorkerProvisioningView,
+} from "./workerProvisioningModel";
 
 export function OverviewTab({
   detail,
@@ -24,6 +32,9 @@ export function OverviewTab({
   busy,
   pendingApproval,
   pendingVerification,
+  pendingDecisions = [],
+  provisioning = null,
+  workers,
   onProject,
   onOpenVmConsole,
   onOpenWorker,
@@ -32,6 +43,10 @@ export function OverviewTab({
   onApprove,
   onReject,
   onResolveHuman,
+  onResolveDecision,
+  onRetryProvisioning,
+  onRetryTask,
+  onRequeue,
   onShowScreenshots,
   onAction,
 }: {
@@ -45,6 +60,9 @@ export function OverviewTab({
   busy: boolean;
   pendingApproval: CuaApprovalRecord | null;
   pendingVerification: HumanVerificationRecord | null;
+  pendingDecisions?: readonly TaskDecisionRequestRecord[];
+  provisioning?: TaskWorkerProvisioningView | null;
+  workers?: readonly WorkerRecord[];
   onProject(): void;
   onOpenVmConsole(): void;
   onOpenWorker(): void;
@@ -53,6 +71,10 @@ export function OverviewTab({
   onApprove(approvalId: string): void;
   onReject(approvalId: string, summary: string): void;
   onResolveHuman(verificationId: string): void;
+  onResolveDecision?(decisionId: string, approve: boolean, note?: string): void;
+  onRetryProvisioning?(): void;
+  onRetryTask?(): void;
+  onRequeue?(): void;
   onShowScreenshots(): void;
   onAction: RunAction;
 }): React.JSX.Element {
@@ -64,6 +86,10 @@ export function OverviewTab({
     trace?.humanVerifications.find((item) => item.status === "pending") ??
     null;
   const execution = trace?.execution ?? null;
+  const preQueue = isPreQueueTaskStatus(task.status) && !task.assignedWorkerId;
+  const suitableWorkers = findSuitableWorkers(workers, task);
+  const showMissingWorkerCard =
+    preQueue && !provisioning && workers !== undefined && suitableWorkers.length === 0;
 
   return (
     <>
@@ -102,6 +128,80 @@ export function OverviewTab({
             ) : null}
           </div>
           <span className="xs muted">有效期至 {formatDate(approval.expiresAt)}</span>
+        </div>
+      ) : null}
+
+      <PendingDecisionList decisions={pendingDecisions} busy={busy} onResolve={onResolveDecision} />
+
+      {preQueue && provisioning ? (
+        <div
+          className={
+            provisioning.state === "failed"
+              ? "callout bad"
+              : provisioning.state === "waiting_vm" || provisioning.state === "waiting_dependencies"
+                ? "callout warn"
+                : provisioning.state === "ready"
+                  ? "callout ok"
+                  : "callout"
+          }
+          role={provisioning.state === "failed" ? "alert" : "status"}
+          data-testid="worker-provisioning-banner"
+        >
+          <strong>{provisioning.stage}</strong>
+          <p>
+            {provisioning.state === "failed"
+              ? (provisioning.error ?? provisioning.message)
+              : provisioning.message}
+          </p>
+          {provisioning.state === "failed" ? (
+            <p className="small muted">
+              任务仍在原队列中，没有丢失或重复创建；排除原因后可原地重试准备 Worker。
+            </p>
+          ) : null}
+          <div className="flex wrap">
+            {provisioning.state !== "ready" && onRetryProvisioning ? (
+              <button
+                type="button"
+                className={provisioning.state === "failed" ? "primary sm" : "secondary sm"}
+                disabled={busy}
+                onClick={onRetryProvisioning}
+              >
+                {provisioning.state === "failed" ? "重试准备 Worker" : "重新检查 / 重试 Worker"}
+              </button>
+            ) : null}
+            {provisioning.state === "waiting_vm" &&
+            (provisioning.reason === "manual_vm_start" ||
+              provisioning.reason === "manual_ssh_connect" ||
+              provisioning.reason === "vm_starting") ? (
+              <p className="small">
+                <a className="link" href="#/vms">
+                  {provisioning.reason === "manual_ssh_connect"
+                    ? "前往执行目标页手动连接"
+                    : "前往虚拟机页手动启动"}
+                </a>
+              </p>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {showMissingWorkerCard ? (
+        <div className="callout warn" data-testid="missing-worker-banner">
+          <strong>目标上没有可用 Worker</strong>
+          <p>
+            任务仍在排队，但该项目与目标虚拟机上没有运行中的 Worker。点击准备会自动恢复或新建受管
+            Worker，复用现有会话时不会重复创建。
+          </p>
+          {onRetryProvisioning ? (
+            <button
+              type="button"
+              className="primary sm"
+              disabled={busy}
+              onClick={onRetryProvisioning}
+            >
+              自动准备 Worker
+            </button>
+          ) : null}
         </div>
       ) : null}
 
@@ -181,8 +281,24 @@ export function OverviewTab({
             <AlertTriangle />
           </span>
           <div>
-            <strong>任务没有完成</strong>
+            <strong>
+              {task.status === "failed"
+                ? "任务执行失败"
+                : task.status === "blocked"
+                  ? "任务执行受阻"
+                  : "任务没有完成"}
+            </strong>
             <p>{task.errorMessage}</p>
+            {task.status === "failed" && onRetryTask ? (
+              <button type="button" className="primary sm" disabled={busy} onClick={onRetryTask}>
+                重试任务（自动准备 Worker）
+              </button>
+            ) : null}
+            {task.status === "blocked" && onRequeue ? (
+              <button type="button" className="primary sm" disabled={busy} onClick={onRequeue}>
+                重新排队（自动准备 Worker）
+              </button>
+            ) : null}
           </div>
         </div>
       ) : null}
@@ -212,6 +328,30 @@ export function OverviewTab({
                 打开 Worker 会话
               </button>
             </>
+          ) : preQueue && provisioning ? (
+            <>
+              {provisioning.state === "failed"
+                ? "Worker 准备失败"
+                : provisioning.state === "ready"
+                  ? "Worker 已就绪"
+                  : provisioning.state === "preparing"
+                    ? "正在准备 Worker"
+                    : "待目标就绪后准备 Worker"}
+              {provisioning.workerId ? (
+                <>
+                  {" · "}
+                  <button type="button" className="link-button" onClick={onOpenWorker}>
+                    查看该 Worker 会话
+                  </button>
+                </>
+              ) : null}
+            </>
+          ) : preQueue && workers !== undefined ? (
+            suitableWorkers.length > 0 ? (
+              "等待现有 Worker 认领"
+            ) : (
+              "暂无可用 Worker"
+            )
           ) : (
             "等待认领"
           )}

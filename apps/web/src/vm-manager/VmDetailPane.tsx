@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import type { ImageRecord, ResourceReport } from "@agent-in-box/protocol";
 import {
   Image as ImageIcon,
@@ -15,11 +16,19 @@ import type { UseVmManagerConsoleResult } from "./useVmManagerConsole";
 import type { UseVmManagerListResult } from "./useVmManagerList";
 import type { UseVmManagerSelectionResult } from "./useVmManagerSelection";
 import type { UseVmManagerSnapshotsResult } from "./useVmManagerSnapshots";
-import { VmConsolePanel } from "./VmConsolePanel";
 import { VmDetailBody } from "./VmDetailBody";
-import { VmImageCatalog } from "./VmImageCatalog";
 import { VmOverview } from "./VmOverview";
-import { VmSnapshotsPanel } from "./VmSnapshotsPanel";
+
+// Secondary tabs (console, snapshots, image library) load only when opened.
+const VmConsolePanel = lazy(() =>
+  import("./VmConsolePanel").then((module) => ({ default: module.VmConsolePanel })),
+);
+const VmSnapshotsPanel = lazy(() =>
+  import("./VmSnapshotsPanel").then((module) => ({ default: module.VmSnapshotsPanel })),
+);
+const VmImageCatalog = lazy(() =>
+  import("./VmImageCatalog").then((module) => ({ default: module.VmImageCatalog })),
+);
 
 export function VmDetailPane({
   selection,
@@ -75,7 +84,9 @@ export function VmDetailPane({
           <span className="pill">{images.length} 个镜像</span>
         </div>
         <VmDetailBody scrollKey="images" label="镜像库">
-          <VmImageCatalog withHeading={false} list={list} onOpenCreate={onOpenCreate} />
+          <Suspense fallback={null}>
+            <VmImageCatalog withHeading={false} list={list} onOpenCreate={onOpenCreate} />
+          </Suspense>
         </VmDetailBody>
       </section>
     );
@@ -85,9 +96,10 @@ export function VmDetailPane({
   const ssh = selectedView.ssh;
   const visibleTabs = isSsh
     ? VM_TABS.filter((tab) => tab.id === "overview" || tab.id === "console")
-    : VM_TABS;
-  const activeTab =
-    isSsh && detailTab !== "overview" && detailTab !== "console" ? "overview" : detailTab;
+    : selectedView.vm.edition === "server"
+      ? VM_TABS.filter((tab) => tab.id !== "console")
+      : VM_TABS;
+  const activeTab = visibleTabs.some((tab) => tab.id === detailTab) ? detailTab : "overview";
   const connecting =
     selectedPower === "starting" ||
     selectedPower === "stopping" ||
@@ -338,23 +350,29 @@ export function VmDetailPane({
           />
         )}
         {activeTab === "console" && (
-          <VmConsolePanel
-            key={selectedView.vm.id}
-            view={selectedView}
-            supervisorAvailable={list.supervisorAvailable}
-            selection={selection}
-            consoleState={consoleState}
-          />
+          <Suspense fallback={null}>
+            <VmConsolePanel
+              key={selectedView.vm.id}
+              view={selectedView}
+              supervisorAvailable={list.supervisorAvailable}
+              selection={selection}
+              consoleState={consoleState}
+            />
+          </Suspense>
         )}
         {!isSsh && activeTab === "snapshots" && (
-          <VmSnapshotsPanel
-            view={selectedView}
-            supervisorAvailable={list.supervisorAvailable}
-            snapshotsState={snapshotsState}
-          />
+          <Suspense fallback={null}>
+            <VmSnapshotsPanel
+              view={selectedView}
+              supervisorAvailable={list.supervisorAvailable}
+              snapshotsState={snapshotsState}
+            />
+          </Suspense>
         )}
         {!isSsh && activeTab === "images" && (
-          <VmImageCatalog withHeading={true} list={list} onOpenCreate={onOpenCreate} />
+          <Suspense fallback={null}>
+            <VmImageCatalog withHeading={true} list={list} onOpenCreate={onOpenCreate} />
+          </Suspense>
         )}
       </VmDetailBody>
     </section>

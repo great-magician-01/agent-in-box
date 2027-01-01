@@ -159,6 +159,11 @@ export const TASK_EVENT_LABELS: Record<string, string> = {
   "task.requeued": "任务重新排队",
   "task.retried": "任务重试",
   "task.cancelled": "任务取消",
+  "worker.provisioning_requested": "请求准备 Worker",
+  "worker.provisioning_started": "开始准备 Worker",
+  "worker.provisioning_waiting": "Worker 等待目标就绪",
+  "worker.provisioning_ready": "Worker 已就绪",
+  "worker.provisioning_failed": "Worker 准备失败",
 };
 
 export function isActiveStatus(status: TaskStatus): boolean {
@@ -170,17 +175,39 @@ export function taskInScope(status: TaskStatus, scope: TaskScope): boolean {
   return TASK_SCOPE_STATUSES[scope].includes(status);
 }
 
+const GENERIC_WAITING_VM_SUMMARIES = new Set(["等待目标 VM 启动", "等待虚拟机启动"]);
+const WORKER_SUMMARY_PREFIXES = [
+  "正在恢复",
+  "正在创建",
+  "已找到",
+  "同一虚拟机",
+  "已有 Worker",
+  "Worker 准备失败",
+  "Worker 已就绪",
+  "Worker 准备超时",
+];
+
 export function taskHint(task: TaskBoardItem): string {
   switch (task.status) {
     case "created":
-      return task.dependencyIds.length > 0
+      return task.dependencyIds && task.dependencyIds.length > 0
         ? task.dependencyIds.length + " 个依赖任务未完成"
         : "等待入队";
     case "waiting_resources":
-      return "等待宿主资源释放";
+      return task.latestSummary && task.latestSummary !== "等待依赖任务完成"
+        ? task.latestSummary
+        : "等待宿主资源释放";
     case "waiting_vm":
-      return "等待虚拟机启动";
+      return task.latestSummary && !GENERIC_WAITING_VM_SUMMARIES.has(task.latestSummary)
+        ? task.latestSummary
+        : "等待虚拟机启动";
     case "queued":
+      if (
+        task.latestSummary &&
+        WORKER_SUMMARY_PREFIXES.some((prefix) => task.latestSummary!.startsWith(prefix))
+      ) {
+        return task.latestSummary;
+      }
       return task.queuePosition ? "队列第 " + task.queuePosition + " 位" : "等待 Worker 认领";
     case "running":
       return task.latestSummary ?? "Worker 正在执行";
@@ -278,6 +305,10 @@ export function describeTaskEvent(event: TaskEventRecord): string {
   if (event.type === "task.human_verification_requested") {
     const reason = payload.reason;
     if (typeof reason === "string") return reason;
+  }
+  if (event.type.startsWith("worker.provisioning_")) {
+    const message = payload.message;
+    if (typeof message === "string") return message;
   }
   return "";
 }

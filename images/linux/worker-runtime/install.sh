@@ -441,19 +441,43 @@ install_pi() {
   : >"${empty_npmrc}"
   chmod 0600 "${empty_npmrc}"
 
-  if ! PATH="${NODE_LINK}/bin:/usr/local/bin:/usr/bin:/bin" \
-       HOME="${npm_home}" \
-       npm_config_cache="${npm_cache}" \
-       npm_config_userconfig="${empty_npmrc}" \
-       npm_config_update_notifier=false \
-       "${NODE_LINK}/bin/npm" install \
-         --global \
-         --prefix "${pi_stage}" \
-         --ignore-scripts \
-         --no-audit \
-         --no-fund \
-         "${pi_copy}"; then
-    die 7 "npm failed to install Pi ${PI_VERSION}; registry access is required unless an npm cache is provided by the build environment"
+  # Never auto-switch to a third-party npm mirror. Only an explicit
+  # AGENT_IN_BOX_NPM_REGISTRY override changes registry from npm's default.
+  if [[ -n "${AGENT_IN_BOX_NPM_REGISTRY:-}" ]]; then
+    if ! PATH="${NODE_LINK}/bin:/usr/local/bin:/usr/bin:/bin" \
+         HOME="${npm_home}" \
+         npm_config_cache="${npm_cache}" \
+         npm_config_userconfig="${empty_npmrc}" \
+         npm_config_update_notifier=false \
+         npm_config_registry="${AGENT_IN_BOX_NPM_REGISTRY}" \
+         "${NODE_LINK}/bin/npm" install \
+           --global \
+           --prefix "${pi_stage}" \
+           --ignore-scripts \
+           --no-audit \
+           --no-fund \
+           --fetch-retries=3 \
+           --fetch-timeout=120000 \
+           "${pi_copy}"; then
+      die 7 "npm failed to install Pi ${PI_VERSION} from explicit AGENT_IN_BOX_NPM_REGISTRY"
+    fi
+  else
+    if ! PATH="${NODE_LINK}/bin:/usr/local/bin:/usr/bin:/bin" \
+         HOME="${npm_home}" \
+         npm_config_cache="${npm_cache}" \
+         npm_config_userconfig="${empty_npmrc}" \
+         npm_config_update_notifier=false \
+         "${NODE_LINK}/bin/npm" install \
+           --global \
+           --prefix "${pi_stage}" \
+           --ignore-scripts \
+           --no-audit \
+           --no-fund \
+           --fetch-retries=3 \
+           --fetch-timeout=120000 \
+           "${pi_copy}"; then
+      die 7 "npm failed to install Pi ${PI_VERSION} from default npm registry; check guest DNS/HTTPS network connectivity"
+    fi
   fi
 
   [[ -f "${pi_package_dir}/package.json" && ! -L "${pi_package_dir}/package.json" ]] \

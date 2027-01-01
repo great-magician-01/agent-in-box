@@ -47,6 +47,7 @@ export interface VmCreatePolicyInput {
 export interface VmCreatePolicy {
   selectedImageId: string;
   selectedImage: ImageRecord | null;
+  compatibleImages: ImageRecord[];
   selectedIsWindows: boolean;
   cpuCount: number | null;
   memoryGb: number | null;
@@ -70,18 +71,34 @@ export interface VmCreatePolicy {
   memoryWarning: string | null;
 }
 
+/** Images that can actually create the chosen edition without profile mismatch. */
+export function imagesForEdition(
+  images: readonly ImageRecord[],
+  edition: VmEdition,
+): ImageRecord[] {
+  if (edition === "server") {
+    return images.filter(
+      (image) =>
+        image.osFamily === "linux" &&
+        (image.provisioningProfile === "linux-server-worker" || !image.provisioningProfile),
+    );
+  }
+  return images.filter((image) => image.provisioningProfile !== "linux-server-worker");
+}
+
 export function deriveVmCreatePolicy(input: VmCreatePolicyInput): VmCreatePolicy {
-  const selectedImageId = input.availableImages.some((image) => image.id === input.imageId)
+  const edition: VmEdition = input.editionInput === "server" ? "server" : "desktop";
+  const compatibleImages = imagesForEdition(input.availableImages, edition);
+  const selectedImageId = compatibleImages.some((image) => image.id === input.imageId)
     ? input.imageId
-    : (input.availableImages[0]?.id ?? "");
-  const selectedImage = input.availableImages.find((image) => image.id === selectedImageId) ?? null;
+    : (compatibleImages[0]?.id ?? "");
+  const selectedImage = compatibleImages.find((image) => image.id === selectedImageId) ?? null;
   const selectedIsWindows = selectedImage?.osFamily === "windows";
   const cpuCount = parseInteger(input.cpuInput);
   const memoryGb = parseInteger(input.memoryInput);
   const diskGb = parseInteger(input.diskInput);
   const trimmedName = input.nameInput.trim();
   const trimmedSeed = input.seedInput.trim();
-  const edition: VmEdition = input.editionInput === "server" ? "server" : "desktop";
   const minMemoryGb = selectedIsWindows ? 4 : 1;
   const minDiskGb = selectedIsWindows ? 32 : 1;
   const nameValid = trimmedName.length >= 1 && trimmedName.length <= 64;
@@ -89,6 +106,13 @@ export function deriveVmCreatePolicy(input: VmCreatePolicyInput): VmCreatePolicy
   const memoryValid = memoryGb !== null && memoryGb >= minMemoryGb && memoryGb <= 64;
   const diskValid = diskGb !== null && diskGb >= minDiskGb && diskGb <= 2048;
   const seedValid = trimmedSeed === "" || isAbsolutePath(trimmedSeed);
+  const selectedMemoryBytes = memoryGb !== null && memoryGb >= 1 ? memoryGb * GIB : null;
+  const hostTotal = input.host?.totalMemoryBytes ?? null;
+  const hostFree = input.host?.freeMemoryBytes ?? null;
+  const memoryExceedsHost =
+    selectedMemoryBytes !== null &&
+    hostTotal !== null &&
+    selectedMemoryBytes + input.hostReserveBytes > hostTotal;
   const canCreate =
     !input.createBusy &&
     input.supervisorAvailable &&
@@ -97,19 +121,33 @@ export function deriveVmCreatePolicy(input: VmCreatePolicyInput): VmCreatePolicy
     memoryValid &&
     diskValid &&
     seedValid &&
-    selectedImageId !== "";
+    selectedImageId !== "" &&
+    !memoryExceedsHost;
   const createDisabledReason = !input.supervisorAvailable
-    ? "虚拟机服务暂不可用，暂时无法创建。"
+    ? "虚拟机运行服务暂不可用，暂时无法创建。请先恢复运行服务后再试。"
     : input.availableImages.length === 0
       ? "没有可用的 Linux 或 Windows 镜像，请先在「镜像」标签页下载或导入并完成校验。"
-      : selectedIsWindows && !memoryValid
-        ? "Windows Guest 至少需要 4 GiB 内存。"
-        : selectedIsWindows && !diskValid
-          ? "Windows Guest 至少需要 32 GiB 磁盘。"
-          : null;
-  const selectedMemoryBytes = memoryGb !== null && memoryGb >= 1 ? memoryGb * GIB : null;
-  const hostTotal = input.host?.totalMemoryBytes ?? null;
-  const hostFree = input.host?.freeMemoryBytes ?? null;
+      : selectedImageId === ""
+        ? edition === "server"
+          ? "没有适用于服务器版的已下载 Linux 镜像。请到「镜像」标签页下载「服务器版」Ubuntu 镜像，或切换为桌面版。"
+          : "没有适用于桌面版的已下载镜像。请到「镜像」标签页下载桌面版镜像，或切换为服务器版。"
+        : selectedIsWindows && !memoryValid
+          ? "Windows Guest 至少需要 4 GiB 内存。"
+          : selectedIsWindows && !diskValid
+            ? "Windows Guest 至少需要 32 GiB 磁盘。"
+            : !nameValid
+              ? "请填写 1～64 个字符的名称。"
+              : !cpuValid
+                ? "CPU 需为 1～32 之间的整数。"
+                : !memoryValid
+                  ? `内存需为 ${minMemoryGb}～64 GiB 之间的整数。`
+                  : !diskValid
+                    ? `磁盘需为 ${minDiskGb}～2048 GiB 之间的整数。`
+                    : !seedValid
+                      ? "初始化介质路径必须是绝对路径，或留空。"
+                      : memoryExceedsHost
+                        ? `所选内存加上电脑系统预留已超过物理内存上限（约 ${Math.max(1, Math.floor(((hostTotal ?? 0) - input.hostReserveBytes) / GIB))} GiB）。请调小内存，或改用服务器版。`
+                        : null;
   const suggestedMemoryGb =
     hostFree !== null
       ? Math.max(1, Math.min(16, Math.floor(Math.max(0, hostFree - input.hostReserveBytes) / GIB)))
@@ -129,6 +167,7 @@ export function deriveVmCreatePolicy(input: VmCreatePolicyInput): VmCreatePolicy
   return {
     selectedImageId,
     selectedImage,
+    compatibleImages,
     selectedIsWindows,
     cpuCount,
     memoryGb,

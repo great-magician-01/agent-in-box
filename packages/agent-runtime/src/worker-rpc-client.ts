@@ -72,7 +72,8 @@ export class WorkerRpcClient {
     const hostname = url.hostname.replace(/^\[|\]$/g, "");
     if (
       url.protocol !== "http:" ||
-      !["127.0.0.1", "localhost", "::1"].includes(hostname) ||
+      // QEMU forwards Guest RPC on the dedicated host loopback alias.
+      !["127.0.0.1", "127.0.0.2", "localhost", "::1"].includes(hostname) ||
       url.username ||
       url.password
     ) {

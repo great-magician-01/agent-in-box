@@ -1,4 +1,9 @@
-import type { HostInspectionReport, ResourceReport, WorkerStatus } from "@agent-in-box/protocol";
+import type {
+  HostInspectionReport,
+  ResourceReport,
+  VmEdition,
+  WorkerStatus,
+} from "@agent-in-box/protocol";
 import type { LucideIcon } from "lucide-react";
 
 export interface ConsoleRequest {
@@ -54,4 +59,5 @@ export interface QuickStartState {
   stage: "idle" | "image" | "create" | "start" | "provision" | "ready" | "failed";
   message: string;
   vmId: string | null;
+  edition?: VmEdition;
 }

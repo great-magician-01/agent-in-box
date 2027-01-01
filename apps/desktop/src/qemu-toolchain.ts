@@ -133,7 +133,10 @@ export class QemuToolchainManager {
       state: "missing",
       path: null,
       version: null,
-      message: "未找到 QEMU。可以使用应用内下载或手动选择安装目录。",
+      message:
+        this.platform === "linux"
+          ? "未找到 QEMU。可尝试自动下载，或用系统包管理器安装（如 sudo apt install qemu-system-x86 qemu-utils）后选择 /usr/bin。"
+          : "未找到 QEMU。可以使用应用内下载或手动选择安装目录。",
       managedRoot: this.managedRoot,
     };
   }
@@ -183,7 +186,14 @@ export class QemuToolchainManager {
     const key = this.assetKey();
     const asset = manifest.qemu?.[key];
     if (!asset) {
-      throw new Error(`运行时 Manifest 不包含 ${key} 的 QEMU 工具链`);
+      if (this.platform === "linux") {
+        throw new Error(
+          `当前发布渠道暂未提供 ${key} 的一键 QEMU 安装包，这不影响本机使用 Linux 虚拟机。请改用系统包管理器安装：Ubuntu/Debian 执行 sudo apt install qemu-system-x86 qemu-utils（并将当前用户加入 kvm 组：sudo usermod -aG kvm $USER 后注销重新登录）；Fedora 执行 sudo dnf install qemu-kvm qemu-img。装好后点击「选择已有 QEMU…」选择 /usr/bin 即可。`,
+        );
+      }
+      throw new Error(
+        `当前发布清单暂未提供 ${key} 的一键 QEMU 安装包。请手动安装 QEMU 后点击「选择已有 QEMU…」选择其 bin 目录。`,
+      );
     }
     validateAsset(asset);
     const versionDir = path.join(this.managedRoot, sanitizeVersion(asset.version));

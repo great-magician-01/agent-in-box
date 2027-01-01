@@ -1,5 +1,8 @@
+import { useState } from "react";
 import type { ResourceReport, VmInstanceView } from "@agent-in-box/protocol";
 import { AlertTriangle, CheckCircle2, Monitor, RefreshCw, Sparkles } from "lucide-react";
+import { desktopBridge } from "../desktop";
+import { errorMessage } from "../errorMessage";
 import { formatBytes } from "../format";
 import { RESOURCE_PRESSURE_LABELS, type QuickStartState } from "./types";
 
@@ -91,10 +94,10 @@ export function VmQuickStartBanner({
         : Sparkles;
   const quickTitle =
     quickStart.stage === "ready"
-      ? "Linux 工作虚拟机已就绪"
+      ? "Linux 工作环境已就绪"
       : quickStart.stage === "failed"
-        ? "Linux 工作虚拟机准备失败"
-        : "正在准备 Linux 工作虚拟机";
+        ? "Linux 工作环境准备未完成"
+        : "正在准备 Linux 工作环境";
   return (
     <div
       className={`callout vm-quick ${quickTone}`}
@@ -113,14 +116,14 @@ export function VmQuickStartBanner({
             <button
               type="button"
               className="secondary sm"
-              onClick={triggerQuickCreate}
+              onClick={() => triggerQuickCreate()}
               disabled={!supervisorAvailable}
             >
               <RefreshCw aria-hidden="true" />
-              重试创建
+              {quickStart.vmId ? "重试初始化" : "重试创建"}
             </button>
           )}
-          {quickVm && (
+          {quickVm && quickVm.vm.edition !== "server" && (
             <button
               type="button"
               className="secondary sm"
@@ -142,19 +145,71 @@ export function VmSupervisorBanner({
   supervisorMessage,
   refreshAll,
   refreshing,
+  hasLocalVms = true,
 }: {
   supervisorMessage: string | null;
   refreshAll(): Promise<void>;
   refreshing: boolean;
+  hasLocalVms?: boolean;
 }): React.JSX.Element {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function reconnect(): Promise<void> {
+    setBusy(true);
+    setError(null);
+    try {
+      const bridge = desktopBridge();
+      if (bridge) {
+        const status = await bridge.vm.status();
+        if (status.qemu.state === "missing" || status.qemu.state === "invalid") {
+          await refreshAll();
+          setError(
+            "QEMU 尚未安装或所选目录无效，重启运行组件无法生效；请先前往运行环境设置安装或选择 QEMU。",
+          );
+          return;
+        }
+        const next = await bridge.vm.restartSupervisor();
+        await refreshAll();
+        if (next.state !== "running") {
+          setError(
+            next.message ||
+              next.lastError ||
+              "运行组件重启后仍未进入运行状态，请前往运行环境设置排查。",
+          );
+        }
+        return;
+      }
+      await refreshAll();
+    } catch (cause) {
+      setError(`重新连接未完成：${errorMessage(cause)}`);
+      void refreshAll();
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <div className="callout warn vm-supervisor" role="alert">
       <span className="c-ic" aria-hidden="true">
         <AlertTriangle />
       </span>
       <div>
-        <strong>虚拟机服务尚未连接</strong>
-        <p>启动、停止和控制台暂时不可用。下方显示最后已知状态，现有磁盘与项目数据不会被删除。</p>
+        <strong>
+          {hasLocalVms
+            ? "虚拟机运行服务尚未连接"
+            : "本机虚拟机运行服务尚未连接（不影响 SSH 远程主机）"}
+        </strong>
+        <p>
+          {hasLocalVms
+            ? "启动、停止和控制台暂时不可用。下方显示最后已知状态，现有磁盘与项目数据不会被删除。可点击下方「重新连接」尝试重启本机运行组件。"
+            : "下方 SSH 远程主机由独立通道连接，状态不受本机虚拟机服务影响；只有使用本机虚拟机时才需要处理本提示。"}
+        </p>
+        {error && (
+          <p className="error-line small" role="status">
+            {error}
+          </p>
+        )}
         {supervisorMessage && (
           <details className="vm-tech">
             <summary>技术详情</summary>
@@ -162,14 +217,25 @@ export function VmSupervisorBanner({
           </details>
         )}
       </div>
-      <button
-        type="button"
-        className="secondary sm"
-        onClick={() => void refreshAll()}
-        disabled={refreshing}
-      >
-        重新连接
-      </button>
+      <div className="vm-quick-actions">
+        <button
+          type="button"
+          className="secondary sm"
+          onClick={() => void reconnect()}
+          disabled={busy || refreshing}
+        >
+          {busy ? "正在连接…" : "重新连接"}
+        </button>
+        <button
+          type="button"
+          className="secondary sm"
+          onClick={() => {
+            window.location.hash = "#/settings/runtime";
+          }}
+        >
+          运行环境设置
+        </button>
+      </div>
     </div>
   );
 }

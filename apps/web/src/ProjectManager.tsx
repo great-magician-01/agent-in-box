@@ -152,6 +152,7 @@ export function ProjectManager({
     focusRequest,
     sessionActionError,
     startingConversationId,
+    startingProgressMessage,
     handleFocusConversationApplied,
     conversationDialogRef,
     conversationDialogOpen,
@@ -166,6 +167,8 @@ export function ProjectManager({
     createConversation,
     conversationHasWorker,
     startConversationWorker,
+    retryVmProvisioning,
+    retryingProvisioningVmId,
     openConversation,
   } = useProjectWorkers({
     detail,
@@ -318,6 +321,7 @@ export function ProjectManager({
                       sessionActionError={sessionActionError}
                       conversationBusy={conversationBusy}
                       startingConversationId={startingConversationId}
+                      startingProgressMessage={startingProgressMessage}
                       openConversationDialog={openConversationDialog}
                       openConversation={openConversation}
                       startConversationWorker={startConversationWorker}
@@ -336,6 +340,8 @@ export function ProjectManager({
                       focusRequest={focusRequest}
                       handleFocusConversationApplied={handleFocusConversationApplied}
                       onChanged={onChanged}
+                      onRetryVmProvisioning={retryVmProvisioning}
+                      retryingProvisioningVmId={retryingProvisioningVmId}
                     />
                   ) : null}
 

@@ -85,8 +85,10 @@ export class SshFileTransferService {
   ) {}
 
   /**
-   * Path policy context for a task on an SSH target: binding workspace + /tmp +
-   * target additionalAllowedRoots (never blanket /home by default).
+   * Path policy context for a task on an SSH target: the project binding's
+   * workspace (matching Pi's cwd and system prompt) takes priority over the
+   * target's default workspace. Allowed roots include the project binding, the
+   * effective workspace, /tmp and target additionalAllowedRoots.
    */
   async contextForTarget(
     targetId: string,
@@ -99,16 +101,18 @@ export class SshFileTransferService {
       .where("vm_id", "=", targetId)
       .executeTakeFirst();
     if (!cfg) throw new PersistenceError("validation_failed", `不是 SSH 执行目标：${targetId}`);
-    let workspaceRoot = explicitWorkspacePath ?? cfg.default_workspace_path ?? null;
-    if (!workspaceRoot && projectId) {
+    let bindingWorkspace: string | null = null;
+    if (projectId) {
       const binding = await this.db
         .selectFrom("project_vm_bindings")
         .select("guest_workspace_path")
         .where("project_id", "=", projectId)
         .where("vm_id", "=", targetId)
         .executeTakeFirst();
-      workspaceRoot = binding?.guest_workspace_path ?? null;
+      bindingWorkspace = binding?.guest_workspace_path ?? null;
     }
+    const explicit = explicitWorkspacePath?.trim() ? explicitWorkspacePath : null;
+    const workspaceRoot = explicit ?? bindingWorkspace ?? cfg.default_workspace_path ?? null;
     if (!workspaceRoot || !isSafePosixPath(workspaceRoot)) {
       throw new PersistenceError(
         "validation_failed",
@@ -124,7 +128,12 @@ export class SshFileTransferService {
     } catch {
       extra = [];
     }
-    const allowedRoots = Array.from(new Set([workspaceRoot, "/tmp", ...extra]));
+    const roots = [workspaceRoot, bindingWorkspace, cfg.default_workspace_path, "/tmp", ...extra];
+    const allowedRoots = Array.from(
+      new Set(
+        roots.filter((item): item is string => typeof item === "string" && isSafePosixPath(item)),
+      ),
+    );
     return { workspaceRoot, allowedRoots };
   }
 

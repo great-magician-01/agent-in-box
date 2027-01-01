@@ -12,7 +12,6 @@ import { useVmManagerSelection } from "./vm-manager/useVmManagerSelection";
 import { useVmManagerSnapshots } from "./vm-manager/useVmManagerSnapshots";
 import { VmDetailPane } from "./vm-manager/VmDetailPane";
 import { VmListPane } from "./vm-manager/VmListPane";
-import { VmManagerDialogs } from "./vm-manager/VmManagerDialogs";
 import { VmPrimaryAction } from "./vm-manager/VmPrimaryAction";
 import {
   VmQuickStartBanner,
@@ -30,6 +29,14 @@ const SshTargetDialog = lazy(() =>
 // the VM manager bundle inside its budget.
 const VmCreateForm = lazy(() =>
   import("./VmCreateForm").then((module) => ({ default: module.VmCreateForm })),
+);
+
+// Low-frequency modal dialogs (force-stop, delete, retry and snapshot restore)
+// load on demand in their own chunk so VmManager.js stays well under budget.
+const VmManagerDialogs = lazy(() =>
+  import("./vm-manager/VmManagerDialogs").then((module) => ({
+    default: module.VmManagerDialogs,
+  })),
 );
 
 export function VmManager({
@@ -95,6 +102,7 @@ export function VmManager({
     : null;
   const quickConsoleAllowed = Boolean(
     quickVm &&
+    quickVm.vm.edition !== "server" &&
     supervisorAvailable &&
     (effectivePower(quickVm) === "running" || effectivePower(quickVm) === "suspended"),
   );
@@ -115,10 +123,13 @@ export function VmManager({
       return "正在读取虚拟机与镜像状态…";
     }
     if (!supervisorAvailable) {
-      return "虚拟机服务未连接，下方显示最后已知状态；磁盘与项目数据不受影响。";
+      const hasLocal = items.some((view) => view.vm.targetKind !== "ssh");
+      return hasLocal
+        ? "虚拟机运行服务未连接，下方本地 VM 显示最后已知状态；SSH 目标不受影响。"
+        : "本机虚拟机运行服务未连接（不影响下方 SSH 远程主机）。";
     }
     if (items.length === 0) {
-      return "还没有虚拟机。创建一台后，Worker 会在里面操作桌面。";
+      return "还没有本地虚拟机。可一键准备桌面版或服务器版工作环境。";
     }
     const parts = [`共 ${items.length} 个执行环境`, `运行/已连接 ${runningCount} 个`];
     if (suspendedCount > 0) parts.push(`休眠 ${suspendedCount} 台`);
@@ -163,16 +174,24 @@ export function VmManager({
               items={[
                 {
                   id: "quick",
-                  label: "一键创建 Linux 工作虚拟机",
-                  description: "自动下载镜像并初始化，5–20 分钟",
+                  label: "一键准备 Linux 桌面工作环境",
+                  description: "自动下载镜像、创建、启动并初始化，无需手动配置",
                   icon: Sparkles,
                   disabled: !supervisorAvailable || quickInProgress,
-                  onSelect: creation.triggerQuickCreate,
+                  onSelect: () => creation.triggerQuickCreate("desktop"),
+                },
+                {
+                  id: "quick-server",
+                  label: "一键准备 Linux 服务器版（无桌面）",
+                  description: "适合编程与命令行任务，支持纯文本模型",
+                  icon: Server,
+                  disabled: !supervisorAvailable || quickInProgress,
+                  onSelect: () => creation.triggerQuickCreate("server"),
                 },
                 {
                   id: "manual",
-                  label: "手动创建",
-                  description: "自定义规格、镜像与初始化介质",
+                  label: "自定义创建",
+                  description: "选择版本、名称与资源分配",
                   icon: Wrench,
                   disabled: !supervisorAvailable,
                   onSelect: () => creation.openManualCreate(),
@@ -232,6 +251,7 @@ export function VmManager({
           supervisorMessage={list.supervisorMessage}
           refreshAll={list.refreshAll}
           refreshing={list.refreshing}
+          hasLocalVms={items.some((view) => view.vm.targetKind !== "ssh")}
         />
       )}
 
@@ -290,24 +310,27 @@ export function VmManager({
         </Suspense>
       )}
 
-      <VmManagerDialogs
-        vmBusy={selection.vmBusy}
-        stopVm={selection.stopVm}
-        deleteVm={selection.deleteVm}
-        consoleState={consoleState}
-        snapshotsState={snapshotsState}
-        forceStopTarget={forceStopTarget}
-        setForceStopTarget={setForceStopTarget}
-        forceStopError={forceStopError}
-        setForceStopError={setForceStopError}
-        deleteTarget={deleteTarget}
-        setDeleteTarget={setDeleteTarget}
-        deleteError={deleteError}
-        setDeleteError={setDeleteError}
-        quickRetryOpen={creation.quickRetryOpen}
-        setQuickRetryOpen={creation.setQuickRetryOpen}
-        quickCreateLinuxVm={creation.quickCreateLinuxVm}
-      />
+      <Suspense fallback={null}>
+        <VmManagerDialogs
+          vmBusy={selection.vmBusy}
+          stopVm={selection.stopVm}
+          deleteVm={selection.deleteVm}
+          consoleState={consoleState}
+          snapshotsState={snapshotsState}
+          forceStopTarget={forceStopTarget}
+          setForceStopTarget={setForceStopTarget}
+          forceStopError={forceStopError}
+          setForceStopError={setForceStopError}
+          deleteTarget={deleteTarget}
+          setDeleteTarget={setDeleteTarget}
+          deleteError={deleteError}
+          setDeleteError={setDeleteError}
+          quickRetryOpen={creation.quickRetryOpen}
+          setQuickRetryOpen={creation.setQuickRetryOpen}
+          quickCreateLinuxVm={creation.quickCreateLinuxVm}
+          quickHasVm={Boolean(creation.quickStart?.vmId)}
+        />
+      </Suspense>
     </Page>
   );
 }

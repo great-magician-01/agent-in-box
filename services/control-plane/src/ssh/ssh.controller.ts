@@ -21,11 +21,16 @@ import type {
   SshProfileTestResult,
   SshProfileUpdateRequest,
   SshProfileView,
+  SshTargetConnectRequest,
   SshTargetCreateRequest,
+  SshTargetDisconnectRequest,
+  SshTargetInfo,
   SshTargetRebindRequest,
   SshTargetUpdateRequest,
   SshTerminalSession,
   SshTargetEnsureResponse,
+  SshWorkspaceCheckRequest,
+  SshWorkspaceCheckResult,
   VmInstanceView,
 } from "@agent-in-box/protocol";
 import { PersistenceError } from "../persistence/errors";
@@ -90,17 +95,42 @@ export class SshController {
       const conn = await this.connections.openDedicatedForProfile(row);
       try {
         const info = await this.installer.preflightOnClient(conn.client);
-        const result = this.installer.toTestResult(
+        const workspacePath = row.default_workspace_path ?? info.homeDir;
+        const stateRoot = path.posix.join(info.homeDir, ".agent-in-box");
+        const checks = await this.installer.runDeploymentChecks(conn.client, info, {
+          workspacePath,
+          stateRoot,
+          createWorkspace: true,
+        });
+        const base = this.installer.toTestResult(
           id,
           info,
           Date.now() - startedAt,
           conn.keyType,
           conn.fingerprint,
         );
+        const supported = checks.ok && base.supported;
+        const warning = supported
+          ? null
+          : [
+              ...(!base.supported && base.warning ? [base.warning] : []),
+              ...checks.failures.filter((f) => !base.warning || !f.startsWith("系统平台兼容：")),
+            ].join("；") || "远端环境暂未满足部署条件";
+        const result: SshProfileTestResult = {
+          ...base,
+          supported,
+          warning,
+          checks: checks.checks,
+          workspacePath: checks.workspacePath,
+          sftpOk: checks.sftpOk,
+          forwardingOk: checks.forwardingOk,
+          localBundleReady: checks.localBundleReady,
+        };
+        // Never record a green "ok" when the platform/prerequisites are unsupported.
         await this.profiles.recordTestResult(
           id,
-          true,
-          result.supported ? "连接与平台预检通过" : result.warning,
+          supported,
+          supported ? "连接与部署预检全部通过" : warning,
         );
         return result;
       } finally {
@@ -141,13 +171,76 @@ export class SshController {
     if (!body || typeof body.profileId !== "string" || !body.profileId.trim()) {
       throw new PersistenceError("validation_failed", "必须提供 profileId");
     }
-    const { targetId } = await this.targets.ensureTargetForProfile(body.profileId.trim(), {
+    const ensured = await this.targets.ensureTargetForProfile(body.profileId.trim(), {
       ...(body.name !== undefined ? { name: body.name } : {}),
       ...(body.defaultWorkspacePath !== undefined
         ? { defaultWorkspacePath: body.defaultWorkspacePath ?? "" }
         : {}),
     });
-    return this.vms.get(targetId);
+    if (!ensured.created) {
+      throw new PersistenceError(
+        "conflict",
+        "该连接档案已经关联执行目标（未修改目标现有名称或目录）；请在目标列表中查看或调整设置",
+        { reason: "ssh_target_exists", targetId: ensured.targetId },
+      );
+    }
+    return this.vms.get(ensured.targetId);
+  }
+
+  @Get("targets")
+  async listTargets(): Promise<SshTargetInfo[]> {
+    const ids = await this.targets.listTargetIds();
+    return Promise.all(ids.map((id) => this.targets.getInfo(id)));
+  }
+
+  @Get("targets/:id")
+  async getTarget(@Param("id") id: string): Promise<SshTargetInfo> {
+    return this.targets.getInfo(id);
+  }
+
+  @Post("targets/:id/connect")
+  @HttpCode(HttpStatus.OK)
+  async connectTarget(
+    @Param("id") id: string,
+    @Body() body?: SshTargetConnectRequest,
+  ): Promise<SshTargetInfo> {
+    if (body !== undefined && (typeof body !== "object" || body === null)) {
+      throw new PersistenceError("validation_failed", "连接参数必须是对象");
+    }
+    if (body?.background === true) {
+      return this.targets.requestConnect(id, body.retry === true ? { force: true } : {});
+    }
+    return this.targets.start(id, body?.retry === true ? { force: true } : {});
+  }
+
+  @Post("targets/:id/disconnect")
+  @HttpCode(HttpStatus.OK)
+  async disconnectTarget(
+    @Param("id") id: string,
+    @Body() body?: SshTargetDisconnectRequest,
+  ): Promise<SshTargetInfo> {
+    if (body !== undefined && (typeof body !== "object" || body === null)) {
+      throw new PersistenceError("validation_failed", "断开参数必须是对象");
+    }
+    await this.targets.disconnect(id, {
+      stopRemoteWorker: body?.stopRemoteWorker !== false,
+      markDesired: true,
+    });
+    return this.targets.getInfo(id);
+  }
+
+  @Post("targets/:id/workspace")
+  @HttpCode(HttpStatus.OK)
+  async checkTargetWorkspace(
+    @Param("id") id: string,
+    @Body() body?: SshWorkspaceCheckRequest,
+  ): Promise<SshWorkspaceCheckResult> {
+    if (body !== undefined && (typeof body !== "object" || body === null)) {
+      throw new PersistenceError("validation_failed", "目录检查参数必须是对象");
+    }
+    return this.targets.ensureWorkspaceReady(id, body?.path, {
+      create: body?.create !== false,
+    });
   }
 
   @Patch("targets/:id")

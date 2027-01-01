@@ -1,14 +1,15 @@
 /* eslint-disable react-hooks/set-state-in-effect -- task trace loads as a server snapshot */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   CuaApprovalRecord,
   HumanVerificationRecord,
   TaskBoardSnapshot,
+  TaskDecisionRequestRecord,
   TaskDetail,
   TaskEventRecord,
   TaskTraceView,
 } from "@agent-in-box/protocol";
-import { api } from "../api";
+import { api, subscribeTaskEvents } from "../api";
 import { userFacingError } from "../errorMessage";
 import {
   EVENT_PAGE_SIZE,
@@ -43,6 +44,11 @@ export function useTaskBoardData({
   const [pendingVerification, setPendingVerification] = useState<HumanVerificationRecord | null>(
     null,
   );
+  const [pendingDecisions, setPendingDecisions] = useState<TaskDecisionRequestRecord[]>([]);
+  const [pendingReload, setPendingReload] = useState(0);
+  const refreshPending = useCallback((): void => {
+    setPendingReload((value) => value + 1);
+  }, []);
   const [olderEvents, setOlderEvents] = useState<TaskEventRecord[]>([]);
   const [eventsLoadingOlder, setEventsLoadingOlder] = useState(false);
   const [eventPaging, setEventPaging] = useState<{
@@ -138,23 +144,47 @@ export function useTaskBoardData({
 
   useEffect(() => {
     const status = detail?.task.status;
-    if (!selectedTaskId || (status !== "waiting_approval" && status !== "waiting_human")) {
+    const needApprovals = status === "waiting_approval" || status === "waiting_human";
+    if (!selectedTaskId || (!needApprovals && detailTab !== "overview")) {
       setPendingApproval(null);
       setPendingVerification(null);
+      setPendingDecisions([]);
       return;
     }
     let active = true;
-    void Promise.all([api.approvals(selectedTaskId), api.humanVerifications(selectedTaskId)])
-      .then(([approvals, verifications]) => {
+    void Promise.all([
+      needApprovals && typeof api.approvals === "function"
+        ? api.approvals(selectedTaskId)
+        : Promise.resolve([] as CuaApprovalRecord[]),
+      needApprovals && typeof api.humanVerifications === "function"
+        ? api.humanVerifications(selectedTaskId)
+        : Promise.resolve([] as HumanVerificationRecord[]),
+      // Decision requests pause an offline Worker without moving the task out
+      // of `running`, so they must be fetched on Overview regardless of status.
+      typeof api.taskDecisions === "function"
+        ? api.taskDecisions(selectedTaskId).catch(() => [] as TaskDecisionRequestRecord[])
+        : Promise.resolve([] as TaskDecisionRequestRecord[]),
+    ])
+      .then(([approvals, verifications, decisions]) => {
         if (!active) return;
         setPendingApproval(approvals.find((item) => item.status === "pending") ?? null);
         setPendingVerification(verifications.find((item) => item.status === "pending") ?? null);
+        setPendingDecisions(decisions.filter((item) => item.status === "pending"));
       })
       .catch(() => undefined);
     return () => {
       active = false;
     };
-  }, [selectedTaskId, detail?.task.status, revision]);
+  }, [selectedTaskId, detail?.task.status, detailTab, revision, pendingReload]);
+
+  // Live approval/decision invalidations (CUA approvals, human verification and
+  // Worker decision requests emit task.* or worker.* topics).
+  useEffect(() => {
+    if (!selectedTaskId) return;
+    return subscribeTaskEvents(() => refreshPending(), undefined, {
+      topics: ["task", "worker"],
+    });
+  }, [selectedTaskId, refreshPending]);
 
   function scrollDetailToTop(): void {
     requestAnimationFrame(() => {
@@ -217,6 +247,8 @@ export function useTaskBoardData({
     traceLoadingOlder,
     pendingApproval,
     pendingVerification,
+    pendingDecisions,
+    refreshPending,
     eventsLoadingOlder,
     eventPaging,
     mergedEvents,

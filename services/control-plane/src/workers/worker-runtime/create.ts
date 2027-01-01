@@ -87,10 +87,7 @@ export async function createWorker(
   if (offline && !isSsh) {
     throw new PersistenceError("unavailable", "云端离线模式仅适用于 SSH 远程目标");
   }
-  if (isSsh) {
-    if (!ctx.sshTargets) throw new PersistenceError("unavailable", "SSH 目标运行桥接未配置");
-    await ctx.sshTargets.ensureRunning(input.vmId);
-  }
+  if (isSsh && !ctx.sshTargets) throw new PersistenceError("unavailable", "SSH 目标运行桥接未配置");
   const archive = input.restoreArchiveId
     ? await requireArchiveForRestore(ctx, input.restoreArchiveId, input.projectId, input.vmId)
     : undefined;
@@ -118,6 +115,8 @@ export async function createWorker(
   if (offline && profile && model.provider.id !== profile.providerId) {
     throw new PersistenceError("conflict", "直连档案只能使用档案指定的网关");
   }
+  // Reject local configuration and conversation conflicts before remote deployment.
+  if (isSsh && ctx.sshTargets) await ctx.sshTargets.ensureRunning(input.vmId);
   if (!archive && input.forceNew !== true) {
     // Reuse only a live session on the requested engine and resolved model.
     // An explicit agentProfileId additionally pins the profile; when omitted,

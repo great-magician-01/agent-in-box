@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -62,6 +63,7 @@ afterEach(async () => {
   service = null;
   delete process.env.AGENT_IN_BOX_GUEST_RUNTIME_DIR;
   delete process.env.AGENT_IN_BOX_PROVISIONING_PORT;
+  delete process.env.AGENT_IN_BOX_APT_MIRROR;
   await rm(runtimeDir, { recursive: true, force: true });
   await ctx.close();
 });
@@ -226,7 +228,8 @@ describe("ProvisioningService", () => {
     expect(userData).toContain("--rpc-token-file");
     expect(userData).toContain("--cua-extension");
     expect(userData).toContain("tokens/guest-agent.token");
-    expect(userData).toContain('"${BASE}fail?message=');
+    expect(userData).toContain('"${BASE}fail"');
+    expect(userData).toContain("--data-urlencode");
     expect(userData).toContain('"${BASE}ready"');
     expect(userData).not.toContain("apiKey");
 
@@ -247,4 +250,235 @@ describe("ProvisioningService", () => {
     expect(ready.provisioning_state).toBe("ready");
     expect(ready.provisioning_message).toContain("无桌面");
   });
+
+  it("uses LightDM autologin with locked account and keeps default system apt sources", async () => {
+    delete process.env.AGENT_IN_BOX_APT_MIRROR;
+    const userData = await (await fetch(`${baseUrl()}user-data`)).text();
+    for (const expected of [
+      "  - xorg",
+      "  - xfce4",
+      "  - xfce4-terminal",
+      "  - lightdm-gtk-greeter",
+      "  - mousepad",
+      "  - xdotool",
+      "  - scrot",
+      "  - x11-utils",
+      "  - fonts-noto-cjk",
+      "nopasswdlogin",
+      "lock_passwd: true",
+      "autologin-user=aib",
+      "user-session=xfce",
+      "greeter-hide-users=true",
+      "systemctl set-default graphical.target",
+      "systemctl enable lightdm",
+      "/home/aib/.xsessionrc",
+      "systemctl restart agent-in-box-worker.service",
+      "systemctl restart agent-in-box-guest-agent.service",
+      "--data-urlencode",
+      "/var/log/cloud-init-output.log",
+    ]) {
+      expect(userData).toContain(expected);
+    }
+
+    // Locked password field must never be emptied or cleared by the recipe.
+    for (const forbidden of [
+      "passwd -d",
+      "chpasswd",
+      "lock_passwd: false",
+      // Default apt sources stay untouched unless explicitly configured.
+      "\napt:\n",
+      "mirrors.tuna",
+      "npmmirror",
+    ]) {
+      expect(userData).not.toContain(forbidden);
+    }
+  });
+
+  it("overrides apt sources only on explicit valid AGENT_IN_BOX_APT_MIRROR and rejects unsafe values", async () => {
+    try {
+      process.env.AGENT_IN_BOX_APT_MIRROR = "https://mirror.example.internal/ubuntu";
+      let userData = await (await fetch(`${baseUrl()}user-data`)).text();
+      expect(userData).toContain("\napt:\n");
+      expect(userData).toContain("uri: https://mirror.example.internal/ubuntu/");
+
+      // Explicit opt-back to system defaults also omits the apt override.
+      process.env.AGENT_IN_BOX_APT_MIRROR = "default";
+      userData = await (await fetch(`${baseUrl()}user-data`)).text();
+      expect(userData).not.toContain("\napt:\n");
+
+      // Unsafe / YAML-breaking values are ignored rather than injected.
+      process.env.AGENT_IN_BOX_APT_MIRROR =
+        "https://mirror.example.internal/ubuntu\n      injected_key: evil";
+      userData = await (await fetch(`${baseUrl()}user-data`)).text();
+      expect(userData).not.toContain("\napt:\n");
+      expect(userData).not.toContain("injected_key");
+
+      // Server user-data also keeps locked/system defaults without empty password.
+      process.env.AGENT_IN_BOX_APT_MIRROR = undefined;
+      delete process.env.AGENT_IN_BOX_APT_MIRROR;
+      await ctx.app.db
+        .updateTable("vm_instances")
+        .set({ edition: "server", provisioning_state: "waiting" })
+        .where("id", "=", ctx.vmId)
+        .execute();
+      const serverData = await (await fetch(`${baseUrl()}user-data`)).text();
+      expect(serverData).not.toContain("passwd -d");
+      expect(serverData).not.toContain("\napt:\n");
+    } finally {
+      delete process.env.AGENT_IN_BOX_APT_MIRROR;
+    }
+  });
+
+  it("never auto-switches install.sh npm installs to third-party registries", async () => {
+    const installPath = path.resolve(
+      __dirname,
+      "..",
+      "..",
+      "..",
+      "..",
+      "images",
+      "linux",
+      "worker-runtime",
+      "install.sh",
+    );
+    const installScript = await readFile(installPath, "utf8");
+
+    for (const forbidden of [
+      "npmmirror",
+      "registry.npmmirror.com",
+      "mirrors.tuna",
+      "mirrors.aliyun",
+      "retrying with https://",
+    ]) {
+      expect(installScript).not.toContain(forbidden);
+    }
+    // Registry override is strictly opt-in via explicit non-empty env variable.
+    expect(installScript).toContain('if [[ -n "${AGENT_IN_BOX_NPM_REGISTRY:-}" ]]; then');
+    expect(installScript).toContain('npm_config_registry="${AGENT_IN_BOX_NPM_REGISTRY}"');
+    expect(bashAvailable() ? bashCheck(installScript) : { status: 0, stderr: "" }).toEqual({
+      status: 0,
+      stderr: "",
+    });
+  });
+
+  it("rotates instance-id on retry and ignores superseded callbacks", async () => {
+    const base = baseUrl();
+    await service!.markStarting(ctx.vmId);
+    const firstMeta = await (await fetch(`${base}meta-data`)).text();
+    const firstInstanceId = firstMeta.match(/^instance-id: (.+)$/m)?.[1]?.trim();
+    expect(firstInstanceId).toBeTruthy();
+    await fetch(`${base}user-data`);
+    const firstRow = await ctx.app.db
+      .selectFrom("vm_instances")
+      .select("provisioning_started_at")
+      .where("id", "=", ctx.vmId)
+      .executeTakeFirstOrThrow();
+    const firstAttempt = firstRow.provisioning_started_at!;
+
+    // Simulate failure then retry via markStarting.
+    await fetch(`${base}fail`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "x-aib-attempt": firstAttempt,
+      },
+      body: new URLSearchParams({
+        message: "安装失败: apt & network 100% 超时\n第二行",
+      }).toString(),
+    });
+    const failedRow = await ctx.app.db
+      .selectFrom("vm_instances")
+      .select(["provisioning_state", "provisioning_message"])
+      .where("id", "=", ctx.vmId)
+      .executeTakeFirstOrThrow();
+    expect(failedRow).toEqual({
+      provisioning_state: "failed",
+      provisioning_message: "安装失败: apt & network 100% 超时\n第二行",
+    });
+
+    await service!.markStarting(ctx.vmId);
+    const retryMeta = await (await fetch(`${base}meta-data`)).text();
+    const retryInstanceId = retryMeta.match(/^instance-id: (.+)$/m)?.[1]?.trim();
+    expect(retryInstanceId).not.toBe(firstInstanceId);
+    const retryRow = await ctx.app.db
+      .selectFrom("vm_instances")
+      .select(["provisioning_started_at", "provisioning_state"])
+      .where("id", "=", ctx.vmId)
+      .executeTakeFirstOrThrow();
+    const retryAttempt = retryRow.provisioning_started_at!;
+    expect(retryRow.provisioning_state).toBe("waiting");
+    expect(Date.parse(retryAttempt)).toBeGreaterThan(Date.parse(firstAttempt));
+
+    // Stale failure/ready from the old attempt must not clobber the retry.
+    expect(
+      (
+        await fetch(`${base}fail?message=stale`, {
+          method: "POST",
+          headers: { "x-aib-attempt": firstAttempt },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(`${base}ready`, {
+          method: "POST",
+          headers: { "x-aib-attempt": firstAttempt },
+        })
+      ).status,
+    ).toBe(200);
+    const afterStale = await ctx.app.db
+      .selectFrom("vm_instances")
+      .select(["provisioning_state", "provisioning_message"])
+      .where("id", "=", ctx.vmId)
+      .executeTakeFirstOrThrow();
+    expect(afterStale.provisioning_state).not.toBe("ready");
+    expect(afterStale.provisioning_message).not.toContain("stale");
+
+    // Current attempt callbacks still land.
+    await fetch(`${base}ready`, {
+      method: "POST",
+      headers: { "x-aib-attempt": retryAttempt },
+    });
+    const currentRow = await ctx.app.db
+      .selectFrom("vm_instances")
+      .select("provisioning_state")
+      .where("id", "=", ctx.vmId)
+      .executeTakeFirstOrThrow();
+    expect(currentRow.provisioning_state).toBe("ready");
+  });
+
+  it("emits syntactically valid bash scripts for both editions", async () => {
+    if (!bashAvailable()) return;
+    const desktopScript = extractScript(await (await fetch(`${baseUrl()}user-data`)).text());
+    expect(bashCheck(desktopScript)).toEqual({ status: 0, stderr: "" });
+
+    await ctx.app.db
+      .updateTable("vm_instances")
+      .set({ edition: "server", provisioning_state: "waiting" })
+      .where("id", "=", ctx.vmId)
+      .execute();
+    const serverScript = extractScript(await (await fetch(`${baseUrl()}user-data`)).text());
+    expect(bashCheck(serverScript)).toEqual({ status: 0, stderr: "" });
+  });
 });
+
+function extractScript(userData: string): string {
+  const lines = userData.split("\n");
+  const start = lines.findIndex((line) => line === "    content: |");
+  const end = lines.findIndex((line) => line === "runcmd:");
+  if (start < 0 || end <= start) throw new Error("user-data script block not found");
+  return lines
+    .slice(start + 1, end)
+    .map((line) => line.replace(/^ {6}/, ""))
+    .join("\n");
+}
+
+function bashAvailable(): boolean {
+  const probe = spawnSync("bash", ["--version"], { encoding: "utf8" });
+  return probe.status === 0;
+}
+
+function bashCheck(script: string): { status: number | null; stderr: string } {
+  const result = spawnSync("bash", ["-n"], { input: script, encoding: "utf8" });
+  return { status: result.status, stderr: (result.stderr ?? "").trim() };
+}

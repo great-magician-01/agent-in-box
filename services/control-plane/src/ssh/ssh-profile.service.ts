@@ -33,6 +33,12 @@ export interface DecryptedSshSecrets {
 export interface SshProfileChangeEvent {
   profileId: string;
   deleted: boolean;
+  /** host / port / username changed: live tunnels and ops pools must be rebuilt. */
+  endpointChanged?: boolean;
+  /** authType or credential fields changed: new connections use the new secrets. */
+  credentialsChanged?: boolean;
+  /** endpointChanged || credentialsChanged (live tunnels only need restart for endpointChanged). */
+  connectionChanged?: boolean;
 }
 
 function fail(message: string): never {
@@ -155,12 +161,14 @@ export class SshProfileService {
     const host = this.parseHost(input.host);
     const port = normalizePort(input.port);
     const username = normalizeUsername(input.username);
-    if (!isSshAuthType(input.authType)) fail("authType 必须是 password 或 private_key");
+    if (!isSshAuthType(input.authType)) fail("authType 必须是 password、private_key 或 agent");
     const authType = input.authType;
     const password = normalizeOptionalText(input.password, "密码", 16_384) ?? null;
     const privateKey = normalizeOptionalText(input.privateKey, "SSH 私钥", 65_536) ?? null;
     const passphrase = normalizeOptionalText(input.passphrase, "私钥口令", 4_096) ?? null;
-    if (privateKey) this.assertPrivateKeyParses(privateKey, passphrase ?? undefined);
+    if (authType === "private_key" && privateKey) {
+      this.assertPrivateKeyParses(privateKey, passphrase ?? undefined);
+    }
 
     const commandApproval: SshCommandApprovalMode = input.commandApproval ?? "non_readonly";
     if (!isSshCommandApprovalMode(commandApproval)) fail("commandApproval 取值无效");
@@ -186,6 +194,9 @@ export class SshProfileService {
       passphrase !== null ? await this.cipher.encrypt(id, "passphrase", passphrase) : null;
     if (authType === "password" && !passwordCipher) fail("密码认证档案必须提供非空密码");
     if (authType === "private_key" && !keyCipher) fail("私钥认证档案必须提供私钥内容");
+    const effectivePasswordCipher = authType === "agent" ? null : passwordCipher;
+    const effectiveKeyCipher = authType === "agent" ? null : keyCipher;
+    const effectivePassCipher = authType === "agent" ? null : passCipher;
 
     const now = nowIso();
     try {
@@ -198,9 +209,9 @@ export class SshProfileService {
           port,
           username,
           auth_type: authType,
-          password_ciphertext: passwordCipher,
-          private_key_ciphertext: keyCipher,
-          passphrase_ciphertext: passCipher,
+          password_ciphertext: effectivePasswordCipher,
+          private_key_ciphertext: effectiveKeyCipher,
+          passphrase_ciphertext: effectivePassCipher,
           default_workspace_path: defaultWorkspacePath,
           command_approval: commandApproval,
           read_only: readOnly ? 1 : 0,
@@ -231,7 +242,7 @@ export class SshProfileService {
     const username =
       input.username !== undefined ? normalizeUsername(input.username) : current.username;
     const authType = input.authType !== undefined ? input.authType : current.auth_type;
-    if (!isSshAuthType(authType)) fail("authType 必须是 password 或 private_key");
+    if (!isSshAuthType(authType)) fail("authType 必须是 password、private_key 或 agent");
 
     const commandApproval = input.commandApproval ?? current.command_approval;
     if (!isSshCommandApprovalMode(commandApproval)) fail("commandApproval 取值无效");
@@ -260,38 +271,68 @@ export class SshProfileService {
     const nextPasswordInput = normalizeOptionalText(input.password, "密码", 16_384);
     const nextKeyInput = normalizeOptionalText(input.privateKey, "SSH 私钥", 65_536);
     const nextPassInput = normalizeOptionalText(input.passphrase, "私钥口令", 4_096);
-    const passwordCipher =
+    const nextKeyForCheck =
+      nextKeyInput !== undefined
+        ? (nextKeyInput ?? undefined)
+        : await this.decryptField(current, "privateKey");
+    const effectivePass =
+      nextPassInput !== undefined
+        ? (nextPassInput ?? undefined)
+        : await this.decryptField(current, "passphrase");
+    if (
+      authType === "private_key" &&
+      nextKeyForCheck &&
+      (nextKeyInput || nextPassInput !== undefined)
+    ) {
+      this.assertPrivateKeyParses(nextKeyForCheck, effectivePass);
+    }
+
+    const rawPasswordCipher =
       nextPasswordInput !== undefined
         ? nextPasswordInput !== null
           ? await this.cipher.encrypt(id, "password", nextPasswordInput)
           : null
         : current.password_ciphertext;
-    const passCipher =
+    const rawPassCipher =
       nextPassInput !== undefined
         ? nextPassInput !== null
           ? await this.cipher.encrypt(id, "passphrase", nextPassInput)
           : null
         : current.passphrase_ciphertext;
-    const effectivePass =
-      nextPassInput !== undefined
-        ? (nextPassInput ?? undefined)
-        : await this.decryptField(current, "passphrase");
-    const keyCipher =
+    const rawKeyCipher =
       nextKeyInput !== undefined
         ? nextKeyInput !== null
           ? await this.cipher.encrypt(id, "privateKey", nextKeyInput)
           : null
         : current.private_key_ciphertext;
 
-    if (keyCipher && (nextKeyInput || nextPassInput !== undefined)) {
-      const effectiveKey =
-        nextKeyInput !== undefined
-          ? (nextKeyInput ?? undefined)
-          : await this.decryptField(current, "privateKey");
-      if (effectiveKey) this.assertPrivateKeyParses(effectiveKey, effectivePass);
-    }
-    if (authType === "password" && !passwordCipher) fail("密码认证档案必须保留或提供非空密码");
-    if (authType === "private_key" && !keyCipher) fail("私钥认证档案必须保留或提供私钥内容");
+    if (authType === "password" && !rawPasswordCipher) fail("密码认证档案必须保留或提供非空密码");
+    if (authType === "private_key" && !rawKeyCipher) fail("私钥认证档案必须保留或提供私钥内容");
+
+    const passwordCipher = authType === "agent" ? null : rawPasswordCipher;
+    const keyCipher = authType === "agent" ? null : rawKeyCipher;
+    const passCipher = authType === "agent" ? null : rawPassCipher;
+
+    const endpointChanged =
+      host !== current.host || port !== current.port || username !== current.username;
+    const credentialsChanged =
+      authType !== current.auth_type ||
+      passwordCipher !== current.password_ciphertext ||
+      keyCipher !== current.private_key_ciphertext ||
+      passCipher !== current.passphrase_ciphertext;
+    const unchanged =
+      !endpointChanged &&
+      !credentialsChanged &&
+      name === current.name &&
+      commandApproval === current.command_approval &&
+      readOnly === (current.read_only === 1) &&
+      defaultWorkspacePath === current.default_workspace_path &&
+      connectTimeoutMs === current.connect_timeout_ms &&
+      execTimeoutMs === current.exec_timeout_ms;
+
+    // A zero-change save is a pure no-op: it never bumps timestamps, touches
+    // ciphertexts or notifies listeners (so connected targets stay connected).
+    if (unchanged) return this.get(id);
 
     try {
       await this.db
@@ -320,9 +361,13 @@ export class SshProfileService {
       }
       throw error;
     }
-    // Drop pooled connections on any profile edit so stale endpoints/credentials
-    // are never reused. Callers (e.g. target runtime) also close active tunnels.
-    this.notify({ profileId: id, deleted: false });
+    this.notify({
+      profileId: id,
+      deleted: false,
+      endpointChanged,
+      credentialsChanged,
+      connectionChanged: endpointChanged || credentialsChanged,
+    });
     return this.get(id);
   }
 
@@ -351,15 +396,14 @@ export class SshProfileService {
   }
 
   async updateEndpointSnapshot(targetId: string, row: SshProfileRow): Promise<void> {
+    // Never overwrite a target's own default_workspace_path here; target config
+    // owns its directory (project bindings take precedence at execution time).
     await this.db
       .updateTable("ssh_target_configs")
       .set({
         host: row.host,
         port: row.port,
         username: row.username,
-        ...(row.default_workspace_path !== null
-          ? { default_workspace_path: row.default_workspace_path }
-          : {}),
         updated_at: nowIso(),
       })
       .where("vm_id", "=", targetId)
@@ -393,12 +437,34 @@ export class SshProfileService {
   }
 
   private assertPrivateKeyParses(privateKey: string, passphrase?: string): void {
+    const trimmed = privateKey.trim();
+    if (
+      /-----BEGIN [A-Z0-9 ]*PUBLIC KEY-----/i.test(trimmed) ||
+      (!trimmed.includes("PRIVATE KEY") &&
+        /^(ssh-(rsa|ed25519|dss)|ecdsa-sha2-\S+)\s+[A-Za-z0-9+/=]{20,}/m.test(trimmed))
+    ) {
+      fail(
+        "检测到的是公钥内容（如 .pub 文件），请提供以 -----BEGIN ... PRIVATE KEY----- 开头的私钥",
+      );
+    }
+    if (!trimmed.includes("PRIVATE KEY")) {
+      fail(
+        "SSH 私钥格式无效：未找到私钥段落，请粘贴以 -----BEGIN ... PRIVATE KEY----- 开头的完整私钥",
+      );
+    }
     const parsed =
       passphrase !== undefined
         ? sshUtils.parseKey(privateKey, passphrase)
         : sshUtils.parseKey(privateKey);
     if (parsed instanceof Error) {
-      fail("SSH 私钥格式无效、非受支持格式或口令不正确");
+      if (/passphrase|encrypted/i.test(parsed.message)) {
+        fail(
+          passphrase === undefined
+            ? "私钥已加密，请填写私钥口令"
+            : "私钥口令不正确，或私钥格式不受支持",
+        );
+      }
+      fail("SSH 私钥格式无效或不受支持：请确认包含完整的 PRIVATE KEY 段落（支持 OpenSSH / PEM）");
     }
   }
 

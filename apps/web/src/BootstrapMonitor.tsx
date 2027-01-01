@@ -9,24 +9,24 @@ import { VmSetupGuidance } from "./VmSetupGuidance";
 const STAGE_LABELS: Record<BootstrapState["stage"], string> = {
   not_started: "尚未开始",
   preferences_saved: "设置已保存",
-  validating_model: "验证模型",
-  checking_host: "检查电脑",
-  preparing_runtime: "准备 VM 组件",
-  preparing_image: "下载 Linux 镜像",
-  creating_default_vm: "创建默认 VM",
-  provisioning_guest: "初始化 VM 与 Agent",
+  validating_model: "检查对话模型",
+  checking_host: "检查电脑环境",
+  preparing_runtime: "准备运行组件",
+  preparing_image: "下载系统镜像",
+  creating_default_vm: "创建默认工作环境",
+  provisioning_guest: "初始化系统与 Agent",
   creating_default_workspace: "准备工作区",
-  verifying_execution: "验证执行环境",
+  verifying_execution: "连接 Agent 自检",
   execution_ready: "已就绪",
 };
 
 const SETUP_STEPS = [
-  { id: "host", label: "检查电脑", stages: ["checking_host"] },
-  { id: "runtime", label: "准备 VM 组件", stages: ["preparing_runtime"] },
-  { id: "image", label: "下载 Linux 镜像", stages: ["preparing_image"] },
+  { id: "host", label: "检查电脑环境", stages: ["checking_host"] },
+  { id: "runtime", label: "准备运行组件", stages: ["preparing_runtime"] },
+  { id: "image", label: "下载系统镜像", stages: ["preparing_image"] },
   {
     id: "vm",
-    label: "创建并初始化",
+    label: "创建、初始化并自检",
     stages: [
       "creating_default_vm",
       "provisioning_guest",
@@ -111,6 +111,9 @@ export function BootstrapMonitor({
       !bridge ||
       state?.requiredAction !== "install_runtime" ||
       state.status !== "waiting_user_action" ||
+      // Missing guest runtime assets are fixed by packaging/restarting desktop,
+      // not by re-downloading QEMU; do not loop installQemu for them.
+      state.error?.code === "guest_runtime_unavailable" ||
       runtimeAttempted.current
     ) {
       return;
@@ -118,9 +121,15 @@ export function BootstrapMonitor({
     runtimeAttempted.current = true;
     setBusy(true);
     setLocalError(null);
-    void bridge.vm
-      .installQemu()
-      .then(() => api.retryBootstrap())
+    void (async () => {
+      const status = await bridge.vm.status();
+      if (status.qemu.state === "missing" || status.qemu.state === "invalid") {
+        await bridge.vm.installQemu();
+      } else {
+        await bridge.vm.restartSupervisor();
+      }
+      return api.retryBootstrap();
+    })()
       .then(setState)
       .catch((error: unknown) => {
         setLocalError(error instanceof Error ? error.message : String(error));
@@ -136,7 +145,7 @@ export function BootstrapMonitor({
     return null;
   }
 
-  const needsModel = state.requiredAction === "configure_model";
+  const legacyModelPrompt = state.requiredAction === "configure_model";
   const needsVirtualization = state.requiredAction === "enable_virtualization";
   const needsRuntime = state.requiredAction === "install_runtime";
   const canRetry =
@@ -155,9 +164,9 @@ export function BootstrapMonitor({
       ? Math.min(100, Math.max(0, Math.round((downloaded / total) * 100)))
       : null;
   const progressText =
-    downloaded !== null && total !== null
+    state.stage === "preparing_image" && downloaded !== null && total !== null
       ? `已下载 ${formatBytes(downloaded)} / ${formatBytes(total)} · ${downloadPercent}%`
-      : typeof state.progress.message === "string"
+      : typeof state.progress.message === "string" && state.progress.message
         ? state.progress.message
         : null;
   // On the session view the welcome checklist owns the page's single primary
@@ -172,34 +181,32 @@ export function BootstrapMonitor({
           0,
           SETUP_STEPS.findIndex((step) => (step.stages as readonly string[]).includes(state.stage)),
         );
-  const title = needsModel
-    ? "先完成模型设置"
-    : needsVirtualization
-      ? "电脑还需要完成一项设置"
-      : needsRuntime
-        ? busy
-          ? "正在自动安装 VM 组件"
-          : "VM 组件尚未准备好"
-        : state.status === "not_started"
-          ? "一键准备 VM 执行环境"
-          : state.status === "cancelled"
-            ? "VM 准备已取消"
-            : state.status === "retryable_failed" || state.status === "blocked"
-              ? "VM 准备暂时停下来了"
-              : "正在准备 VM，你可以先聊天";
-  const description = needsModel
-    ? "模型可用后才能初始化 Agent。保存模型不会丢失当前进度。"
-    : needsVirtualization
-      ? "这不是应用下载失败。按下面的系统步骤处理后，即可从这里继续。"
-      : needsRuntime
-        ? busy
-          ? "应用正在下载并校验组件，无需另行安装 QEMU。请保持网络连接。"
-          : "可以点击重试自动安装；已有 QEMU 的用户也可以到运行环境中手动选择。"
-        : state.status === "not_started"
-          ? "自动完成组件安装、Linux 镜像下载、VM 创建和 Agent 初始化，无需逐项配置。"
-          : state.conversationReady
-            ? "对话不受影响；执行任务时会自动等待环境就绪。已完成的步骤不会重复执行。"
-            : "完成模型配置后即可开始对话。";
+  const title = needsVirtualization
+    ? "电脑还需要完成一项系统设置"
+    : needsRuntime
+      ? busy
+        ? "正在自动修复运行组件"
+        : "运行组件尚未准备好"
+      : state.status === "not_started"
+        ? "一键准备本地工作环境"
+        : state.status === "cancelled"
+          ? "虚拟机准备已暂停"
+          : state.status === "retryable_failed" || state.status === "blocked"
+            ? "虚拟机准备暂时停在了这一步"
+            : "正在准备虚拟机，你可以先聊天";
+  const description = needsVirtualization
+    ? "这不是下载失败。按下面的引导完成系统设置或释放资源后，即可从这里继续，已完成的步骤不会重做。"
+    : needsRuntime
+      ? busy
+        ? "应用正在自动安装或重启运行组件，请保持网络连接。"
+        : bridge
+          ? "可以点击重试自动处理；也可以在运行环境设置里手动安装或选择已有的组件。"
+          : "浏览器模式不能自动安装运行组件，请在桌面应用中打开以自动准备。"
+      : state.status === "not_started"
+        ? "自动完成运行组件准备、镜像下载、默认虚拟机创建、初始化与连接自检。不需要先配置模型。"
+        : state.conversationReady
+          ? "对话不受影响；已完成的步骤和下载进度会保留，重试不会重复创建虚拟机。"
+          : "执行环境正在独立于模型准备；对话模型可以稍后随时配置。";
 
   return (
     <section className={`bootstrap-banner setup-guide ${state.status}`} aria-live="polite">
@@ -221,37 +228,35 @@ export function BootstrapMonitor({
         </span>
       </div>
 
-      {!needsModel && (
-        <ol className="bootstrap-steps" aria-label="VM 自动准备进度">
-          {SETUP_STEPS.map((step, index) => {
-            const done = index < currentStep || state.executionReady;
-            const active = index === currentStep && !done;
-            return (
-              <li
-                key={step.id}
-                className={`${done ? "done" : ""}${active ? " active" : ""}${
-                  active && (state.status === "blocked" || state.status === "retryable_failed")
-                    ? " needs-action"
-                    : ""
-                }`}
-                aria-current={active ? "step" : undefined}
-              >
-                <span className="bootstrap-step-index" aria-hidden="true">
-                  {done ? <Check /> : index + 1}
-                </span>
-                <span>{step.label}</span>
-              </li>
-            );
-          })}
-        </ol>
-      )}
+      <ol className="bootstrap-steps" aria-label="虚拟机自动准备进度">
+        {SETUP_STEPS.map((step, index) => {
+          const done = index < currentStep || state.executionReady;
+          const active = index === currentStep && !done;
+          return (
+            <li
+              key={step.id}
+              className={`${done ? "done" : ""}${active ? " active" : ""}${
+                active && (state.status === "blocked" || state.status === "retryable_failed")
+                  ? " needs-action"
+                  : ""
+              }`}
+              aria-current={active ? "step" : undefined}
+            >
+              <span className="bootstrap-step-index" aria-hidden="true">
+                {done ? <Check /> : index + 1}
+              </span>
+              <span>{step.label}</span>
+            </li>
+          );
+        })}
+      </ol>
 
       {state.status === "running" && (
         <div className="bootstrap-progress">
           <div
             className="progress-track"
             role="progressbar"
-            aria-label="当前 VM 准备进度"
+            aria-label="当前虚拟机准备进度"
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={downloadPercent ?? undefined}
@@ -262,13 +267,30 @@ export function BootstrapMonitor({
             />
           </div>
           <span className="muted small">
-            {progressText ?? `${STAGE_LABELS[state.stage]}… 你可以继续使用对话。`}
+            {progressText ?? `${STAGE_LABELS[state.stage]}… 你可以继续使用应用。`}
           </span>
         </div>
       )}
 
-      {needsVirtualization && <VmSetupGuidance host={host} />}
-      {message && !needsVirtualization && (
+      {!state.conversationReady && state.status !== "not_started" && (
+        <p className="muted small">
+          对话模型尚未就绪，不影响这里的虚拟机准备。{" "}
+          <button
+            type="button"
+            className="link-button"
+            onClick={() => {
+              window.location.hash = "#/settings/models";
+            }}
+          >
+            去配置模型
+          </button>
+        </p>
+      )}
+
+      {needsVirtualization && (
+        <VmSetupGuidance host={host} issueSummary={localError ?? state.error?.message ?? null} />
+      )}
+      {message && (!needsVirtualization || localError) && (
         <div className="bootstrap-error" role="alert">
           <strong>{localError ? "自动处理没有完成" : "停在了这一步"}</strong>
           <span>{message}</span>
@@ -284,20 +306,26 @@ export function BootstrapMonitor({
               onClick={() => void start()}
               disabled={busy}
             >
-              {busy ? "正在启动…" : "一键准备默认 VM"}
+              {busy ? "正在启动…" : "一键准备默认工作环境"}
             </button>
           )}
-          {canRetry && !needsModel && (
+          {canRetry && (
             <button
               type="button"
-              className={actionClass}
+              className={legacyModelPrompt ? "secondary" : actionClass}
               onClick={() => void start()}
               disabled={busy}
             >
-              {busy ? "正在处理…" : needsVirtualization ? "我已处理，重新检查" : "从此步骤重试"}
+              {busy
+                ? "正在处理…"
+                : legacyModelPrompt
+                  ? "先准备执行环境"
+                  : needsVirtualization
+                    ? "我已处理，重新检查"
+                    : "从此步骤继续"}
             </button>
           )}
-          {needsModel && (
+          {legacyModelPrompt && (
             <button
               type="button"
               className={actionClass}
@@ -327,7 +355,7 @@ export function BootstrapMonitor({
                 window.location.hash = "#/settings/runtime";
               }}
             >
-              手动管理运行组件
+              管理运行组件
             </button>
           )}
           {state.status === "running" && (
@@ -355,6 +383,12 @@ export function BootstrapMonitor({
                   <dd>
                     <code>{state.error.code}</code>
                   </dd>
+                </div>
+              )}
+              {state.error?.message && (
+                <div>
+                  <dt>错误信息</dt>
+                  <dd>{state.error.message}</dd>
                 </div>
               )}
               {state.progress.message && (

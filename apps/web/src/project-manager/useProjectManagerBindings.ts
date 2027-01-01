@@ -115,9 +115,23 @@ export function useProjectManagerBindings({
       );
       return;
     }
-    if (targetVm?.targetKind === "ssh" && !trimmedPath.startsWith("/")) {
-      toast.error("远端工作目录必须是以 / 开头的 POSIX 绝对路径");
-      return;
+    if (targetVm?.targetKind === "ssh") {
+      const segments = trimmedPath.slice(1).split("/");
+      if (
+        !trimmedPath.startsWith("/") ||
+        trimmedPath.startsWith("//") ||
+        trimmedPath === "/" ||
+        trimmedPath.endsWith("/") ||
+        trimmedPath.includes("\\") ||
+        trimmedPath.includes("\0") ||
+        trimmedPath.length > 240 ||
+        segments.some((seg) => !seg || seg === ".." || seg === ".")
+      ) {
+        toast.error(
+          "远端工作目录必须是合法的 POSIX 绝对路径（以单个 / 开头、不含 ..、重复斜杠或反斜杠，长度不超过 240）",
+        );
+        return;
+      }
     }
     const created = await run(() =>
       api.bindProjectVm(detail.project.id, {

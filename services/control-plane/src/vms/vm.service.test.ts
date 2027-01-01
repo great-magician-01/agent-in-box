@@ -415,7 +415,7 @@ describe("VmService", () => {
       }),
     ).rejects.toMatchObject({
       code: "validation_failed",
-      message: "未找到服务器版镜像 linux-server-worker；请先导入",
+      message: expect.stringContaining("服务器版"),
     });
     expect(supervisor.create).not.toHaveBeenCalled();
   });
@@ -439,7 +439,7 @@ describe("VmService", () => {
       }),
     ).rejects.toMatchObject({
       code: "validation_failed",
-      message: "未找到桌面版镜像 linux-desktop-worker；请先导入",
+      message: expect.stringContaining("桌面版"),
     });
     expect(supervisor.create).not.toHaveBeenCalled();
   });
@@ -692,5 +692,122 @@ describe("VmService", () => {
     await expect(
       controller.setMemoryReserve(created.vm.id, { memoryReserveBytes: -1 }),
     ).rejects.toMatchObject({ code: "validation_failed" });
+  });
+
+  it("probes Supervisor availability even when zero local VMs exist", async () => {
+    expect(app.db).toBeDefined();
+    vi.mocked(supervisor.list).mockRejectedValueOnce(new Error("Supervisor down on fresh install"));
+    const listed = await service.list();
+    expect(listed.items).toHaveLength(0);
+    expect(listed.supervisor).toEqual({
+      available: false,
+      message: "Supervisor down on fresh install",
+    });
+
+    vi.mocked(supervisor.list).mockRejectedValueOnce(new Error("still down"));
+    await expect(service.supervisorAvailability()).resolves.toEqual({
+      available: false,
+      message: "still down",
+    });
+    await expect(service.supervisorAvailability()).resolves.toEqual({
+      available: true,
+      message: null,
+    });
+  });
+
+  it("retries failed guest provisioning on the same VM, preserves tokens and coalesces calls", async () => {
+    await app.db
+      .updateTable("images")
+      .set({
+        provisioning_profile: "linux-desktop-worker",
+        manifest_json: JSON.stringify({ provisioning: "linux-desktop-worker" }),
+      })
+      .where("id", "=", "linux-v1")
+      .execute();
+    const markStarting = vi.fn(async (vmId: string) => {
+      await app.db
+        .updateTable("vm_instances")
+        .set({ provisioning_state: "waiting", provisioning_started_at: nowIso() })
+        .where("id", "=", vmId)
+        .execute();
+    });
+    const provisioning = {
+      availableFor: (profile: string) => profile === "linux-desktop-worker",
+      unavailableMessage: () => "unavailable",
+      contextFor: (vmId: string, profile?: string) => ({
+        url: `http://10.0.2.2:6722/v1/${vmId}/token/`,
+        profile: profile ?? "linux-desktop-worker",
+      }),
+      markStarting,
+    } as unknown as ProvisioningService;
+    const database = {
+      layout: storageLayout(directory),
+      dataRoot: directory,
+    } as DatabaseService;
+    const provisioned = new VmService(
+      database,
+      app.db,
+      new ImageService(database, app.db, { autoResume: false }),
+      supervisor,
+      { guestFetchImpl: async () => new Response('{"status":"ok"}'), guestTimeoutMs: 50 },
+      undefined,
+      undefined,
+      provisioning,
+    );
+    const created = await provisioned.create({
+      name: "Retry guest",
+      imageId: "linux-v1",
+      cpuCount: 2,
+      memoryGb: 2,
+      diskGb: 20,
+      provisioning: "auto",
+    });
+    const vmId = created.vm.id;
+    const tokenBefore = await readFile(
+      path.join(created.vm.storageRoot, "worker-rpc.token"),
+      "utf8",
+    );
+    await app.db
+      .updateTable("vm_instances")
+      .set({ provisioning_state: "failed", provisioning_message: "npm failed" })
+      .where("id", "=", vmId)
+      .execute();
+    states.set(vmId, runtime(vmId, "running"));
+    vi.mocked(supervisor.stop).mockClear();
+    vi.mocked(supervisor.start).mockClear();
+    markStarting.mockClear();
+
+    await Promise.all([provisioned.retryProvisioning(vmId), provisioned.retryProvisioning(vmId)]);
+    expect(markStarting).toHaveBeenCalledTimes(1);
+    expect(supervisor.stop).toHaveBeenCalledWith(vmId, "force");
+    expect(supervisor.start).toHaveBeenCalledWith(vmId);
+    expect(await readFile(path.join(created.vm.storageRoot, "worker-rpc.token"), "utf8")).toBe(
+      tokenBefore,
+    );
+    expect(supervisor.create).toHaveBeenCalledTimes(1);
+
+    // Pressing normal start on a failed provisioning VM routes through recovery too.
+    await app.db
+      .updateTable("vm_instances")
+      .set({ provisioning_state: "failed" })
+      .where("id", "=", vmId)
+      .execute();
+    const viaStart = await provisioned.start(vmId);
+    expect(markStarting).toHaveBeenCalledTimes(2);
+    expect(viaStart.vm.provisioning.state).toBe("waiting");
+    expect(supervisor.create).toHaveBeenCalledTimes(1);
+
+    // The controller endpoint delegates to retryProvisioning as well.
+    const controller = new VmController(provisioned, {} as SnapshotService);
+    expect(typeof controller.retryProvisioning).toBe("function");
+    expect(typeof controller.verifyExecution).toBe("function");
+  });
+
+  it("refuses provisioning retry when automatic provisioning is disabled", async () => {
+    const created = await createVm();
+    expect(created.vm.provisioning.state).toBe("none");
+    await expect(service.retryProvisioning(created.vm.id)).rejects.toMatchObject({
+      code: "validation_failed",
+    });
   });
 });

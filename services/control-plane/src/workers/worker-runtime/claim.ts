@@ -618,7 +618,15 @@ async function claimPrompt(
     }
     return lines.join("\n");
   }
-  if (!staged) return prompt;
+  const desktopContract = [
+    "完成本任务前必须调用 vm_task_complete 工具提交摘要与 1～8 项证据，只有宿主独立校验通过才会标记完成；只输出文本而不调用 vm_task_complete，任务会在回合结束时因缺少独立校验进入 Blocked。",
+    "截图只能作为辅助证据：evidence 中至少包含一项 file（Guest 绝对路径，及实际 sizeBytes 和/或 sha256）或 process（精确进程名）证据，声明前先核对真实哈希与大小。",
+    "完成摘要（summary）中不要出现 password、secret、api_key 等英文字样（会触发凭据保护拦截），也不要包含真实凭据；可写「登录信息已填写」。",
+    "敏感桌面操作可能暂停等待用户审批：被拒绝或策略拦截后不要换隐蔽方式绕过，先用 vm_screenshot 重新观察再决定后续允许的操作，或在最终消息说明阻塞原因（不调用 vm_task_complete）。",
+  ];
+  if (!staged) {
+    return [prompt, "", "[Host] 桌面任务完成与审批约定：", ...desktopContract].join("\n");
+  }
   const lines = [
     prompt,
     "",
@@ -636,6 +644,7 @@ async function claimPrompt(
         : "请使用本地文件工具读取这些附件；不超过 20 MiB 的图片附件同时作为 Worker 图片输入传入，更大的图片请直接用本地文件工具读取。",
     );
   }
+  lines.push(...desktopContract);
   lines.push(
     "需要回传的文件必须通过 vm_task_complete 的 artifacts 声明绝对路径、实际 SHA-256 和大小；不要声称宿主可直接访问 Guest 路径。",
   );

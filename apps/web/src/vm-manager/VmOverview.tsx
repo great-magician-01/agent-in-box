@@ -16,6 +16,13 @@ const VmMemoryReserveSection = lazy(() =>
   })),
 );
 
+// Lazy chunk keeps retry controls out of the VmManager.js budgeted chunk.
+const VmProvisioningRetry = lazy(() =>
+  import("./VmProvisioningRetry").then((module) => ({
+    default: module.VmProvisioningRetry,
+  })),
+);
+
 export function VmOverview({
   view,
   supervisorAvailable,
@@ -99,9 +106,11 @@ export function VmOverview({
             {view.vm.provisioning.state === "none"
               ? "未启用自动初始化"
               : view.vm.provisioning.state === "ready"
-                ? "桌面、客户机 Agent 与 Worker 已就绪"
+                ? view.vm.edition === "server"
+                  ? "运行环境与 Agent 已就绪（无桌面）"
+                  : "桌面、客户机 Agent 与 Worker 已就绪"
                 : view.vm.provisioning.state === "failed"
-                  ? `失败：${view.vm.provisioning.message ?? "未知错误"}`
+                  ? "未完成（可在下方重试初始化）"
                   : (view.vm.provisioning.message ?? "初始化中")}
           </dd>
           <dt>绑定项目</dt>
@@ -154,6 +163,15 @@ export function VmOverview({
               : "虚拟机服务未连接，无法读取最新错误"}
           </dd>
         </dl>
+        {view.vm.provisioning.state === "failed" && (
+          <Suspense fallback={null}>
+            <VmProvisioningRetry
+              view={view}
+              supervisorAvailable={supervisorAvailable}
+              onUpdated={onMemoryReserveSaved}
+            />
+          </Suspense>
+        )}
         {view.sharing.warning && (
           <div className="notice warn" role="status">
             {view.sharing.warning}

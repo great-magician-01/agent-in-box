@@ -38,6 +38,7 @@ import { CredentialStore } from "./credential-store";
 import { QemuToolchainManager } from "./qemu-toolchain";
 import { fetchRuntimeAsset } from "./runtime-fetch";
 import { VmSupervisor } from "./vm-supervisor";
+import { buildRouterPiRuntimeEnvironment, devRouterPiCliPath } from "./router-runtime-env";
 import {
   createControlPlaneShutdownHandler,
   createVmSupervisorShutdownHandler,
@@ -293,59 +294,31 @@ function controlPlaneEntry(): {
   };
 }
 
-function packagedRouterPiCli(): string {
-  return path.join(
-    process.resourcesPath,
-    "router-runtime",
-    "pi",
-    "node_modules",
-    "@earendil-works",
-    "pi-coding-agent",
-    "dist",
-    "bundle",
-    "cli.js",
-  );
-}
-
-/**
- * Resolve the Control Plane's Router Pi launch environment. The packaged app
- * ships a pinned ESM Pi CLI and uses Electron's Node runtime instead of a PATH
- * `pi`. The Router runtime currently consumes PI_BINARY/PI_ARGS, so the CLI
- * path is also passed as an argument prefix; PI_SCRIPT mirrors the Worker
- * runtime convention. Explicit AGENT_IN_BOX_ROUTER_PI_* settings always win,
- * and development keeps its existing PATH/process.env behavior.
- */
 function routerPiRuntimeEnvironment(): NodeJS.ProcessEnv {
-  if (!app.isPackaged) {
-    return {};
+  const result = buildRouterPiRuntimeEnvironment({
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    execPath: process.execPath,
+    devCliPath: devRouterPiCliPath(
+      process.env.AGENT_IN_BOX_REPO_ROOT?.trim() || path.resolve(__dirname, "..", "..", ".."),
+    ),
+    env: process.env,
+  });
+  if (app.isPackaged && !result.AGENT_IN_BOX_ROUTER_PI_SCRIPT) {
+    logger.warn("未配置 Router Pi CLI");
+  } else if (
+    app.isPackaged &&
+    result.AGENT_IN_BOX_ROUTER_PI_SCRIPT &&
+    !fs.existsSync(result.AGENT_IN_BOX_ROUTER_PI_SCRIPT) &&
+    !process.env.AGENT_IN_BOX_ROUTER_PI_BINARY
+  ) {
+    logger.warn("Router Pi CLI 未随安装包提供", { script: result.AGENT_IN_BOX_ROUTER_PI_SCRIPT });
+  } else if (!app.isPackaged && !result.AGENT_IN_BOX_ROUTER_PI_SCRIPT) {
+    logger.warn(
+      "未找到开发版 Router Pi 运行时（release/router-runtime）；将回落到环境变量或 PATH 中的 pi。建议运行 pnpm package:router-runtime 或使用 pnpm dev:desktop。",
+    );
   }
-
-  const explicitScript = process.env.AGENT_IN_BOX_ROUTER_PI_SCRIPT?.trim();
-  const explicitBinary = process.env.AGENT_IN_BOX_ROUTER_PI_BINARY?.trim();
-  const explicitArgs = process.env.AGENT_IN_BOX_ROUTER_PI_ARGS?.trim();
-
-  // A native binary override keeps its original meaning; never append the
-  // bundled JavaScript entry unless a script was requested explicitly.
-  if (explicitBinary && !explicitScript) {
-    return {
-      AGENT_IN_BOX_ROUTER_PI_BINARY: explicitBinary,
-      ...(explicitArgs ? { AGENT_IN_BOX_ROUTER_PI_ARGS: explicitArgs } : {}),
-      ELECTRON_RUN_AS_NODE: "1",
-    };
-  }
-
-  const script = explicitScript ?? packagedRouterPiCli();
-  if (!fs.existsSync(script)) {
-    logger.warn("Router Pi CLI 未随安装包提供", { script });
-  }
-  return {
-    AGENT_IN_BOX_ROUTER_PI_SCRIPT: script,
-    AGENT_IN_BOX_ROUTER_PI_BINARY: explicitBinary ?? process.execPath,
-    AGENT_IN_BOX_ROUTER_PI_ARGS: explicitArgs ?? JSON.stringify([script]),
-    // The Control Plane is already spawned with ELECTRON_RUN_AS_NODE; Pi
-    // inherits it, so process.execPath runs the ESM CLI as Node everywhere.
-    ELECTRON_RUN_AS_NODE: "1",
-  };
+  return result;
 }
 
 function runtimePublicKey(): string | undefined {

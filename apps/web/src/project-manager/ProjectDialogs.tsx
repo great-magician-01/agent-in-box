@@ -1,5 +1,6 @@
 import type { ProjectDetail } from "@agent-in-box/protocol";
 import { executionTargetStatusLabel } from "../format";
+import { vmWorkerStartGate } from "../vm-provisioning-gate";
 import { Select } from "../Select";
 
 export function CreateProjectDialog({
@@ -228,6 +229,17 @@ export function ConversationDialog({
   closeConversationDialog(): void;
   createConversation(event: React.FormEvent): Promise<void>;
 }): React.JSX.Element {
+  const selectedBinding = detail
+    ? (detail.bindings.find((binding) => binding.vm.id === newConversationVmId) ??
+      detail.bindings[0] ??
+      null)
+    : null;
+  const localGate =
+    selectedBinding && selectedBinding.vm.targetKind !== "ssh"
+      ? vmWorkerStartGate(selectedBinding.vm)
+      : null;
+  const provisioningBlocked =
+    localGate?.kind === "provisioning_in_progress" || localGate?.kind === "provisioning_failed";
   return (
     <div
       className="dlg-backdrop"
@@ -268,27 +280,41 @@ export function ConversationDialog({
             <label className="field">
               <span>执行目标</span>
               <Select
+                id="new-conversation-vm"
                 value={newConversationVmId}
                 onChange={(event) => setNewConversationVmId(event.target.value)}
                 disabled={conversationBusy}
               >
-                {detail.bindings.map((binding) => (
-                  <option key={binding.vm.id} value={binding.vm.id}>
-                    {binding.vm.name} · {binding.vm.targetKind === "ssh" ? "SSH 主机 · " : ""}
-                    {executionTargetStatusLabel(binding.vm)}
-                    {binding.vm.targetKind === "ssh"
-                      ? binding.vm.powerState === "running"
-                        ? ""
-                        : "（启动时自动连接）"
-                      : binding.vm.powerState !== "running"
-                        ? "（需先启动）"
-                        : ""}
-                  </option>
-                ))}
+                {detail.bindings.map((binding) => {
+                  const suffix =
+                    binding.vm.targetKind === "ssh"
+                      ? ""
+                      : vmWorkerStartGate(binding.vm).optionSuffix;
+                  return (
+                    <option key={binding.vm.id} value={binding.vm.id}>
+                      {binding.vm.name} · {binding.vm.targetKind === "ssh" ? "SSH 主机 · " : ""}
+                      {executionTargetStatusLabel(binding.vm)}
+                      {binding.vm.targetKind === "ssh"
+                        ? binding.vm.powerState === "running"
+                          ? ""
+                          : "（启动时自动连接）"
+                        : binding.vm.powerState !== "running"
+                          ? "（需先启动）"
+                          : suffix}
+                    </option>
+                  );
+                })}
               </Select>
               <span className="help">
                 本地虚拟机运行时会同时创建 Worker；SSH 远程主机未连接时会在启动 Worker 时自动连接。
               </span>
+              {provisioningBlocked && localGate?.reason ? (
+                <span className="help warning-line" role="status">
+                  {localGate.kind === "provisioning_failed"
+                    ? "该虚拟机系统初始化失败：本次只创建会话，不会自动启动 Worker。可先重试初始化后再在会话里启动。"
+                    : "该虚拟机正在初始化系统：本次只创建会话，等初始化完成后再在会话里启动 Worker。"}
+                </span>
+              ) : null}
             </label>
           ) : (
             <p className="muted small">

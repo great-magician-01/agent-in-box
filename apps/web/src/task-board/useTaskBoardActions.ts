@@ -1,9 +1,13 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { InboxFileRecord, ProjectDetail, TaskBoardItem } from "@agent-in-box/protocol";
 import { api } from "../api";
 import type { ToastApi } from "../ui";
 import { useModalFocus } from "../useModalFocus";
 import { apiErrorMessage, userFacingError } from "../errorMessage";
+import {
+  provisioningFromCreateResult,
+  type TaskWorkerProvisioningView,
+} from "./workerProvisioningModel";
 
 interface UseTaskBoardActionsInput {
   selectedProject: ProjectDetail | null;
@@ -33,6 +37,11 @@ export function useTaskBoardActions({
   const [attachmentIds, setAttachmentIds] = useState<string[]>([]);
   const [cancelTarget, setCancelTarget] = useState<TaskBoardItem | null>(null);
   const [rejectTarget, setRejectTarget] = useState<{ id: string; summary: string } | null>(null);
+  const [lastProvisioning, setLastProvisioning] = useState<{
+    taskId: string;
+    value: TaskWorkerProvisioningView;
+  } | null>(null);
+  const idempotencyRef = useRef<{ fingerprint: string; key: string } | null>(null);
   const createPanelRef = useModalFocus<HTMLFormElement>(createOpen, closeCreate);
 
   useEffect(() => {
@@ -85,26 +94,56 @@ export function useTaskBoardActions({
   async function createTask(event: React.FormEvent): Promise<void> {
     event.preventDefault();
     if (!selectedProject || !selectedVmId || !objective.trim()) return;
-    const result = await run(() =>
-      api.createTask(
-        {
-          projectId: selectedProject.project.id,
-          vmId: selectedVmId,
-          ...(selectedConversationId ? { originConversationId: selectedConversationId } : {}),
-          objective,
-          priority,
-          ...(dependencyId ? { dependsOn: [dependencyId] } : {}),
-          ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
-        },
-        crypto.randomUUID(),
-      ),
-    );
+    const body = {
+      projectId: selectedProject.project.id,
+      vmId: selectedVmId,
+      ...(selectedConversationId ? { originConversationId: selectedConversationId } : {}),
+      objective,
+      priority,
+      ...(dependencyId ? { dependsOn: [dependencyId] } : {}),
+      ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
+    };
+    // Reuse the same key for an unchanged draft so a timeout retry or repeated
+    // submit returns the original task instead of inserting a duplicate.
+    const fingerprint = JSON.stringify(body);
+    const key =
+      idempotencyRef.current?.fingerprint === fingerprint
+        ? idempotencyRef.current.key
+        : crypto.randomUUID();
+    idempotencyRef.current = { fingerprint, key };
+    const result = await run(() => api.createTask(body, key));
     if (result) {
+      idempotencyRef.current = null;
       setObjective("");
       setDependencyId("");
       setAttachmentIds([]);
       setCreateOpen(false);
-      toast.success("任务已创建并入队");
+      const provisioning = provisioningFromCreateResult(result);
+      if (provisioning) {
+        setLastProvisioning({ taskId: result.task.id, value: provisioning });
+      }
+      if (provisioning?.state === "failed") {
+        toast.error("任务已创建，但 Worker 准备失败", { description: provisioning.message });
+      } else if (provisioning?.state === "waiting_vm") {
+        toast.info("任务已创建，等待虚拟机就绪", { description: provisioning.message });
+      } else if (
+        provisioning?.state === "waiting_dependencies" ||
+        result.task.status === "created"
+      ) {
+        toast.info("任务已创建，等待依赖任务", {
+          description: provisioning?.message ?? "依赖完成后将自动准备 Worker 并入队。",
+        });
+      } else if (provisioning) {
+        toast.info("任务已创建，正在准备 Worker", { description: provisioning.message });
+      } else if (!result.created) {
+        toast.info("相同任务已存在，已定位到该任务（未重复创建）");
+      } else if (result.task.status === "waiting_vm") {
+        toast.info("任务已创建，等待虚拟机启动");
+      } else if (result.task.status === "waiting_resources") {
+        toast.info("任务已创建，等待宿主资源释放");
+      } else {
+        toast.success("任务已创建并入队");
+      }
       onSelectTask(result.task.id);
     }
   }
@@ -170,6 +209,7 @@ export function useTaskBoardActions({
     busy,
     error,
     setError,
+    lastProvisioning,
     createOpen,
     objective,
     setObjective,

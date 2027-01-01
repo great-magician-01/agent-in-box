@@ -2,7 +2,7 @@
 import type { Id, IsoTimestamp } from "./common";
 import type { ExecutionLeaseView } from "./guest";
 
-export const SSH_AUTH_TYPES = ["password", "private_key"] as const;
+export const SSH_AUTH_TYPES = ["password", "private_key", "agent"] as const;
 export type SshAuthType = (typeof SSH_AUTH_TYPES)[number];
 
 export function isSshAuthType(value: unknown): value is SshAuthType {
@@ -79,6 +79,13 @@ export interface SshProfileUpdateRequest {
   execTimeoutMs?: number;
 }
 
+export interface SshPrecheckCheck {
+  id: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
 export interface SshProfileTestResult {
   profileId: Id;
   ok: true;
@@ -92,6 +99,11 @@ export interface SshProfileTestResult {
   hostKeyFingerprint: string;
   supported: boolean;
   warning: string | null;
+  checks?: SshPrecheckCheck[];
+  workspacePath?: string | null;
+  sftpOk?: boolean;
+  forwardingOk?: boolean;
+  localBundleReady?: boolean;
 }
 
 export interface SshHostKeyView {
@@ -136,6 +148,7 @@ export interface SshTargetCapabilities {
 export interface SshTargetInfo {
   /** Equals the owning vm_instances.id (execution target id / vmId on the wire). */
   targetId: Id;
+  name?: string;
   profileId: Id | null;
   profileName: string | null;
   host: string;
@@ -158,7 +171,14 @@ export interface SshTargetInfo {
   installedBundleSha256: string | null;
   lastConnectedAt: IsoTimestamp | null;
   capabilities: SshTargetCapabilities;
+  progressStep?: SshTargetProgressStep | null;
+  progressPercent?: number | null;
+  /** Present when a background/reconnect attempt stopped on an untrusted host key. */
+  hostKeyChallenge?: SshHostKeyChallengeDetails | null;
 }
+
+export type SshTargetProgressStep =
+  "host_key" | "login" | "platform" | "workspace" | "runtime" | "tunnel" | "agent" | "ready";
 
 export interface SshTargetCreateRequest {
   profileId: Id;
@@ -167,12 +187,37 @@ export interface SshTargetCreateRequest {
 }
 
 export interface SshTargetUpdateRequest {
+  name?: string;
   defaultWorkspacePath?: string | null;
   remoteRuntimeRoot?: string | null;
   additionalAllowedRoots?: string[];
   maxToolCalls?: number;
   maxDurationMs?: number;
   maxTransferBytes?: number;
+}
+
+export interface SshTargetConnectRequest {
+  /** When true, start (or join) deployment in background and return current phase immediately. */
+  background?: boolean;
+  /** Set true to retry a previously failed connection (clears transient error state). */
+  retry?: boolean;
+}
+
+export interface SshTargetDisconnectRequest {
+  stopRemoteWorker?: boolean;
+}
+
+export interface SshWorkspaceCheckRequest {
+  path?: string | null;
+  create?: boolean;
+}
+
+export interface SshWorkspaceCheckResult {
+  targetId: Id;
+  path: string;
+  created: boolean;
+  writable: boolean;
+  noexec: boolean;
 }
 
 export interface SshTargetRebindRequest {

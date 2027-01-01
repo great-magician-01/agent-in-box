@@ -182,6 +182,12 @@ export function SettingsPanel({
                   }
                   onChange={(event) => setBindPath(event.target.value)}
                 />
+                {selectedIsSsh ? (
+                  <span className="help">
+                    Worker 与文件/命令工具都优先使用此绑定目录；已连接的 SSH
+                    目标绑定时会自动创建并验证目录可写。
+                  </span>
+                ) : null}
               </label>
               <label className="toggle compact-toggle">
                 <input

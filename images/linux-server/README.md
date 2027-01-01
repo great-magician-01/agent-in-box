@@ -1,6 +1,6 @@
 # Linux 服务器版（无桌面）Guest 镜像配方
 
-本目录描述“服务器版”本地 VM 的镜像要求。仓库**不包含构建好的服务器版镜像或安装产物**，镜像需由受控构建流程产出，并以 `provisioningProfile = linux-server-worker` 在镜像清单中注册后才能用于创建服务器版 VM。宿主侧的 cloud-init 下发已由 `services/control-plane/src/provisioning/provisioning.service.ts` 为 `linux-server-worker` 提供，可与下面这份配方直接对接。
+本目录描述“服务器版”本地 VM 的镜像要求。开箱即用的服务器版 VM 使用官方 Ubuntu 24.04 cloud 基础镜像 + 内置 `linux-server-worker` cloud-init 首启初始化（不需要预建 golden 镜像）：内置镜像清单 `services/control-plane/src/images/default-manifest.ts` 已注册 `ubuntu-24.04-server-20261017-amd64`（`provisioning: "linux-server-worker"`），与桌面版条目使用同一固定版本、固定 SHA-256 的官方基础镜像、独立的下载文件名。离线或自定义场景仍可通过 `AGENT_IN_BOX_IMAGE_MANIFEST` 或预建镜像以同一 `provisioningProfile` 注册。宿主侧的 cloud-init 下发由 `services/control-plane/src/provisioning/provisioning.service.ts` 为 `linux-server-worker` 提供。
 
 ## 与桌面版的关系
 
@@ -36,7 +36,9 @@
 
 ## 如何注册为 `linux-server-worker`
 
-镜像通过镜像清单（`AGENT_IN_BOX_IMAGE_MANIFEST` 或部署方提供的 manifest）注册，关键是该条目的 `provisioning` 字段必须为 `linux-server-worker`：
+默认镜像清单已内置 `ubuntu-24.04-server-20261017-amd64` 条目（`provisioning: "linux-server-worker"`），无需额外配置即可在创建 VM 时选择“服务器版（无桌面）”（或在「虚拟机」页选择一键准备服务器版），未下载时由创建流程自动下载并校验同一官方基础镜像。
+
+如需替换为内网镜像源或预构建 golden 镜像，通过 `AGENT_IN_BOX_IMAGE_MANIFEST` 指定自定义清单，关键是该条目的 `provisioning` 字段必须为 `linux-server-worker`（注意：清单内 `id` 与 `fileName` 必须与已有条目不同且不可在原地修改已注册条目）：
 
 ```json
 {
@@ -44,14 +46,14 @@
   "allowedHosts": ["mirrors.example.internal"],
   "images": [
     {
-      "id": "ubuntu-24.04-server-20261017-amd64",
-      "name": "Ubuntu 24.04 Server（无桌面，自动初始化）",
+      "id": "ubuntu-24.04-server-custom-20261017-amd64",
+      "name": "Ubuntu 24.04 Server（内网镜像源，自动初始化）",
       "osFamily": "linux",
       "osVersion": "24.04",
       "architecture": "amd64",
       "version": "20261017",
       "url": "https://mirrors.example.internal/ubuntu-24.04-server-20261017-amd64.qcow2",
-      "fileName": "ubuntu-24.04-server-20261017-amd64.qcow2",
+      "fileName": "ubuntu-24.04-server-custom-20261017-amd64.qcow2",
       "sizeBytes": 621284352,
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "provisioning": "linux-server-worker"
@@ -62,10 +64,10 @@
 
 注意：
 
-- `sha256` / `sizeBytes` / `url` 必须填写真实构建产物的值；上面的示例为占位值。
+- `sha256` / `sizeBytes` / `url` 必须填写真实产物的值；上面的示例为占位值。
 - `provisioning` 为 `linux-server-worker` 的镜像只用于“版本 = 服务器版（无桌面）”的 VM；宿主会为该 profile 下发无桌面 cloud-init（见上节）。
-- 创建服务器版 VM 时，自动 provisioning 只接受该 profile 的镜像；若所选镜像不是服务器版镜像，接口会明确报错“未找到服务器版镜像 linux-server-worker；请先导入”，不会静默改用桌面版镜像。
-- 服务器版镜像不会被桌面版 VM 使用；默认镜像清单仍只包含桌面版条目。
+- 创建服务器版 VM 时，自动初始化只接受服务器版（或带专用 Seed / `provisioning: "none"` 的普通）镜像；若所选镜像 profile 是桌面版，接口会在调用 Supervisor 前明确拒绝（提示所选镜像不支持服务器版自动初始化），不会静默改用桌面配方。
+- 服务器版镜像也不会被桌面版自动初始化接受；前端创建表单会按所选版本过滤镜像列表，并在镜像卡片上标注“桌面版 / 服务器版（无桌面）”。
 
 ## 构建后验证（在真实镜像上手动执行）
 

@@ -17,6 +17,7 @@ export const WORKER_RUNTIME_DIST_FILES = Object.freeze([
   "pi-launch.js",
   "pi-rpc-process.js",
   "claude-code-engine.js",
+  "model-limits.js",
   "model-proxy.js",
   "session-journal.js",
   "fetch-safe-port.js",

@@ -22,6 +22,7 @@ import {
   type WorkerTurnContext,
 } from "./index";
 import { startModelProxy, validateModelProxyConfig, type ModelProxy } from "./model-proxy";
+import { validModelTokenLimits } from "./model-limits";
 import {
   SessionJournal,
   type SessionJournalInput,
@@ -1231,6 +1232,13 @@ function validateSpec(value: unknown): WorkerSessionSpec {
     ) {
       throw new RpcHttpError(400, "bad_request", "modelBroker is invalid", false);
     }
+    if (
+      (broker.name !== undefined &&
+        (typeof broker.name !== "string" || broker.name.length > 200)) ||
+      !validModelTokenLimits(broker.contextWindow, broker.maxTokens)
+    ) {
+      throw new RpcHttpError(400, "bad_request", "modelBroker model metadata is invalid", false);
+    }
   }
   if (spec.computerUse !== undefined) {
     const cua = spec.computerUse as Record<string, unknown>;
@@ -1312,6 +1320,14 @@ function validateModelDirect(value: unknown): WorkerModelDirectSpec {
   if (direct.reasoning !== undefined && typeof direct.reasoning !== "boolean") {
     throw invalidModelDirect("modelDirect.reasoning must be a boolean");
   }
+  if (direct.name !== undefined && (typeof direct.name !== "string" || direct.name.length > 200)) {
+    throw invalidModelDirect("modelDirect.name must be a string of at most 200 characters");
+  }
+  if (!validModelTokenLimits(direct.contextWindow, direct.maxTokens)) {
+    throw invalidModelDirect(
+      "modelDirect.contextWindow and maxTokens must be positive safe integers with maxTokens <= contextWindow",
+    );
+  }
   const input = direct.input;
   if (
     input !== undefined &&
@@ -1339,8 +1355,13 @@ function validateModelDirect(value: unknown): WorkerModelDirectSpec {
     provider,
     model,
     credential,
+    ...(typeof direct.name === "string" ? { name: direct.name } : {}),
     ...(typeof reasoning === "boolean" ? { reasoning } : {}),
     ...(Array.isArray(input) ? { input: input as ("text" | "image")[] } : {}),
+    ...(direct.contextWindow !== undefined
+      ? { contextWindow: direct.contextWindow as number }
+      : {}),
+    ...(direct.maxTokens !== undefined ? { maxTokens: direct.maxTokens as number } : {}),
   };
 }
 
@@ -1405,8 +1426,11 @@ function buildEngineSpec(
       provider: direct.provider,
       model: direct.model,
       api: direct.api,
+      ...(direct.name !== undefined ? { name: direct.name } : {}),
       ...(direct.reasoning !== undefined ? { reasoning: direct.reasoning } : {}),
       ...(direct.input !== undefined ? { input: direct.input } : {}),
+      ...(direct.contextWindow !== undefined ? { contextWindow: direct.contextWindow } : {}),
+      ...(direct.maxTokens !== undefined ? { maxTokens: direct.maxTokens } : {}),
     };
   }
   if (spec.offline && localSink) engineSpec.localSink = localSink;

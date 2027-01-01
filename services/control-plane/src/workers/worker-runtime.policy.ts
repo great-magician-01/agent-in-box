@@ -109,6 +109,17 @@ export function modelInputs(model: WorkerModelPolicy): readonly ("text" | "image
   return model.model.input ?? ["text", "image"];
 }
 
+/** Optional Pi model fields forwarded to brokered and direct (loopback proxy) specs. */
+export function modelSpecMetadata(
+  model: Pick<ModelDefinition, "name" | "contextWindow" | "maxTokens">,
+): { name?: string; contextWindow?: number; maxTokens?: number } {
+  return {
+    ...(model.name !== undefined ? { name: model.name } : {}),
+    ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
+    ...(model.maxTokens !== undefined ? { maxTokens: model.maxTokens } : {}),
+  };
+}
+
 export function assertImageCapableWorkerModel(model: WorkerModelPolicy): void {
   if (!modelInputs(model).includes("image")) {
     throw new PersistenceError(

@@ -1313,6 +1313,78 @@ describe("WorkerRuntimeService", () => {
     );
   }, 10_000);
 
+  it("passes model metadata and token limits to modelBroker on create and resume", async () => {
+    const harness = await createHarness();
+    active = harness;
+    await harness.ctx.app.db
+      .updateTable("vm_instances")
+      .set({ power_state: "running", edition: "server" })
+      .where("id", "=", harness.ctx.vmId)
+      .execute();
+    await harness.providers.upsert("mock", {
+      baseUrl: "https://models.example.test/v1",
+      api: "openai-completions",
+      credentialProviderId: "mock",
+      models: [
+        {
+          id: "mock-limits",
+          name: "Mock Limits",
+          reasoning: true,
+          input: ["text"],
+          contextWindow: 200_000,
+          maxTokens: 16_384,
+        },
+        { id: "mock-legacy" },
+      ],
+      enabled: true,
+    });
+    const legacy = await harness.service.create({
+      projectId: harness.ctx.projectId,
+      vmId: harness.ctx.vmId,
+      providerId: "mock",
+      model: "mock-legacy",
+    });
+    const legacyBroker = harness.connection.specs.at(-1)?.modelBroker;
+    expect(legacyBroker).toMatchObject({
+      model: "mock-legacy",
+      input: ["text", "image"],
+      reasoning: false,
+    });
+    expect(legacyBroker).not.toHaveProperty("name");
+    expect(legacyBroker).not.toHaveProperty("contextWindow");
+    expect(legacyBroker).not.toHaveProperty("maxTokens");
+    await harness.service.archive(legacy.worker.id);
+
+    const created = await harness.service.create({
+      projectId: harness.ctx.projectId,
+      vmId: harness.ctx.vmId,
+      providerId: "mock",
+      model: "mock-limits",
+      forceNew: true,
+    });
+    const createBroker = harness.connection.specs.at(-1)?.modelBroker;
+    expect(createBroker).toMatchObject({
+      model: "mock-limits",
+      name: "Mock Limits",
+      reasoning: true,
+      input: ["text"],
+      contextWindow: 200_000,
+      maxTokens: 16_384,
+    });
+
+    await harness.service.archive(created.worker.id);
+    await harness.service.resume(created.worker.id, { mode: "auto" });
+    const resumeBroker = harness.connection.specs.at(-1)?.modelBroker;
+    expect(resumeBroker).toMatchObject({
+      model: "mock-limits",
+      name: "Mock Limits",
+      reasoning: true,
+      input: ["text"],
+      contextWindow: 200_000,
+      maxTokens: 16_384,
+    });
+  }, 15_000);
+
   it("allows a server-edition Worker to switch to a text-only model", async () => {
     const harness = await createHarness();
     active = harness;
@@ -1917,6 +1989,88 @@ describe("WorkerRuntimeService cloud-offline mode", () => {
     return { ctx, profiles, harness, connection, profile, commands, bridge };
   }
 
+  it("forwards model metadata and token limits on modelDirect for direct SSH Workers", async () => {
+    const { ctx, harness, connection, profile } = await setupSsh();
+    await harness.providers.upsert("mock", {
+      baseUrl: "https://models.example.test/v1",
+      api: "openai-completions",
+      credentialProviderId: "mock",
+      models: [
+        {
+          id: "mock-cua",
+          name: "Direct Configured CUA",
+          reasoning: true,
+          input: ["text", "image"],
+          contextWindow: 200_000,
+          maxTokens: 16_384,
+        },
+      ],
+      enabled: true,
+    });
+    await harness.service.create({
+      projectId: ctx.projectId,
+      vmId: ctx.vmId,
+      agentProfileId: profile.id,
+    });
+    expect(connection.specs[0]?.modelDirect).toEqual({
+      baseUrl: "https://models.example.test/v1",
+      api: "openai-completions",
+      provider: "mock",
+      model: "mock-cua",
+      credential: SECRET,
+      name: "Direct Configured CUA",
+      reasoning: true,
+      input: ["text", "image"],
+      contextWindow: 200_000,
+      maxTokens: 16_384,
+    });
+  });
+
+  it("passes model metadata and token limits to brokered modelBroker on SSH", async () => {
+    const { ctx, profiles, harness, connection } = await setupSsh();
+    await harness.providers.upsert("mock", {
+      baseUrl: "https://models.example.test/v1",
+      api: "openai-completions",
+      credentialProviderId: "mock",
+      models: [
+        {
+          id: "mock-cua",
+          name: "SSH Brokered CUA",
+          reasoning: true,
+          input: ["text", "image"],
+          contextWindow: 64_000,
+          maxTokens: 4_096,
+        },
+      ],
+      enabled: true,
+    });
+    const profile = await profiles.create({
+      name: "SSH 隧道档案",
+      engineType: "pi-rpc",
+      modelSource: "custom",
+      providerId: "mock",
+      modelId: "mock-cua",
+      credentialMode: "broker",
+      toolPolicy: "brokered",
+    });
+    await harness.service.create({
+      projectId: ctx.projectId,
+      vmId: ctx.vmId,
+      agentProfileId: profile.id,
+    });
+    expect(connection.specs.at(-1)?.modelBroker).toMatchObject({
+      baseUrl: "http://127.0.0.1:17001",
+      provider: "mock",
+      model: "mock-cua",
+      name: "SSH Brokered CUA",
+      reasoning: true,
+      input: ["text", "image"],
+      contextWindow: 64_000,
+      maxTokens: 4_096,
+    });
+    expect(connection.specs.at(-1)?.modelDirect).toBeUndefined();
+  });
+
   it("creates an offline session with modelDirect, native capabilities and no brokers", async () => {
     const { ctx, harness, connection, profile, commands } = await setupSsh();
     const created = await harness.service.create({
@@ -1940,6 +2094,7 @@ describe("WorkerRuntimeService cloud-offline mode", () => {
       provider: "mock",
       model: "mock-cua",
       credential: SECRET,
+      name: "Mock CUA",
       reasoning: false,
       input: ["text", "image"],
     });

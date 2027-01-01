@@ -20,6 +20,7 @@ import {
   type WorkerSessionSpec,
 } from "@agent-in-box/agent-runtime";
 import type {
+  ModelDefinition,
   ModelSelectionSource,
   RouterConfigUpdate,
   RouterMessageRecord,
@@ -522,6 +523,7 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
       model.provider.api,
       model.model.reasoning === true,
       systemPrompt,
+      model.model,
     );
     const engine = this.connectionFactory({
       sessionRoot,
@@ -855,6 +857,7 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     api: "openai-completions" | "anthropic-messages",
     reasoning: boolean,
     systemPrompt?: string,
+    modelFields?: Pick<ModelDefinition, "name" | "input" | "contextWindow" | "maxTokens">,
   ): WorkerSessionSpec {
     return createRouterSessionSpec({
       conversationId,
@@ -865,6 +868,12 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
       brokerBaseUrl: `http://127.0.0.1:${this.broker.port}`,
       api,
       reasoning,
+      ...(modelFields?.name !== undefined ? { name: modelFields.name } : {}),
+      ...(modelFields?.input !== undefined ? { input: modelFields.input } : {}),
+      ...(modelFields?.contextWindow !== undefined
+        ? { contextWindow: modelFields.contextWindow }
+        : {}),
+      ...(modelFields?.maxTokens !== undefined ? { maxTokens: modelFields.maxTokens } : {}),
       engineVersion: PI_ENGINE_VERSION,
       sessionVersion: PI_SESSION_FORMAT_VERSION,
       ...(systemPrompt !== undefined ? { systemPrompt } : {}),

@@ -64,6 +64,50 @@ describe("router runtime policy", () => {
     });
     expect(spec).not.toHaveProperty("computerUse");
   });
+
+  it("forwards model name, input, reasoning and token limits into modelBroker", () => {
+    const spec = createRouterSessionSpec({
+      conversationId: "c2",
+      workspacePath: "/router",
+      providerId: "p1",
+      modelId: "m2",
+      routerToken: "token",
+      brokerBaseUrl: "http://127.0.0.1:1234",
+      api: "anthropic-messages",
+      name: "Router Large",
+      input: ["text"],
+      reasoning: true,
+      contextWindow: 200_000,
+      maxTokens: 32_000,
+      engineVersion: "engine-1",
+      sessionVersion: "session-1",
+    });
+    expect(spec.modelBroker).toMatchObject({
+      model: "m2",
+      name: "Router Large",
+      input: ["text"],
+      reasoning: true,
+      contextWindow: 200_000,
+      maxTokens: 32_000,
+    });
+
+    const legacy = createRouterSessionSpec({
+      conversationId: "c3",
+      workspacePath: "/router",
+      providerId: "p1",
+      modelId: "m1",
+      routerToken: "token",
+      brokerBaseUrl: "http://127.0.0.1:1234",
+      api: "openai-completions",
+      reasoning: false,
+      engineVersion: "engine-1",
+      sessionVersion: "session-1",
+    });
+    expect(legacy.modelBroker).toMatchObject({ input: ["text", "image"], reasoning: false });
+    expect(legacy.modelBroker).not.toHaveProperty("name");
+    expect(legacy.modelBroker).not.toHaveProperty("contextWindow");
+    expect(legacy.modelBroker).not.toHaveProperty("maxTokens");
+  });
   it("selects environment, saved and default model sources in priority order", () => {
     const providers = [
       { id: "disabled", enabled: false, models: [{ id: "off" }] },

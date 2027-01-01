@@ -106,6 +106,99 @@ describe("ModelProviderService", () => {
     ).rejects.toMatchObject({ code: "validation_failed" });
   });
 
+  it("persists and resolves model token limits alongside name, input and reasoning", async () => {
+    await providers.upsert("limits", {
+      baseUrl: "https://limits.example.com/v1",
+      api: "openai-completions",
+      credentialProviderId: "limits-key",
+      models: [
+        {
+          id: "big-model",
+          name: "Big Model",
+          reasoning: true,
+          input: ["text", "image"],
+          contextWindow: 200_000,
+          maxTokens: 16_384,
+        },
+        { id: "legacy-model" },
+      ],
+    });
+    const view = await providers.get("limits");
+    expect(view.models).toEqual([
+      {
+        id: "big-model",
+        name: "Big Model",
+        reasoning: true,
+        input: ["text", "image"],
+        contextWindow: 200_000,
+        maxTokens: 16_384,
+      },
+      { id: "legacy-model" },
+    ]);
+    expect((await providers.list()).find((item) => item.id === "limits")?.models).toEqual(
+      view.models,
+    );
+    await expect(providers.resolve("limits", "big-model", "router")).resolves.toMatchObject({
+      model: { contextWindow: 200_000, maxTokens: 16_384 },
+    });
+    const row = await ctx.app.db
+      .selectFrom("model_providers")
+      .select("models_json")
+      .where("id", "=", "limits")
+      .executeTakeFirstOrThrow();
+    expect(JSON.parse(row.models_json)[1]).toEqual({ id: "legacy-model" });
+  });
+
+  it("rejects non-positive, non-safe or output-greater-than-window limits", async () => {
+    const invalidModels: Record<string, unknown>[] = [
+      { id: "m", contextWindow: 0 },
+      { id: "m", contextWindow: -1 },
+      { id: "m", contextWindow: 1.5 },
+      { id: "m", contextWindow: Number.MAX_SAFE_INTEGER + 1 },
+      { id: "m", contextWindow: Number.NaN },
+      { id: "m", contextWindow: Number.POSITIVE_INFINITY },
+      { id: "m", contextWindow: "128000" },
+      { id: "m", contextWindow: null },
+      { id: "m", maxTokens: 0 },
+      { id: "m", maxTokens: -10 },
+      { id: "m", maxTokens: 2.5 },
+      { id: "m", maxTokens: Number.MAX_SAFE_INTEGER + 1 },
+      { id: "m", maxTokens: Number.NaN },
+      { id: "m", maxTokens: "4096" },
+      { id: "m", maxTokens: null },
+      { id: "m", contextWindow: 8_192, maxTokens: 8_193 },
+    ];
+    for (const [index, model] of invalidModels.entries()) {
+      const id = `bad-tokens-${index}`;
+      await expect(
+        providers.upsert(id, {
+          baseUrl: "https://bad.example.com/v1",
+          api: "openai-completions",
+          credentialProviderId: "bad-key",
+          models: [model as never],
+        }),
+      ).rejects.toMatchObject({ code: "validation_failed" });
+      await expect(providers.get(id)).rejects.toMatchObject({ code: "not_found" });
+    }
+
+    await providers.upsert("edge-tokens", {
+      baseUrl: "https://edge.example.com/v1",
+      api: "openai-completions",
+      credentialProviderId: "edge-key",
+      models: [
+        { id: "equal", contextWindow: 1, maxTokens: 1 },
+        {
+          id: "max-safe",
+          contextWindow: Number.MAX_SAFE_INTEGER,
+          maxTokens: Number.MAX_SAFE_INTEGER,
+        },
+        { id: "window-only", contextWindow: 128_000 },
+        { id: "output-only", maxTokens: 4_096 },
+      ],
+    });
+    expect((await providers.get("edge-tokens")).models).toHaveLength(4);
+  });
+
   it("defaults credential capability to main_only and persists explicit values", async () => {
     expect((await providers.get("first")).credentialCapability).toBe("main_only");
 

@@ -68,6 +68,10 @@ export interface RouterSessionSpecInput {
   brokerBaseUrl: string;
   api: "openai-completions" | "anthropic-messages";
   reasoning: boolean;
+  name?: string;
+  input?: readonly ("text" | "image")[];
+  contextWindow?: number;
+  maxTokens?: number;
   engineVersion: string;
   sessionVersion: string;
   systemPrompt?: string;
@@ -92,7 +96,11 @@ export function createRouterSessionSpec(input: RouterSessionSpecInput): WorkerSe
       provider: input.providerId,
       model: input.modelId,
       api: input.api,
+      ...(input.name !== undefined ? { name: input.name } : {}),
       reasoning: input.reasoning,
+      input: [...(input.input ?? ["text", "image"])],
+      ...(input.contextWindow !== undefined ? { contextWindow: input.contextWindow } : {}),
+      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
     },
   };
 }

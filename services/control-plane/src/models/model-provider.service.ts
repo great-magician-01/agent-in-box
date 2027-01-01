@@ -259,13 +259,28 @@ function normalizeModels(value: unknown): ModelDefinition[] {
       throw new PersistenceError("validation_failed", "模型名称或 reasoning 配置无效");
     }
     const input = normalizeModelInput(model.input);
+    const contextWindow = normalizeModelTokenCount(model.contextWindow, "contextWindow");
+    const maxTokens = normalizeModelTokenCount(model.maxTokens, "maxTokens");
+    if (contextWindow !== undefined && maxTokens !== undefined && maxTokens > contextWindow) {
+      throw new PersistenceError("validation_failed", "模型 maxTokens 不能大于 contextWindow");
+    }
     return {
       id: model.id,
       ...(typeof model.name === "string" ? { name: model.name } : {}),
       ...(typeof model.reasoning === "boolean" ? { reasoning: model.reasoning } : {}),
       ...(input ? { input } : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
     };
   });
+}
+
+function normalizeModelTokenCount(value: unknown, field: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+    throw new PersistenceError("validation_failed", `模型 ${field} 必须是正安全整数`);
+  }
+  return value;
 }
 
 function normalizeModelInput(value: unknown): ModelInputModality[] | undefined {

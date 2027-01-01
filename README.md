@@ -148,7 +148,7 @@ Electron + NestJS + React + Go + QEMU，没有隐藏云服务。数据目录、�
 
 ## 🧠 模型与入口
 
-设置页可以维护多套 Provider：配置名、Base URL、API 类型、模型白名单和凭据引用。模型白名单可声明是否支持图片输入；Computer Use Worker 必须使用支持图片的多模态模型，否则创建/恢复 Worker 会被拒绝。Worker 默认模型和 Router 模型分开选择；Router 空闲时应用新模型并重建会话，已有 Worker 切换模型会归档旧会话再新建。长期 API Key 只显示「已保存 / 未保存」，不在接口或页面回显。
+设置页可以维护多套 Provider：在同一张表单中填写 Base URL、API 类型、API Key 和模型列表，一次保存。模型可声明是否支持图片输入；Computer Use Worker 必须使用支持图片的多模态模型，否则创建/恢复 Worker 会被拒绝。Worker 默认模型和 Router 模型分开选择；Router 空闲时应用新模型并重建会话，已有 Worker 切换模型会归档旧会话再新建。长期 API Key 只显示「已保存 / 未保存」，不在接口或页面回显。
 
 飞书和 QQ 都从本机出站：
 

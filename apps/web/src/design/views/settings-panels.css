@@ -241,25 +241,46 @@ body .model-settings .prov-actions {
 }
 
 /* ---------- 模型：编辑器 ---------- */
-body .model-edit-list {
+body .model-settings .provider-editor {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+  min-width: 0;
+  border: 0;
+  margin: 0;
 }
-
-body .model-edit-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.1fr) max-content max-content 32px;
-  gap: 10px;
-  align-items: end;
-  padding: 10px 0;
-  border-bottom: 1px solid var(--border);
+body .provider-key-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
-
-body .model-edit-row:last-child {
-  border-bottom: 0;
+body .provider-key-label .sp-check {
+  margin-left: auto;
+  height: auto;
 }
-
-body .model-edit-row .field span {
-  font-size: 12px;
+body .provider-advanced {
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+}
+body .provider-advanced summary {
+  cursor: pointer;
+  color: var(--text-2);
+  font-size: 13px;
+}
+body .provider-advanced[open] summary {
+  margin-bottom: 14px;
+}
+body .provider-editor .field {
+  min-width: 0;
+}
+body .provider-editor .field small {
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+body .model-settings .prov-main {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 body .sp-check {
@@ -281,7 +302,7 @@ body .sp-check input {
   accent-color: var(--accent);
 }
 
-/* ---------- 模型：默认选择与密钥 ---------- */
+/* ---------- 模型：默认选择 ---------- */
 body .plugin-manager .row-ctl .select-control {
   width: auto;
   min-width: 200px;
@@ -289,14 +310,6 @@ body .plugin-manager .row-ctl .select-control {
 
 body .model-settings .model-pick .select-control {
   width: 190px;
-}
-
-body .model-settings .sp-key-ctl .select-control {
-  width: 170px;
-}
-
-body .model-settings .sp-key-input {
-  width: 250px;
 }
 
 /* ---------- 机器人：能力与诊断 ---------- */
@@ -444,15 +457,6 @@ body .bot-manager .card-h {
     justify-content: flex-start;
   }
 
-  body .model-edit-row {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    align-items: start;
-  }
-
-  body .model-edit-row .ibtn {
-    justify-self: start;
-  }
-
   body .bot-manager .sp-diag-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -462,9 +466,7 @@ body .bot-manager .card-h {
     max-width: none;
   }
 
-  body .model-settings .model-pick .select-control,
-  body .model-settings .sp-key-ctl .select-control,
-  body .model-settings .sp-key-input {
+  body .model-settings .model-pick .select-control {
     width: 100%;
     min-width: 180px;
   }

@@ -19,6 +19,7 @@ import {
   developmentSystemPrompt,
   headlessSystemPrompt,
   modelInputs,
+  modelSpecMetadata,
   offlineNativeSystemPrompt,
   remoteWorkspaceSystemPrompt,
   summarySystemPrompt,
@@ -317,6 +318,7 @@ export async function createWorker(
               credential: offlineCredential!,
               reasoning: model.model.reasoning === true,
               input: [...modelInputs(model)],
+              ...modelSpecMetadata(model.model),
             },
             offline: { budgetMs: bridge!.offlineBudgetMs },
           }
@@ -329,6 +331,7 @@ export async function createWorker(
               api: model.provider.api,
               reasoning: model.model.reasoning === true,
               input: [...modelInputs(model)],
+              ...modelSpecMetadata(model.model),
             },
             ...(bridge && cuaTokenValue
               ? {

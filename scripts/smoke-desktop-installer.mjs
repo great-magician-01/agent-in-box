@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -38,6 +47,13 @@ function smokeEnvironment() {
 
 async function runSmoke(executable, args, label) {
   if (!existsSync(executable)) throw new Error(`${label} executable not found: ${executable}`);
+  // Packaged builds check GitHub Releases for updates by default; a smoke run
+  // must stay offline and deterministic, so the startup check is turned off.
+  mkdirSync(configDirectory, { recursive: true });
+  writeFileSync(
+    path.join(configDirectory, "app-config.json"),
+    `${JSON.stringify({ version: 1, autoUpdateCheck: false })}\n`,
+  );
   console.log(`[installer-smoke] launching ${label}: ${executable}`);
   const child = spawn(executable, args, {
     cwd: path.dirname(executable),

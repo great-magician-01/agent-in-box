@@ -51,7 +51,10 @@ export interface DesktopPreferences {
   closeBehavior: CloseBehavior;
   launchAtLogin: boolean;
   notificationsEnabled: boolean;
+  /** Check for updates after startup and then periodically. */
   autoUpdateCheck: boolean;
+  /** Download a found update in the background; installing still asks the user. */
+  autoUpdateDownload: boolean;
   updateFeedUrl: string | null;
 }
 
@@ -60,6 +63,7 @@ export interface DesktopPreferencesPatch {
   launchAtLogin?: boolean;
   notificationsEnabled?: boolean;
   autoUpdateCheck?: boolean;
+  autoUpdateDownload?: boolean;
   updateFeedUrl?: string | null;
 }
 
@@ -74,6 +78,8 @@ export interface DesktopAppStatus {
   closeBehavior: CloseBehavior;
   preferences: DesktopPreferences;
   update: DesktopUpdateStatus;
+  /** The feed actually in use, including the packaged default when no override is set. */
+  updateFeedUrl: string | null;
   configDirectory: string;
   logDirectory: string;
   version: string;

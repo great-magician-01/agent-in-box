@@ -294,7 +294,8 @@ pnpm release:checksums        # release/SHA256SUMS 与 build-manifest.json
 - 日常版本由 Release Please 维护：`fix` 提升 patch、`feat` 提升 minor、带 `!` / `BREAKING CHANGE` 的提交提升 major。它会在 `main` 上维护 Release PR；合并该 PR 后自动更新产品包版本与 `CHANGELOG.md`、创建对应 tag / Release，并显式调度同一个资产发布工作流。无需为机器人配置个人访问令牌。
 - 如果构建 artifact 已成功但最后的 Release 汇总失败，可手动运行 `Release assets`，填写目标 `tag` 和原运行的 `artifacts_run_id`，只重新汇总并上传已验证产物，不重复构建。
 - NSIS 不申请管理员权限，安装后提示首次启动向导；卸载默认保留 VM、数据库和用户数据。只有用户明确选择删除且目录带有数据根标记时，才调用清理工具。
-- 更新使用 HTTPS Manifest：响应为 `{ manifest, signature }`，`signature` 是 `manifest` 规范化 JSON 的 Ed25519 签名；桌面端用 `AGENT_IN_BOX_UPDATE_PUBLIC_KEY`（PEM 或 base64 SPKI）或安装包内 `update-public-key.pem` 校验后才下载。更新源只从 `AGENT_IN_BOX_UPDATE_FEED` 读取（开发时可设 `AGENT_IN_BOX_ALLOW_CUSTOM_UPDATE_FEED=1`），UI 不再接受更新源编辑；安装前必须原生确认，随后流式下载、SHA-256 校验、备份数据库与已安装资源，失败可回滚。Windows 上替换 `app.asar` 等资源可能受文件锁影响，干净安装环境的升级 / 回滚仍需验收。
+- 更新使用 HTTPS Manifest：响应为 `{ manifest, signature }`，`signature` 是 `manifest` 规范化 JSON 的 Ed25519 签名；桌面端用 `AGENT_IN_BOX_UPDATE_PUBLIC_KEY`（PEM 或 base64 SPKI）或安装包内 `update-public-key.pem` 校验后才下载。打包版默认从 GitHub Releases 的 `releases/latest/download/update-manifest.json` 检查更新（`releases/latest` → tag → CDN 的重定向会逐跳校验，只允许 HTTPS / 回环 HTTP），`AGENT_IN_BOX_UPDATE_FEED` 可覆盖为其他更新源（开发时可设 `AGENT_IN_BOX_ALLOW_CUSTOM_UPDATE_FEED=1`），UI 不再接受更新源编辑。自动检查（启动后及每 4 小时）和后台自动下载默认开启，可在 设置 → 通用 关闭；下载完成后只发通知，**安装前仍必须原生确认**，随后备份数据库与已安装资源并重启到新版本，失败可回滚。已下载且仍与签名清单一致的安装包会被复用，不会重复下载。Windows 静默安装以 `--updated /S --force-run` 运行并在完成后自动重启；Linux AppImage 原地替换自身（旧文件保留为 `.old`）。Windows 上替换 `app.asar` 等资源可能受文件锁影响，干净安装环境的升级 / 回滚仍需验收。
+- 注意：0.6.0 及更早的安装包没有默认更新源，无法自动更新到首个带此功能的版本，需要手动升级一次，之后才进入自动更新轨道。
 - 受限网络下可设置镜像：
 
 ```bash
@@ -303,7 +304,7 @@ ELECTRON_BUILDER_BINARIES_MIRROR=https://npmmirror.com/mirrors/electron-builder-
 pnpm package:desktop:win:portable
 ```
 
-- 发布资产清单、SHA-256 和构建 Manifest 由 `pnpm release:checksums` 生成；它不等于外部代码签名。更新 Manifest 可用 `pnpm sign:update-manifest <manifest.json> <ed25519-private-key.pem> <output.json>` 生成带 `signature` 的 envelope，公钥通过 `AGENT_IN_BOX_UPDATE_PUBLIC_KEY` 或安装包内 `update-public-key.pem` 提供给桌面端。
+- 发布资产清单、SHA-256 和构建 Manifest 由 `pnpm release:checksums` 生成；它不等于外部代码签名。桌面更新清单 `update-manifest.json` 由发布工作流的 publish 作业用 `scripts/build-update-manifest.mjs` 基于两个安装包的 SHA-256 / 大小生成，再用 `pnpm sign:update-manifest` 等价的步骤以 `AGENT_IN_BOX_RUNTIME_ASSETS_SIGNING_KEY` 签名（与 `runtime-assets.json` 同一把 Ed25519 密钥，用途域不同、不可互相重放），并校验该密钥与安装包内置的 `AGENT_IN_BOX_UPDATE_PUBLIC_KEY_PEM` 匹配；密钥缺失或不匹配时拒绝发布；它属于固定发布计划，并随 Release 一起上传。公钥通过 `AGENT_IN_BOX_UPDATE_PUBLIC_KEY` 或安装包内 `update-public-key.pem` 提供给桌面端。
 - 从旧版本升级后：仍在运行的 VM 使用旧的 `127.0.0.1` hostfwd / VNC / QMP 绑定，请停止并重新启动 VM 以采用 `127.0.0.2` 隔离；旧版残留的控制平面进程没有实例 nonce，桌面端会拒绝接管，请先关闭它。Guest 内的 Guest Agent 启动脚本需要更新到带 `-allowed-client-cidrs 10.0.2.2/32` 的版本（重新 provisioning 或手动更新服务）。
 
 ## 📂 项目结构

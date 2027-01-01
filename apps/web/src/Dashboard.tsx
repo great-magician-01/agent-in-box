@@ -354,7 +354,7 @@ export function Dashboard({
                   onSetPreferences={general.setPreferences}
                   preferencesLoadError={general.preferencesLoadError}
                   preferencesMessage={general.preferencesMessage}
-                  updateFeedDraft={general.updateFeedDraft}
+                  effectiveUpdateFeedUrl={general.effectiveUpdateFeedUrl}
                   updateStatus={general.updateStatus}
                   updateBusy={general.updateBusy}
                   updateMessage={general.updateMessage}

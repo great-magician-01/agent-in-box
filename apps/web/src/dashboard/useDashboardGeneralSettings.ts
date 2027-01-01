@@ -24,7 +24,7 @@ export function useDashboardGeneralSettings({ bridge }: UseDashboardGeneralSetti
   const [preferences, setPreferences] = useState<DesktopPreferences | null>(null);
   const [preferencesLoadError, setPreferencesLoadError] = useState<string | null>(null);
   const [preferencesMessage, setPreferencesMessage] = useState<string | null>(null);
-  const [updateFeedDraft, setUpdateFeedDraft] = useState("");
+  const [effectiveUpdateFeedUrl, setEffectiveUpdateFeedUrl] = useState<string | null>(null);
   const [updateStatus, setUpdateStatus] = useState<DesktopUpdateStatus | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateMessage, setUpdateMessage] = useState<string | null>(null);
@@ -52,15 +52,19 @@ export function useDashboardGeneralSettings({ bridge }: UseDashboardGeneralSetti
       .getPreferences()
       .then((next) => {
         setPreferences(next);
-        setUpdateFeedDraft(next.updateFeedUrl ?? "");
       })
       .catch((error) => setPreferencesLoadError(errorMessage(error)));
     void bridge.updates
       .status()
       .then(setUpdateStatus)
       .catch(() => undefined);
+    void bridge.app
+      .status()
+      .then((next) => setEffectiveUpdateFeedUrl(next.updateFeedUrl))
+      .catch(() => undefined);
     return bridge.app.onStatus((status) => {
       setUpdateStatus(status.update);
+      setEffectiveUpdateFeedUrl(status.updateFeedUrl);
     });
   }, [bridge]);
 
@@ -89,11 +93,9 @@ export function useDashboardGeneralSettings({ bridge }: UseDashboardGeneralSetti
         launchAtLogin: preferences.launchAtLogin,
         notificationsEnabled: preferences.notificationsEnabled,
         autoUpdateCheck: preferences.autoUpdateCheck,
+        autoUpdateDownload: preferences.autoUpdateDownload,
       });
-      if (next) {
-        setPreferences(next);
-        setUpdateFeedDraft(next.updateFeedUrl ?? "");
-      }
+      if (next) setPreferences(next);
       setPreferencesMessage("桌面与更新设置已保存");
     } catch (error) {
       setPreferencesMessage(errorMessage(error));
@@ -185,7 +187,7 @@ export function useDashboardGeneralSettings({ bridge }: UseDashboardGeneralSetti
     setPreferences,
     preferencesLoadError,
     preferencesMessage,
-    updateFeedDraft,
+    effectiveUpdateFeedUrl,
     updateStatus,
     updateBusy,
     updateMessage,

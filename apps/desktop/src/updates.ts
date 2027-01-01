@@ -17,6 +17,17 @@ const SHA256_PATTERN = /^[a-f0-9]{64}$/i;
 const UPDATE_VERSION_PATTERN =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const MAX_VERSION_LENGTH = 120;
+// GitHub serves release manifests and assets only through redirects:
+// `releases/latest` → the tag → the CDN.
+const MAX_REDIRECTS = 6;
+
+/**
+ * Feed every packaged build uses unless AGENT_IN_BOX_UPDATE_FEED overrides
+ * it. `releases/latest` resolves to the newest non-prerelease GitHub Release
+ * and redirects to that tag's signed manifest.
+ */
+export const DEFAULT_UPDATE_FEED_URL =
+  "https://github.com/great-magician-01/agent-in-box/releases/latest/download/update-manifest.json";
 
 export interface UpdateManifestFile {
   platform: "win32" | "darwin" | "linux";
@@ -143,6 +154,41 @@ export function isValidUpdateUrl(raw: string): boolean {
     );
   } catch {
     return false;
+  }
+}
+
+/**
+ * Follows redirects manually so every hop is held to the same HTTPS (or
+ * loopback) rule as the original URL; `redirect: "error"` would reject every
+ * GitHub release URL outright. Where the bytes come from does not affect
+ * integrity: the installer is checked against the SHA-256 recorded in the
+ * signed manifest either way.
+ */
+async function fetchFollowingRedirects(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+): Promise<Response> {
+  let current = url;
+  for (let hop = 0; ; hop += 1) {
+    if (!isValidUpdateUrl(current)) {
+      throw new Error("更新地址重定向到了不安全的地址，已拒绝");
+    }
+    const response = await fetchImpl(current, { ...init, redirect: "manual" });
+    if (response.status < 300 || response.status >= 400) return response;
+    await response.body?.cancel().catch(() => undefined);
+    if (hop >= MAX_REDIRECTS) {
+      throw new Error("更新源重定向次数过多");
+    }
+    const location = response.headers.get("location");
+    if (!location) {
+      throw new Error(`更新源重定向缺少 Location（HTTP ${response.status}）`);
+    }
+    try {
+      current = new URL(location, current).toString();
+    } catch {
+      throw new Error("更新源重定向地址无效");
+    }
   }
 }
 
@@ -348,10 +394,9 @@ export class UpdateManager {
       if (!isValidUpdateUrl(feed)) {
         throw new Error("更新源必须是 HTTPS 地址（开发测试可使用本机回环 HTTP）");
       }
-      const response = await this.fetchImpl(feed, {
+      const response = await fetchFollowingRedirects(this.fetchImpl, feed, {
         signal: AbortSignal.timeout(20_000),
         headers: { accept: "application/json" },
-        redirect: "error",
       });
       if (!response.ok) {
         throw new Error(`更新源返回 HTTP ${response.status}`);
@@ -422,9 +467,24 @@ export class UpdateManager {
     const target = path.join(installers, fileName);
     const temporary = path.join(installers, `.${randomUUID()}.download`);
     try {
-      const response = await this.fetchImpl(update.url, {
+      // A package fetched earlier (before a restart, or while the user put off
+      // installing) is reused only after its bytes still match the signed
+      // manifest; anything else is replaced by a fresh download.
+      if (await matchesInstaller(target, update)) {
+        const info = await fs.promises.stat(target);
+        this.ready = {
+          installerPath: target,
+          version: update.version,
+          notes: update.notes,
+          sha256: update.sha256,
+          sizeBytes: info.size,
+        };
+        this.state = "ready";
+        this.progress = 1;
+        return this.status();
+      }
+      const response = await fetchFollowingRedirects(this.fetchImpl, update.url, {
         signal: AbortSignal.timeout(30 * 60_000),
-        redirect: "error",
       });
       if (!response.ok || !response.body) {
         throw new Error(`下载安装包失败：HTTP ${response.status}`);
@@ -519,6 +579,20 @@ function safeInstallerName(url: string, version: string): string {
   }
   const safeVersion = version.replace(/[^A-Za-z0-9._+-]/g, "_").slice(0, 80);
   return `agent-in-box-${safeVersion}${process.platform === "win32" ? ".exe" : ""}`;
+}
+
+/**
+ * True when the file on disk is exactly the installer the signed manifest
+ * describes. Size is checked first so an intact package costs one hash pass
+ * instead of another full download, and a symlink is never trusted.
+ */
+async function matchesInstaller(file: string, update: NormalizedUpdate): Promise<boolean> {
+  const info = await fs.promises.lstat(file).catch(() => null);
+  if (!info?.isFile() || info.isSymbolicLink()) return false;
+  if (update.sizeBytes !== null && info.size !== update.sizeBytes) return false;
+  const hasher = createHash("sha256");
+  await streamFileIntoHash(file, hasher);
+  return hasher.digest("hex") === update.sha256;
 }
 
 /** Files under resources/ that make up the installed app (not user data). */

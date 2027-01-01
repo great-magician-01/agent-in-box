@@ -51,6 +51,7 @@ import {
   resolveDesktopDataRoot,
 } from "./uninstall-cleanup";
 import {
+  DEFAULT_UPDATE_FEED_URL,
   UpdateManager,
   backupDatabase,
   createRollbackSnapshot,
@@ -58,6 +59,12 @@ import {
   restoreRollbackSnapshot,
 } from "./updates";
 import { pruneUpdateArtifacts } from "./update-artifacts";
+import {
+  UPDATE_CHECK_INTERVAL_MS,
+  UPDATE_STARTUP_DELAY_MS,
+  autoCheckEnabled,
+  shouldAutoDownload,
+} from "./update-policy";
 import { shouldHideWindowOnClose, shouldQuitWhenAllWindowsClosed } from "./window-behavior";
 
 const PORT = (() => {
@@ -130,7 +137,12 @@ function configuredUpdateFeed(): string | null {
       currentPreferences().updateFeedUrl ?? process.env.AGENT_IN_BOX_UPDATE_FEED?.trim() ?? null
     );
   }
-  return process.env.AGENT_IN_BOX_UPDATE_FEED?.trim() || null;
+  // Packaged builds update from the project's GitHub Releases unless the
+  // environment points them at another feed; development runs never phone home.
+  return (
+    process.env.AGENT_IN_BOX_UPDATE_FEED?.trim() ||
+    (app.isPackaged ? DEFAULT_UPDATE_FEED_URL : null)
+  );
 }
 
 const updateVerificationKey = updatePublicKey();
@@ -161,7 +173,8 @@ function currentPreferences(): DesktopPreferences {
       closeBehavior: "keep_running",
       launchAtLogin: false,
       notificationsEnabled: true,
-      autoUpdateCheck: false,
+      autoUpdateCheck: true,
+      autoUpdateDownload: true,
       updateFeedUrl: null,
     };
   }
@@ -660,6 +673,8 @@ function showDesktopNotification(request: {
   notificationId: string;
   title: string;
   body: string;
+  /** View to open when clicked; notification-center items keep their own handling. */
+  navigateTo?: string;
 }): boolean {
   if (!currentPreferences().notificationsEnabled || !Notification.isSupported()) {
     return false;
@@ -678,7 +693,8 @@ function showDesktopNotification(request: {
     silent: false,
   });
   notification.on("click", () => {
-    showMainWindow("notifications");
+    showMainWindow(request.navigateTo ?? "notifications");
+    if (request.navigateTo) return;
     const window = mainWindow;
     if (window && !window.isDestroyed()) {
       window.webContents.send(IPC_CHANNELS.notificationClickEvent, request.notificationId);
@@ -690,6 +706,31 @@ function showDesktopNotification(request: {
 
 function updateTimestamp(): string {
   return new Date().toISOString().replace(/[:.]/g, "-");
+}
+
+/**
+ * Swaps the running AppImage file for the verified download. The previous
+ * file is kept beside it as `.old` so a bad start can still be undone by
+ * hand; the copy lands on the same filesystem first so the final swap is a
+ * rename, and a failed swap puts the original back.
+ */
+async function replaceAppImage(installerPath: string, appImage: string): Promise<void> {
+  const stat = await fs.promises.lstat(appImage);
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    throw new Error("当前 AppImage 路径不是普通文件，已取消替换");
+  }
+  const staged = `${appImage}.new`;
+  const previous = `${appImage}.old`;
+  await fs.promises.copyFile(installerPath, staged);
+  await fs.promises.chmod(staged, 0o755);
+  await fs.promises.rename(appImage, previous);
+  try {
+    await fs.promises.rename(staged, appImage);
+  } catch (error) {
+    await fs.promises.rename(previous, appImage).catch(() => undefined);
+    await fs.promises.rm(staged, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
 async function installUpdate(): Promise<void> {
@@ -708,7 +749,7 @@ async function installUpdate(): Promise<void> {
     cancelId: 0,
     title: "安装更新",
     message: `安装 Agent-in-Box ${ready.version}？`,
-    detail: "应用将停止本地服务并退出，随后启动已校验签名的安装程序。",
+    detail: "应用将停止本地服务并退出，随后启动已校验签名的安装程序；安装完成后会自动重新启动。",
   };
   const confirmation = window
     ? await dialog.showMessageBox(window, options)
@@ -780,8 +821,20 @@ async function installUpdate(): Promise<void> {
   try {
     const args = updateManager.getAvailable()?.installArgs ?? [];
     if (process.platform === "linux") {
-      // AppImage updates are downloaded as regular files; without the execute
-      // bit the spawn below fails with EACCES on most file managers' umask.
+      const appImage = process.env.APPIMAGE?.trim();
+      if (appImage && appImage !== ready.installerPath) {
+        // The AppImage is its own installation: swap the file in place and
+        // relaunch it, otherwise every start would run the stale copy again.
+        await replaceAppImage(ready.installerPath, appImage);
+        logger.info("AppImage 已原地替换，应用即将重启", { version: ready.version });
+        isQuitting = true;
+        app.relaunch({ execPath: appImage });
+        app.exit(0);
+        return;
+      }
+      // Without an APPIMAGE path (unpacked or portable runs) the verified
+      // package is launched as the new version; without the execute bit the
+      // spawn below fails with EACCES on most file managers' umask.
       const stat = await fs.promises.lstat(ready.installerPath);
       if (!stat.isFile() || stat.isSymbolicLink()) {
         throw new Error("更新安装包不是普通文件");
@@ -871,12 +924,56 @@ function reconcilePendingUpdate(): void {
   if (app.getVersion() === pending.version) {
     setPendingUpdate(paths.configPath, null);
     logger.info("更新已成功应用", { version: pending.version });
+    showDesktopNotification({
+      notificationId: `update-applied-${pending.version}`,
+      title: `Agent-in-Box 已更新到 ${pending.version}`,
+      body: "新版本已安装并启动。",
+    });
   } else if (app.getVersion() === pending.previousVersion) {
     logger.warn("检测到未生效的更新，可在设置中重试或回滚", {
       target: pending.version,
       current: app.getVersion(),
     });
   }
+}
+
+/**
+ * Checks for updates after startup and then periodically for as long as the
+ * app runs. A found update is downloaded in the background when the user left
+ * that switch on; installing still waits for an explicit confirmation, so a
+ * ready package only produces a notification.
+ */
+function scheduleUpdateChecks(): void {
+  const tick = async (): Promise<void> => {
+    if (!autoCheckEnabled(currentPreferences(), configuredUpdateFeed())) return;
+    const status = await updateActions.check();
+    if (
+      !shouldAutoDownload({
+        preferences: currentPreferences(),
+        state: status.state,
+        pendingUpdate: readPendingUpdate(paths.configPath) !== null,
+      })
+    ) {
+      return;
+    }
+    const downloaded = await updateActions.download();
+    const ready = updateManager.getReady();
+    if (downloaded.state === "ready" && ready) {
+      showDesktopNotification({
+        notificationId: `update-ready-${ready.version}`,
+        title: `Agent-in-Box ${ready.version} 已下载`,
+        body: "更新已下载并通过 SHA-256 校验。到 设置 → 通用 点击“安装”后，应用会重启到新版本。",
+        navigateTo: "settings",
+      });
+    }
+  };
+  const run = (): void => {
+    void tick().catch((error: unknown) => {
+      logger.warn("自动检查更新失败", { error: String(error) });
+    });
+  };
+  setTimeout(run, UPDATE_STARTUP_DELAY_MS).unref();
+  setInterval(run, UPDATE_CHECK_INTERVAL_MS).unref();
 }
 
 /**
@@ -1201,6 +1298,7 @@ async function bootstrap(): Promise<void> {
     showNotification: showDesktopNotification,
     quit: requestQuit,
     isTrustedRendererUrl,
+    getUpdateFeedUrl: configuredUpdateFeed,
     openLogs: async () => {
       const error = await shell.openPath(paths.logDirectory);
       if (error) {
@@ -1252,12 +1350,7 @@ async function bootstrap(): Promise<void> {
   createTray();
   broadcastStatus();
 
-  const preferences = currentPreferences();
-  if (preferences.autoUpdateCheck && configuredUpdateFeed()) {
-    setTimeout(() => {
-      void updateActions.check().catch(() => undefined);
-    }, 5000).unref();
-  }
+  scheduleUpdateChecks();
 
   const smokeExitMs = Number(process.env.AGENT_IN_BOX_SMOKE_EXIT_MS ?? "");
   if (Number.isFinite(smokeExitMs) && smokeExitMs > 0) {

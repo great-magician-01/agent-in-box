@@ -71,13 +71,14 @@
         "url": "https://updates.example.com/agent-in-box-0.2.0-x64.exe",
         "sha256": "64 位十六进制 SHA-256",
         "sizeBytes": 123456789,
-        "installArgs": ["/S"]
+        "installArgs": ["--updated", "/S", "--force-run"]
       }
     ]
   }
   ```
 
-- `UpdateManager` 检查版本、流式下载、限制大小、校验 SHA-256；失败不会产生可安装文件。
+- 发布工作流用 `scripts/build-update-manifest.mjs` 从两个安装包的实际 SHA-256 / 大小生成该清单并签名后上传，安装版默认读取 `releases/latest/download/update-manifest.json`；`releases/latest` → tag → CDN 的重定向逐跳校验，仅允许 HTTPS / 回环 HTTP。
+- `UpdateManager` 检查版本、流式下载、限制大小、校验 SHA-256；失败不会产生可安装文件。磁盘上已存在且仍与签名清单一致（大小 + SHA-256）的安装包会被复用而不是重新下载。
 - 安装前停止 Control Plane，备份 SQLite 主库/WAL/SHM，并快照已安装的 `app.asar`、`app.asar.unpacked`、`control-plane`、`web`；记录 pending 更新和回滚快照后启动安装程序并退出。
 - 更新成功启动后清除 pending；回滚会恢复数据库和已安装资源并重启应用。Windows 上替换仍被 Electron 打开的资源文件可能受文件锁影响，需在干净 Windows 安装环境显式验证。
 - 设置页展示当前/可用版本、下载进度、错误、安装和回滚入口；托盘菜单可触发检查更新。

@@ -20,11 +20,15 @@ beforeEach(() => {
   directory = mkdtempSync(path.join(os.tmpdir(), "agent-in-box-credential-provider-"));
   descriptorPath = path.join(directory, "bridge.json");
   credentialsFile = path.join(directory, "credentials.json");
+  // Both files are read with the 0600 requirement, which POSIX enforces.
   writeFileSync(
     descriptorPath,
     JSON.stringify({ url: "http://127.0.0.1:17655", token: "bridge-token" }),
+    { mode: 0o600 },
   );
-  writeFileSync(credentialsFile, JSON.stringify({ "model:mock": "sk-development-secret" }));
+  writeFileSync(credentialsFile, JSON.stringify({ "model:mock": "sk-development-secret" }), {
+    mode: 0o600,
+  });
 });
 
 afterEach(() => {

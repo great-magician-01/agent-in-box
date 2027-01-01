@@ -464,6 +464,18 @@ describe("SSH worker tool probe command and parser", () => {
     () => {
       const home = mkdtempSync(path.join(os.tmpdir(), "aib-tool-home-"));
       tempDirs.push(home);
+      const runProbe = () =>
+        spawnSync(posixShell!, ["-c", buildSshWorkerToolProbeCommand()], {
+          env: { HOME: home, PATH: "/usr/bin:/bin" },
+          encoding: "utf8",
+        });
+      // The probe pins the system PATH entries, so tools preinstalled on the
+      // host (e.g. /usr/bin/chromium on CI runners) legitimately show up. Record
+      // what the host resolves before planting anything in the fake HOME.
+      const baselineResult = runProbe();
+      expect(baselineResult.status).toBe(0);
+      const baseline = parseSshWorkerToolProbe(baselineResult.stdout);
+
       const localBin = path.join(home, ".local", "bin");
       mkdirSync(localBin, { recursive: true });
       writeFileSync(
@@ -475,24 +487,19 @@ describe("SSH worker tool probe command and parser", () => {
       chmodSync(path.join(localBin, "claude"), 0o755);
       chmodSync(path.join(localBin, "chromium"), 0o755);
 
-      const result = spawnSync(posixShell!, ["-c", buildSshWorkerToolProbeCommand()], {
-        env: { HOME: home, PATH: "/usr/bin:/bin" },
-        encoding: "utf8",
-      });
+      const result = runProbe();
       expect(result.status).toBe(0);
       const parsed = parseSshWorkerToolProbe(result.stdout);
       expect(parsed.claudeVersion).toBe("2.1.397");
       expect(parsed.claudeBinary?.replace(/\\/g, "/")).toMatch(/\/\.local\/bin\/claude$/);
       expect(parsed.browserBinary?.replace(/\\/g, "/")).toMatch(/\/\.local\/bin\/chromium$/);
 
-      // Missing optional tools still exit 0 with empty fields (SSH connect proceeds).
+      // Missing optional tools still exit 0 (SSH connect proceeds) and the
+      // result falls back to the host baseline.
       rmSync(localBin, { recursive: true, force: true });
-      const emptyResult = spawnSync(posixShell!, ["-c", buildSshWorkerToolProbeCommand()], {
-        env: { HOME: home, PATH: "/usr/bin:/bin" },
-        encoding: "utf8",
-      });
+      const emptyResult = runProbe();
       expect(emptyResult.status).toBe(0);
-      expect(parseSshWorkerToolProbe(emptyResult.stdout)).toEqual({});
+      expect(parseSshWorkerToolProbe(emptyResult.stdout)).toEqual(baseline);
     },
   );
 });

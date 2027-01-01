@@ -142,10 +142,14 @@
           statusElement.classList.toggle("starting", starting || ready);
           document.getElementById("heading").textContent = ready
             ? "正在打开应用"
-            : starting ? "正在初始化本地服务" : "本地服务还没有就绪";
+            : starting
+              ? "正在初始化本地服务"
+              : "本地服务还没有就绪";
           document.getElementById("description").textContent = starting
             ? "首次启动可能需要较长时间，服务就绪后将自动进入应用。"
-            : ready ? "" : "请尝试重新启动本地服务，或打开日志目录查看原因。你的数据不会因此被删除。";
+            : ready
+              ? ""
+              : "请尝试重新启动本地服务，或打开日志目录查看原因。你的数据不会因此被删除。";
           logPathElement.textContent = `日志：${status.logDirectory}`;
           statusElement.textContent = [
             `状态：${controlPlane.state}`,

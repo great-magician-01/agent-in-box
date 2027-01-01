@@ -101,6 +101,7 @@ describe("app config persistence", () => {
         dataRoot: path.join(directory, "data"),
         launchAtLogin: true,
         autoUpdateCheck: true,
+        autoUpdateDownload: false,
         updateFeedUrl: "https://updates.example.com/latest.json",
       }),
     );
@@ -114,6 +115,7 @@ describe("app config persistence", () => {
     const persisted = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
     expect(persisted.launchAtLogin).toBe(true);
     expect(persisted.autoUpdateCheck).toBe(true);
+    expect(persisted.autoUpdateDownload).toBe(false);
     expect(persisted.updateFeedUrl).toBe("https://updates.example.com/latest.json");
     expect(persisted.closeBehavior).toBe("quit");
   });

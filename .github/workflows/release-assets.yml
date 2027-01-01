@@ -362,6 +362,31 @@ jobs:
           node scripts/sign-runtime-assets.mjs \
             release/runtime-assets.json "$key_file" release/runtime-assets.signed.json
           mv release/runtime-assets.signed.json release/runtime-assets.json
+      - name: Build and sign the desktop update manifest
+        # The same Ed25519 key signs both documents; the signature carries a
+        # purpose domain (desktop-update vs runtime-assets) so one can never be
+        # replayed as the other. Signing refuses a key that is not the one the
+        # installer ships as update-public-key.pem.
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.AGENT_IN_BOX_RUNTIME_ASSETS_SIGNING_KEY }}
+          UPDATE_PUBLIC_KEY_PEM: ${{ secrets.AGENT_IN_BOX_UPDATE_PUBLIC_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          if [ -z "${UPDATE_SIGNING_KEY:-}" ] || [ -z "${UPDATE_PUBLIC_KEY_PEM:-}" ]; then
+            echo "AGENT_IN_BOX_RUNTIME_ASSETS_SIGNING_KEY or AGENT_IN_BOX_UPDATE_PUBLIC_KEY_PEM is not configured; refusing to publish an unsigned update manifest" >&2
+            exit 1
+          fi
+          node scripts/build-update-manifest.mjs release release/update-manifest.json
+          key_file=$(mktemp)
+          public_key_file=$(mktemp)
+          trap 'rm -f "$key_file" "$public_key_file"' EXIT
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key_file"
+          chmod 600 "$key_file"
+          printf '%s\n' "$UPDATE_PUBLIC_KEY_PEM" > "$public_key_file"
+          node scripts/sign-update-manifest.mjs \
+            release/update-manifest.json "$key_file" release/update-manifest.signed.json \
+            --expect-public-key "$public_key_file"
+          mv release/update-manifest.signed.json release/update-manifest.json
       - name: Record release provenance
         env:
           RELEASE_WORKFLOW: release-assets.yml
@@ -380,6 +405,7 @@ jobs:
             release/guest-runtime-linux-amd64.tar.gz
             release/guest-runtime-linux-amd64.tar.gz.sha256
             release/runtime-assets.json
+            release/update-manifest.json
             release/release-provenance.json
             release/build-manifest.json
             release/agent-in-box-*-windows-x64.exe

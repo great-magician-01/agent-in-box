@@ -72,6 +72,7 @@ function collectPlanned() {
     `agent-in-box-${version}-linux-x64.AppImage`,
     "release-provenance.json",
     "runtime-assets.json",
+    "update-manifest.json",
   ].map((name) => path.join(release, name));
   const missing = planned.filter((file) => !existsSync(file) || !statSync(file).isFile());
   if (missing.length > 0) {
@@ -86,6 +87,21 @@ function collectPlanned() {
   if (provenance.tag !== tag || provenance.packageVersion !== version) {
     console.error(
       `release provenance does not match ${tag}; refusing to checksum a mixed artifact set`,
+    );
+    process.exit(1);
+  }
+  // The update manifest is what installed desktops act on. A manifest built
+  // for another version, or left unsigned, must never reach the release.
+  const updateEnvelope = JSON.parse(
+    readFileSync(path.join(release, "update-manifest.json"), "utf8"),
+  );
+  if (
+    updateEnvelope?.manifest?.version !== version ||
+    typeof updateEnvelope?.signature !== "string" ||
+    updateEnvelope.signature.length === 0
+  ) {
+    console.error(
+      `update-manifest.json is not a signed manifest for ${version}; refusing to publish it`,
     );
     process.exit(1);
   }

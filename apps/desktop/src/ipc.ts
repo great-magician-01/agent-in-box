@@ -46,6 +46,8 @@ export interface DesktopIpcDependencies {
   openLogs(): Promise<void>;
   /** Exact-origin check for the verified control-plane page or bundled static files. */
   isTrustedRendererUrl(url: string): boolean;
+  /** The update feed in use right now, including the packaged default. */
+  getUpdateFeedUrl(): string | null;
   appVersion: string;
   platform: NodeJS.Platform;
   arch: string;
@@ -75,6 +77,7 @@ export function registerDesktopIpc(dependencies: DesktopIpcDependencies): Deskto
       closeBehavior: preferences.closeBehavior,
       preferences,
       update: dependencies.updates.status(),
+      updateFeedUrl: dependencies.getUpdateFeedUrl(),
       configDirectory: dependencies.paths.configDirectory,
       logDirectory: dependencies.paths.logDirectory,
       version: dependencies.appVersion,

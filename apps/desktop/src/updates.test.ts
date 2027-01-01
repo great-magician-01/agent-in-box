@@ -380,6 +380,189 @@ describe("UpdateManager", () => {
     expect(manager.getReady()).toBeNull();
   });
 
+  it("follows GitHub-style redirects for the manifest and the installer, validating every hop", async () => {
+    const directory = temporaryDirectory();
+    const installer = Buffer.from("github-release-installer");
+    const sha256 = createHash("sha256").update(installer).digest("hex");
+    const latestFeed =
+      "https://github.com/example/agent-in-box/releases/latest/download/update-manifest.json";
+    const tagFeed =
+      "https://github.com/example/agent-in-box/releases/download/v0.7.0/update-manifest.json";
+    const tagInstaller =
+      "https://github.com/example/agent-in-box/releases/download/v0.7.0/agent-in-box-0.7.0-windows-x64.exe";
+    const cdnInstaller =
+      "https://objects.githubusercontent.com/github-production-release-asset/signed";
+    const requested: string[] = [];
+    const manager = new UpdateManager({
+      currentVersion: "0.6.0",
+      platform: "win32",
+      arch: "x64",
+      directory,
+      publicKey: testPublicKey,
+      feedUrl: () => latestFeed,
+      fetchImpl: async (input, init) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        requested.push(url);
+        // Redirects are inspected hop by hop instead of being followed blindly.
+        expect(init?.redirect).toBe("manual");
+        if (url === latestFeed) {
+          return new Response(null, { status: 302, headers: { location: tagFeed } });
+        }
+        if (url === tagFeed) {
+          return new Response(
+            signedManifest({
+              version: "0.7.0",
+              files: [
+                {
+                  platform: "win32",
+                  arch: "x64",
+                  url: tagInstaller,
+                  sha256,
+                  sizeBytes: installer.length,
+                  installArgs: ["--updated", "/S", "--force-run"],
+                },
+              ],
+            }),
+          );
+        }
+        if (url === tagInstaller) {
+          return new Response(null, { status: 302, headers: { location: cdnInstaller } });
+        }
+        if (url === cdnInstaller) {
+          return new Response(installer, {
+            headers: { "content-length": String(installer.length) },
+          });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+
+    const checked = await manager.check();
+    expect(checked.state).toBe("available");
+    expect(checked.availableVersion).toBe("0.7.0");
+    // The release manifest's installer arguments are carried through unchanged.
+    expect(manager.getAvailable()?.installArgs).toEqual(["--updated", "/S", "--force-run"]);
+    const downloaded = await manager.download();
+    expect(downloaded.state).toBe("ready");
+    expect(fs.readFileSync(manager.getReady()!.installerPath)).toEqual(installer);
+    // latest → tag for the manifest; tag → CDN for the installer.
+    expect(requested).toEqual([latestFeed, tagFeed, tagInstaller, cdnInstaller]);
+  });
+
+  it("rejects a redirect that leaves HTTPS and one that never settles", async () => {
+    const directory = temporaryDirectory();
+    const downgrade = new UpdateManager({
+      currentVersion: "0.6.0",
+      directory,
+      publicKey: testPublicKey,
+      feedUrl: () => "https://github.com/example/latest.json",
+      fetchImpl: async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: "http://evil.example/latest.json" },
+        }),
+    });
+    const rejected = await downgrade.check();
+    expect(rejected.state).toBe("error");
+    expect(rejected.error).toContain("不安全的地址");
+
+    const looping = new UpdateManager({
+      currentVersion: "0.6.0",
+      directory,
+      publicKey: testPublicKey,
+      feedUrl: () => "https://github.com/example/latest.json",
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const hop = Number(new URL(url).searchParams.get("hop") ?? "0") + 1;
+        return new Response(null, {
+          status: 302,
+          headers: { location: `https://github.com/example/latest.json?hop=${hop}` },
+        });
+      },
+    });
+    const looped = await looping.check();
+    expect(looped.state).toBe("error");
+    expect(looped.error).toContain("重定向次数过多");
+
+    const missingLocation = new UpdateManager({
+      currentVersion: "0.6.0",
+      directory,
+      publicKey: testPublicKey,
+      feedUrl: () => "https://github.com/example/latest.json",
+      fetchImpl: async () => new Response(null, { status: 302 }),
+    });
+    expect((await missingLocation.check()).error).toContain("缺少 Location");
+  });
+
+  it("reuses an already downloaded installer after a restart and fetches again when it no longer matches", async () => {
+    const directory = temporaryDirectory();
+    const installer = Buffer.from("reused-installer-bytes");
+    const sha256 = createHash("sha256").update(installer).digest("hex");
+    let downloads = 0;
+    const fetchImpl: typeof fetch = async (input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/latest.json")) {
+        return new Response(
+          signedManifest({
+            version: "0.2.0",
+            files: [
+              {
+                platform: "win32",
+                arch: "x64",
+                url: "http://127.0.0.1:9/agent.exe",
+                sha256,
+                sizeBytes: installer.length,
+              },
+            ],
+          }),
+        );
+      }
+      downloads += 1;
+      return new Response(installer, {
+        headers: { "content-length": String(installer.length) },
+      });
+    };
+    const options = {
+      currentVersion: "0.1.0",
+      platform: "win32" as const,
+      arch: "x64",
+      directory,
+      publicKey: testPublicKey,
+      feedUrl: () => "http://127.0.0.1:9/latest.json",
+      fetchImpl,
+    };
+    const first = new UpdateManager(options);
+    expect((await first.check()).state).toBe("available");
+    expect((await first.download()).state).toBe("ready");
+    const installerPath = first.getReady()!.installerPath;
+    expect(downloads).toBe(1);
+
+    // A restarted app has no memory of the download, but the verified file is
+    // still on disk and must not be fetched again.
+    const restarted = new UpdateManager(options);
+    expect((await restarted.check()).state).toBe("available");
+    expect((await restarted.download()).state).toBe("ready");
+    expect(downloads).toBe(1);
+    expect(restarted.getReady()!.installerPath).toBe(installerPath);
+    expect(restarted.getReady()!.sizeBytes).toBe(installer.length);
+    expect(restarted.getReady()!.sha256).toBe(sha256);
+
+    // Same size, different bytes: only the hash catches it, and the copy is replaced.
+    fs.writeFileSync(installerPath, Buffer.from("reused-installer-byteX"));
+    expect((await restarted.download()).state).toBe("ready");
+    expect(downloads).toBe(2);
+    expect(fs.readFileSync(installerPath)).toEqual(installer);
+
+    // A truncated file fails the size check before any hashing.
+    fs.writeFileSync(installerPath, installer.subarray(0, installer.length - 1));
+    expect((await restarted.download()).state).toBe("ready");
+    expect(downloads).toBe(3);
+    expect(fs.readFileSync(installerPath)).toEqual(installer);
+  });
+
   it("aborts an oversized update manifest without buffering it", async () => {
     const directory = temporaryDirectory();
     const chunk = new Uint8Array(64 * 1024);

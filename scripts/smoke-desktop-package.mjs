@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -44,6 +44,13 @@ async function main() {
   }
 
   const args = process.platform === "linux" ? ["--no-sandbox", "--disable-gpu"] : [];
+  // Packaged builds check GitHub Releases for updates by default; a smoke run
+  // must stay offline and deterministic, so the startup check is turned off.
+  mkdirSync(configDirectory, { recursive: true });
+  writeFileSync(
+    path.join(configDirectory, "app-config.json"),
+    `${JSON.stringify({ version: 1, autoUpdateCheck: false })}\n`,
+  );
   console.log(`[desktop-smoke] launching ${executable}`);
   const child = spawn(executable, args, {
     cwd: path.dirname(executable),

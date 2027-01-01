@@ -25,6 +25,7 @@ export interface DesktopConfigFile {
   launchAtLogin?: boolean;
   notificationsEnabled?: boolean;
   autoUpdateCheck?: boolean;
+  autoUpdateDownload?: boolean;
   updateFeedUrl?: string | null;
   pendingUpdate?: PendingDesktopUpdate;
   rollback?: DesktopUpdateRollbackView & { resourcesBackupPath: string | null };
@@ -160,6 +161,9 @@ export function readDesktopConfig(configPath: string): DesktopConfigFile {
     if (typeof record.autoUpdateCheck === "boolean") {
       config.autoUpdateCheck = record.autoUpdateCheck;
     }
+    if (typeof record.autoUpdateDownload === "boolean") {
+      config.autoUpdateDownload = record.autoUpdateDownload;
+    }
     if (record.updateFeedUrl === null) {
       config.updateFeedUrl = null;
     } else if (typeof record.updateFeedUrl === "string") {
@@ -248,7 +252,8 @@ export function getDesktopPreferences(configPath: string): DesktopPreferences {
     closeBehavior: config.closeBehavior ?? "keep_running",
     launchAtLogin: config.launchAtLogin ?? false,
     notificationsEnabled: config.notificationsEnabled ?? true,
-    autoUpdateCheck: config.autoUpdateCheck ?? false,
+    autoUpdateCheck: config.autoUpdateCheck ?? true,
+    autoUpdateDownload: config.autoUpdateDownload ?? true,
     updateFeedUrl: config.updateFeedUrl ?? null,
   };
 }
@@ -271,7 +276,12 @@ export function setDesktopPreferences(
   ) {
     throw new Error("更新源必须是 HTTPS 地址（开发测试可使用本机回环 HTTP）");
   }
-  for (const key of ["launchAtLogin", "notificationsEnabled", "autoUpdateCheck"] as const) {
+  for (const key of [
+    "launchAtLogin",
+    "notificationsEnabled",
+    "autoUpdateCheck",
+    "autoUpdateDownload",
+  ] as const) {
     if (patch[key] !== undefined && typeof patch[key] !== "boolean") {
       throw new Error(`无效的桌面设置：${key}`);
     }
@@ -284,6 +294,9 @@ export function setDesktopPreferences(
     next.notificationsEnabled = patch.notificationsEnabled;
   }
   if (patch.autoUpdateCheck !== undefined) next.autoUpdateCheck = patch.autoUpdateCheck;
+  if (patch.autoUpdateDownload !== undefined) {
+    next.autoUpdateDownload = patch.autoUpdateDownload;
+  }
   if (patch.updateFeedUrl !== undefined) {
     next.updateFeedUrl =
       patch.updateFeedUrl === null ? null : normalizeUpdateFeedUrl(patch.updateFeedUrl);

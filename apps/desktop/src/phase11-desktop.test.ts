@@ -38,24 +38,38 @@ describe("desktop preferences", () => {
       closeBehavior: "keep_running",
       launchAtLogin: false,
       notificationsEnabled: true,
-      autoUpdateCheck: false,
+      autoUpdateCheck: true,
+      autoUpdateDownload: true,
       updateFeedUrl: null,
     });
     const next = setDesktopPreferences(file, {
       closeBehavior: "quit",
       launchAtLogin: true,
       notificationsEnabled: false,
-      autoUpdateCheck: true,
+      autoUpdateCheck: false,
+      autoUpdateDownload: false,
       updateFeedUrl: "https://updates.example.com/latest.json",
     });
     expect(next).toMatchObject({
       closeBehavior: "quit",
       launchAtLogin: true,
       notificationsEnabled: false,
-      autoUpdateCheck: true,
+      autoUpdateCheck: false,
+      autoUpdateDownload: false,
       updateFeedUrl: "https://updates.example.com/latest.json",
     });
     expect(getDesktopPreferences(file)).toEqual(next);
+  });
+
+  it("keeps an explicit opt-out of automatic updates across reads", () => {
+    const directory = temporaryDirectory();
+    const file = path.join(directory, "app-config.json");
+    setDesktopPreferences(file, { autoUpdateCheck: false });
+    expect(getDesktopPreferences(file).autoUpdateCheck).toBe(false);
+    expect(getDesktopPreferences(file).autoUpdateDownload).toBe(true);
+    expect(() => setDesktopPreferences(file, { autoUpdateDownload: "yes" as never })).toThrow(
+      "autoUpdateDownload",
+    );
   });
 
   it("only accepts HTTPS feeds and loopback HTTP for tests", () => {

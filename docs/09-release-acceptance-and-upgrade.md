@@ -55,7 +55,18 @@
 - `runtime-assets.json` 由 Ed25519 私钥签名，签名覆盖
   `agent-in-box/runtime-assets/v1\n` + 规范化 JSON；更新清单使用独立用途域
   `agent-in-box/desktop-update/v1`，两者不可互相重放。
-- 校验和基于固定发布计划生成（不是扫描目录），并核对 provenance 与版本号。
+- 桌面更新清单 `update-manifest.json` 由 `scripts/build-update-manifest.mjs` 在 publish
+  作业中基于两个安装包的实际 SHA-256 / 大小生成，并与 `runtime-assets.json` 用同一把
+  `AGENT_IN_BOX_RUNTIME_ASSETS_SIGNING_KEY` 签名（依赖上述用途域隔离）；签名时以
+  `--expect-public-key` 校验该私钥派生的公钥必须等于安装包内置的
+  `AGENT_IN_BOX_UPDATE_PUBLIC_KEY_PEM`，密钥缺失、密钥不匹配、
+  安装包缺失、tag 与 `package.json` 版本不一致、或清单未签名 / 版本不符时拒绝发布。
+  Windows 条目固定携带 `--updated /S --force-run`：静默安装、等待应用自行退出并在完成后重启。
+- 校验和基于固定发布计划生成（不是扫描目录），并核对 provenance 与版本号；`update-manifest.json`
+  属于该计划并随 Release 上传，安装版通过 `releases/latest/download/update-manifest.json`
+  读取（重定向逐跳校验，仅 HTTPS / 回环 HTTP）。
+- 已安装的桌面端只在清单签名验证通过后才信任 `url` / `sha256`，安装包下载后再按该
+  SHA-256 校验，因此更新源与 CDN 本身不需要被信任。
 - 所有 GitHub Actions 固定到完整 commit SHA。
 
 ## 5. 自动化已验证 / 外部环境仍需验收

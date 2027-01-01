@@ -32,7 +32,8 @@ interface DashboardGeneralSettingsProps {
   onSetPreferences(next: DesktopPreferences): void;
   preferencesLoadError: string | null;
   preferencesMessage: string | null;
-  updateFeedDraft: string;
+  /** The feed actually in use, including the packaged default; null when updates have no source. */
+  effectiveUpdateFeedUrl: string | null;
   updateStatus: DesktopUpdateStatus | null;
   updateBusy: boolean;
   updateMessage: string | null;
@@ -53,7 +54,7 @@ export function DashboardGeneralSettings({
   onSetPreferences,
   preferencesLoadError,
   preferencesMessage,
-  updateFeedDraft,
+  effectiveUpdateFeedUrl,
   updateStatus,
   updateBusy,
   updateMessage,
@@ -174,8 +175,8 @@ export function DashboardGeneralSettings({
               </div>
               <div className="row">
                 <div className="row-main">
-                  <strong>启动后自动检查更新</strong>
-                  <span>发现新版本时只提示，不自动安装</span>
+                  <strong>自动检查更新</strong>
+                  <span>启动后及之后每 4 小时检查 GitHub Release</span>
                 </div>
                 <div className="row-ctl">
                   <button
@@ -183,7 +184,7 @@ export function DashboardGeneralSettings({
                     role="switch"
                     className="switch"
                     aria-checked={preferences.autoUpdateCheck}
-                    aria-label="启动后自动检查更新"
+                    aria-label="自动检查更新"
                     onClick={() =>
                       onSetPreferences({
                         ...preferences,
@@ -195,11 +196,33 @@ export function DashboardGeneralSettings({
               </div>
               <div className="row">
                 <div className="row-main">
-                  <strong>更新源</strong>
-                  <span>由安装包或环境变量配置，界面内不可修改</span>
+                  <strong>自动下载更新</strong>
+                  <span>发现新版本后在后台下载并校验，安装前仍需你确认</span>
                 </div>
                 <div className="row-ctl">
-                  <code className="inline truncate">{updateFeedDraft || "未配置"}</code>
+                  <button
+                    type="button"
+                    role="switch"
+                    className="switch"
+                    aria-checked={preferences.autoUpdateDownload && preferences.autoUpdateCheck}
+                    aria-label="自动下载更新"
+                    disabled={!preferences.autoUpdateCheck}
+                    onClick={() =>
+                      onSetPreferences({
+                        ...preferences,
+                        autoUpdateDownload: !preferences.autoUpdateDownload,
+                      })
+                    }
+                  />
+                </div>
+              </div>
+              <div className="row">
+                <div className="row-main">
+                  <strong>更新源</strong>
+                  <span>安装包默认使用 GitHub Releases，可由环境变量覆盖，界面内不可修改</span>
+                </div>
+                <div className="row-ctl">
+                  <code className="inline truncate">{effectiveUpdateFeedUrl ?? "未配置"}</code>
                 </div>
               </div>
               <div className="row">

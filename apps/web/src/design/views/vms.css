@@ -141,6 +141,18 @@ body .vm-page .vm-tech code {
   overscroll-behavior: contain;
 }
 
+/* 窄左栏内允许空状态收缩、按钮换行，避免被右侧详情卡片遮挡 */
+body .vm-page .vm-list-col .empty {
+  width: 100%;
+  min-width: 0;
+  padding: 40px 8px;
+}
+
+body .vm-page .vm-list-col .empty .e-actions {
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
 .vm-list-head {
   position: sticky;
   top: 0;

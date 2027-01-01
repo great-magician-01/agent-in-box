@@ -17,7 +17,6 @@ import { useDesktop } from "./desktop";
 import { CONTROL_PLANE_STATE_LABELS } from "./format";
 import { LoginScreen } from "./LoginScreen";
 import { NotificationCenter, useNotificationCenter } from "./NotificationCenter";
-import { OnboardingWizard } from "./OnboardingWizard";
 import { BootstrapMonitor } from "./BootstrapMonitor";
 import { WorkspaceSidebar } from "./WorkspaceSidebar";
 import type { ObserverTab } from "./ObserverSidebar";
@@ -36,6 +35,9 @@ import {
 
 export type { AppView } from "./routes";
 
+const OnboardingWizard = lazy(() =>
+  import("./OnboardingWizard").then((module) => ({ default: module.OnboardingWizard })),
+);
 const Dashboard = lazy(() =>
   import("./Dashboard").then((module) => ({ default: module.Dashboard })),
 );

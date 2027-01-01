@@ -1,7 +1,12 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { DesktopBridge, ModelConfigurationView } from "@agent-in-box/protocol";
+import type {
+  DesktopBridge,
+  ModelConfigurationView,
+  ModelProviderUpsert,
+  ModelProviderView,
+} from "@agent-in-box/protocol";
 
 const mocks = vi.hoisted(() => {
   class MockApiRequestError extends Error {
@@ -22,7 +27,9 @@ const mocks = vi.hoisted(() => {
     router: vi.fn(),
     updateModelConfiguration: vi.fn(),
     validateModel: vi.fn(),
+    validateModelDraft: vi.fn(),
     routerConfigure: vi.fn(),
+    discoverModels: vi.fn(),
   };
 });
 
@@ -33,28 +40,33 @@ vi.mock("./api", () => ({
     router: mocks.router,
     updateModelConfiguration: mocks.updateModelConfiguration,
     validateModel: mocks.validateModel,
+    validateModelDraft: mocks.validateModelDraft,
     routerConfigure: mocks.routerConfigure,
+    discoverModels: mocks.discoverModels,
   },
   ApiRequestError: mocks.ApiRequestError,
 }));
 
 import { ModelSettings } from "./ModelSettings";
 
+function provider(overrides: Partial<ModelProviderView> = {}): ModelProviderView {
+  return {
+    id: "gateway-a",
+    baseUrl: "https://a.example/v1",
+    api: "openai-completions",
+    credentialProviderId: "gateway-a",
+    credentialCapability: "scoped",
+    models: [{ id: "model-a1", name: "Model A1", input: ["text", "image"] }],
+    enabled: true,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
 function configuration(): ModelConfigurationView {
   return {
-    providers: [
-      {
-        id: "gateway-a",
-        baseUrl: "https://a.example/v1",
-        api: "openai-completions",
-        credentialProviderId: "gateway-a",
-        credentialCapability: "scoped",
-        models: [{ id: "model-a1", name: "Model A1" }],
-        enabled: true,
-        createdAt: "2026-01-01T00:00:00.000Z",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-      },
-    ],
+    providers: [provider()],
     selection: {
       worker: { providerId: "gateway-a", model: "model-a1" },
       router: { providerId: "gateway-a", model: "model-a1" },
@@ -63,44 +75,116 @@ function configuration(): ModelConfigurationView {
   };
 }
 
+function draftOk(overrides: Record<string, unknown> = {}) {
+  return {
+    ok: true,
+    providerId: "gateway-a",
+    model: "model-a1",
+    supportsImage: false,
+    checkedAt: "2026-01-01T00:00:00.000Z",
+    latencyMs: 12,
+    upstreamStatus: 200,
+    error: null,
+    ...overrides,
+  };
+}
+
+function discovered(models: Array<{ id: string; name?: string; contextWindow?: number }>) {
+  return {
+    ok: true,
+    models,
+    checkedAt: "2026-01-01T00:00:00.000Z",
+    latencyMs: 12,
+    upstreamStatus: 200,
+    error: null,
+  };
+}
+
+function chooseOption(triggerLabel: string, optionText: string): void {
+  fireEvent.click(screen.getByLabelText(triggerLabel));
+  const option = screen
+    .getAllByRole("option")
+    .find((candidate) => candidate.textContent?.includes(optionText));
+  expect(option, `option ${optionText} for ${triggerLabel}`).toBeTruthy();
+  fireEvent.click(option as HTMLElement);
+}
+
 beforeAll(() => {
   Element.prototype.scrollIntoView = vi.fn();
 });
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.modelConfiguration.mockResolvedValue(configuration());
-  mocks.upsertModelProvider.mockResolvedValue(configuration().providers[0]);
+  mocks.modelConfiguration.mockImplementation(async () => configuration());
+  mocks.upsertModelProvider.mockImplementation(async (id: string, body: ModelProviderUpsert) => ({
+    id,
+    baseUrl: body.baseUrl,
+    api: body.api,
+    credentialProviderId: body.credentialProviderId,
+    credentialCapability: body.credentialCapability ?? "main_only",
+    models: body.models,
+    enabled: body.enabled ?? true,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  }));
   mocks.router.mockResolvedValue({ status: "stopped" });
+  mocks.discoverModels.mockResolvedValue(discovered([]));
+  mocks.validateModelDraft.mockResolvedValue(draftOk());
+  mocks.updateModelConfiguration.mockImplementation(async (body) => ({
+    ...configuration(),
+    selection: {
+      worker: body.worker !== undefined ? body.worker : configuration().selection.worker,
+      router: body.router !== undefined ? body.router : configuration().selection.router,
+    },
+  }));
 });
 
 afterEach(() => {
   cleanup();
 });
 
-describe("ModelSettings credential capability", () => {
-  it("echoes the saved provider capability and submits the selected one", async () => {
+function setupBridge(initialSlots: string[] = ["gateway-a"]) {
+  const slots = new Set(initialSlots);
+  const status = () => ({
+    secureStorageAvailable: true,
+    providers: [...slots].map((id) => ({ kind: "model" as const, providerId: id, updatedAt: "" })),
+  });
+  const save = vi.fn(async ({ providerId }: { providerId: string }) => {
+    slots.add(providerId);
+    return status();
+  });
+  const remove = vi.fn(async (_kind: string, providerId: string) => {
+    slots.delete(providerId);
+    return status();
+  });
+  const bridge = {
+    credentials: { status: vi.fn(async () => status()), save, remove },
+  } as unknown as DesktopBridge;
+  return { bridge, save, remove };
+}
+
+function fill(label: string | RegExp, value: string) {
+  fireEvent.change(screen.getByLabelText(label), { target: { value } });
+}
+
+const validateSave = () => fireEvent.click(screen.getByTestId("model-validate-save"));
+
+describe("ModelSettings shared connection form", () => {
+  it("preserves existing provider fields and echoes credential capability", async () => {
+    const savedConfig = configuration();
+    savedConfig.providers[0]!.models.push({ id: "model-a2", input: ["text"] });
+    savedConfig.selection.router = { providerId: "gateway-a", model: "model-a1" };
+    mocks.modelConfiguration.mockImplementation(async () => savedConfig);
     render(<ModelSettings bridge={null} />);
     await screen.findByText("1 套配置");
 
     fireEvent.click(screen.getByRole("button", { name: /编辑/ }));
-
-    fireEvent.click(screen.getByText(/高级设置/));
-    const capability = screen.getByLabelText("直连 Worker 凭据") as HTMLButtonElement;
-    expect(capability.textContent).toContain("可签发子密钥");
-
-    fireEvent.click(capability);
-    const labels = screen.getAllByRole("option").map((option) => option.textContent ?? "");
-    expect(labels.some((label) => label.includes("可签发子密钥"))).toBe(true);
-    expect(labels.some((label) => label.includes("仅主密钥"))).toBe(true);
-    expect(screen.getByText("无需 API Key")).toBeTruthy();
-    const mainOnly = screen
-      .getAllByRole("option")
-      .find((candidate) => candidate.textContent?.includes("仅主密钥"));
-    fireEvent.click(mainOnly as HTMLElement);
-    expect(capability.textContent).toContain("仅主密钥");
-
-    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    fireEvent.click(screen.getByText("高级设置"));
+    expect((screen.getByLabelText("直连 Worker 凭据") as HTMLElement).textContent).toContain(
+      "可签发子密钥",
+    );
+    chooseOption("直连 Worker 凭据", "仅主密钥");
+    validateSave();
 
     await waitFor(() => expect(mocks.upsertModelProvider).toHaveBeenCalledTimes(1));
     expect(mocks.upsertModelProvider.mock.calls[0]?.[0]).toBe("gateway-a");
@@ -111,135 +195,473 @@ describe("ModelSettings credential capability", () => {
       credentialCapability: "main_only",
       enabled: true,
     });
+    expect(
+      mocks.upsertModelProvider.mock.calls[0]?.[1].models.map((m: { id: string }) => m.id),
+    ).toEqual(["model-a1", "model-a2"]);
+    // Existing defaults stay valid, so saving the provider does not rewrite them.
+    expect(mocks.updateModelConfiguration).not.toHaveBeenCalled();
   });
-});
 
-function setup() {
-  const status = (id: string) => ({
-    secureStorageAvailable: true,
-    providers: [{ kind: "model", providerId: id, updatedAt: "" }],
+  it("auto-generates a provider ID and validates before writing key and provider in one click", async () => {
+    const { bridge, save } = setupBridge([]);
+    mocks.modelConfiguration.mockResolvedValueOnce({
+      providers: [],
+      selection: { worker: null, router: null },
+      routerLockedByEnv: false,
+    });
+    render(<ModelSettings bridge={bridge} />);
+    fireEvent.click(await screen.findByText("添加服务商"));
+
+    fill("Base URL", "https://custom.example.com/v1");
+    fill("模型 ID", "my-model");
+    fill("API Key", "test-secret");
+    validateSave();
+
+    await waitFor(() => expect(mocks.upsertModelProvider).toHaveBeenCalledTimes(1));
+    const [savedId, body] = mocks.upsertModelProvider.mock.calls[0]!;
+    expect(savedId).toMatch(/^custom/);
+    expect(body).toMatchObject({
+      credentialProviderId: savedId,
+      models: expect.arrayContaining([expect.objectContaining({ id: "my-model" })]),
+    });
+    expect(mocks.validateModelDraft).toHaveBeenCalledTimes(1);
+    expect(mocks.validateModelDraft.mock.calls[0]?.[0]).toMatchObject({
+      model: "my-model",
+      secret: "test-secret",
+      probeTools: true,
+    });
+    expect(JSON.stringify(body)).not.toContain("test-secret");
+    expect(save).toHaveBeenCalledTimes(1);
+
+    const draftOrder = mocks.validateModelDraft.mock.invocationCallOrder[0]!;
+    const saveOrder = save.mock.invocationCallOrder[0]!;
+    const upsertOrder = mocks.upsertModelProvider.mock.invocationCallOrder[0]!;
+    expect(draftOrder).toBeLessThan(saveOrder);
+    expect(saveOrder).toBeLessThan(upsertOrder);
+
+    // First provider with an empty Router slot fills Router default and keeps worker:null.
+    await waitFor(() =>
+      expect(mocks.updateModelConfiguration).toHaveBeenCalledWith(
+        expect.objectContaining({
+          router: { providerId: savedId, model: "my-model" },
+          applyRouter: true,
+        }),
+      ),
+    );
   });
-  const save = vi.fn(async ({ providerId }: { providerId: string }) => status(providerId));
-  const bridge = {
-    credentials: { status: async () => status("gateway-a"), save },
-  } as unknown as DesktopBridge;
-  render(<ModelSettings bridge={bridge} />);
-  return { save, put: mocks.upsertModelProvider };
-}
-function fill(label: string, value: string) {
-  fireEvent.change(screen.getByLabelText(label), { target: { value } });
-}
-const submit = () => fireEvent.click(screen.getByText("保存配置"));
-async function create() {
-  fireEvent.click(await screen.findByText("添加服务商"));
-  fill("服务商 ID", "local");
-  fill("Base URL", "https://example.org");
-  fill("模型 ID", "m");
-}
-it("saves the key only through desktop and supports configuration retry", async () => {
-  const { put, save } = setup();
-  put.mockRejectedValueOnce(new Error("配置失败"));
-  await create();
-  fill("服务商 API Key", "test-secret");
-  submit();
-  await screen.findByText(/留空密钥重试/);
-  expect(save).toHaveBeenCalledWith({ kind: "model", providerId: "local", secret: "test-secret" });
-  expect(JSON.stringify(put.mock.calls)).not.toContain("test-secret");
-  expect((screen.getByLabelText("服务商 API Key") as HTMLInputElement).value).toBe("");
-  submit();
-  fireEvent.click(await screen.findByText("确认保存"));
-  await waitFor(() => expect(put).toHaveBeenCalledTimes(2));
-  expect(save).toHaveBeenCalledTimes(1);
-});
-it("requires confirmation when reusing a saved key on another endpoint", async () => {
-  const { put, save } = setup();
-  fireEvent.click(await screen.findByText("编辑"));
-  fill("Base URL", "https://new.example.org");
-  submit();
-  expect(put).not.toHaveBeenCalled();
-  fireEvent.click(await screen.findByText("确认保存"));
-  await waitFor(() => expect(put).toHaveBeenCalledTimes(1));
-  expect(save).not.toHaveBeenCalled();
-});
-it("never rotates the old endpoint key when changing the URL and key together", async () => {
-  const { put, save } = setup();
-  fireEvent.click(await screen.findByText("编辑"));
-  fill("Base URL", "https://new.example.org");
-  fill("服务商 API Key", "new-secret");
-  submit();
-  fireEvent.click(await screen.findByText("确认保存"));
-  await waitFor(() => expect(put).toHaveBeenCalledTimes(1));
-  const slot = put.mock.calls[0]?.[1].credentialProviderId;
-  expect(slot).not.toBe("gateway-a");
-  expect(save).toHaveBeenCalledWith(expect.objectContaining({ providerId: slot }));
-});
-it("discards draft key when switching to unauthenticated mode", async () => {
-  const { put, save } = setup();
-  await create();
-  fill("服务商 API Key", "test-secret");
-  fireEvent.click(screen.getByText("无需 API Key"));
-  expect(screen.queryByLabelText("服务商 API Key")).toBeNull();
-  submit();
-  await waitFor(() =>
-    expect(put).toHaveBeenCalledWith(
-      "local",
-      expect.objectContaining({ credentialCapability: "none" }),
-    ),
-  );
-  expect(save).not.toHaveBeenCalled();
-});
-it("disables key entry without a desktop bridge", async () => {
-  render(<ModelSettings bridge={null} />);
-  await create();
-  expect((screen.getByLabelText("服务商 API Key") as HTMLInputElement).disabled).toBe(true);
-});
-it("clears secrets when choosing a preset and stops on storage errors", async () => {
-  const { put, save } = setup();
-  await create();
-  fill("服务商 API Key", "test-secret");
-  fireEvent.click(screen.getByLabelText("选择服务商预设"));
-  fireEvent.click(await screen.findByRole("option", { name: "DeepSeek" }));
-  expect((screen.getByLabelText("服务商 API Key") as HTMLInputElement).value).toBe("");
-  fill("服务商 API Key", "test-secret");
-  save.mockRejectedValueOnce(new Error("安全存储失败"));
-  submit();
-  await screen.findByText("安全存储失败");
-  expect(put).not.toHaveBeenCalled();
-});
 
-it("validates limits before writing a secret and saves Pi model fields together", async () => {
-  const { put, save } = setup();
-  await create();
-  fill("服务商 API Key", "test-secret");
-  fireEvent.click(screen.getByLabelText("展开模型 1 的 Token 上限"));
-  fill("上下文窗口（contextWindow）", "8192");
-  fill("最大输出（maxTokens）", "9000");
-  submit();
-  expect(await screen.findByText(/不能超过上下文窗口/)).toBeTruthy();
-  expect(save).not.toHaveBeenCalled();
-  fill("最大输出（maxTokens）", "512");
-  fireEvent.click(screen.getByLabelText("图片输入"));
-  submit();
-  await waitFor(() =>
-    expect(put).toHaveBeenCalledWith(
-      "local",
-      expect.objectContaining({
-        models: [{ id: "m", input: ["text", "image"], contextWindow: 8192, maxTokens: 512 }],
+  it("does not persist key, provider or onboarding state when draft validation fails", async () => {
+    const { bridge, save } = setupBridge([]);
+    mocks.validateModelDraft.mockResolvedValue(
+      draftOk({
+        ok: false,
+        error: {
+          code: "provider_authentication_failed",
+          category: "validation_failed",
+          message: "模型服务鉴权失败，请检查 API Key",
+        },
       }),
-    ),
-  );
-  expect(save).toHaveBeenCalledTimes(1);
+    );
+    render(<ModelSettings bridge={bridge} />);
+    fireEvent.click(await screen.findByText("添加服务商"));
+    fill("Base URL", "https://custom.example.com/v1");
+    fill("模型 ID", "my-model");
+    fill("API Key", "bad-secret");
+    validateSave();
+
+    expect(await screen.findByText(/模型服务鉴权失败/)).toBeTruthy();
+    expect(save).not.toHaveBeenCalled();
+    expect(mocks.upsertModelProvider).not.toHaveBeenCalled();
+    expect(mocks.updateModelConfiguration).not.toHaveBeenCalled();
+    expect(mocks.validateModel).not.toHaveBeenCalled();
+  });
+
+  it("supports configuration retry after a saved key without writing the key twice", async () => {
+    const { bridge, save } = setupBridge([]);
+    mocks.upsertModelProvider.mockRejectedValueOnce(new Error("配置失败"));
+    render(<ModelSettings bridge={bridge} />);
+    fireEvent.click(await screen.findByText("添加服务商"));
+    fill("Base URL", "https://custom.example.com/v1");
+    fill("模型 ID", "m");
+    fill("API Key", "test-secret");
+    validateSave();
+    await screen.findByText(/留空密钥重试/);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect((screen.getByLabelText("API Key") as HTMLInputElement).value).toBe("");
+
+    validateSave();
+    await waitFor(() => expect(mocks.upsertModelProvider).toHaveBeenCalledTimes(2));
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks before sending a saved key to a changed Base URL", async () => {
+    const { bridge, save } = setupBridge();
+    render(<ModelSettings bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "编辑" }));
+    fill("Base URL", "https://new.example.org");
+    validateSave();
+
+    expect((await screen.findByRole("dialog")).textContent).toContain("确认沿用已有密钥");
+    expect(mocks.validateModelDraft).not.toHaveBeenCalled();
+    expect(mocks.upsertModelProvider).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("确认并继续"));
+    await waitFor(() => expect(mocks.upsertModelProvider).toHaveBeenCalledTimes(1));
+    expect(mocks.validateModelDraft.mock.calls[0]?.[0]).toMatchObject({
+      credentialProviderId: "gateway-a",
+    });
+    expect(mocks.validateModelDraft.mock.calls[0]?.[0].secret).toBeUndefined();
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("stages a new credential slot when URL and key change together", async () => {
+    const { bridge, save } = setupBridge();
+    render(<ModelSettings bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "编辑" }));
+    fill("Base URL", "https://new.example.org");
+    fill("API Key", "new-secret");
+    validateSave();
+    fireEvent.click(await screen.findByText("确认并继续"));
+
+    await waitFor(() => expect(mocks.upsertModelProvider).toHaveBeenCalledTimes(1));
+    const slot = mocks.upsertModelProvider.mock.calls[0]?.[1].credentialProviderId;
+    expect(slot).not.toBe("gateway-a");
+    expect(save).toHaveBeenCalledWith({ kind: "model", providerId: slot, secret: "new-secret" });
+  });
+
+  it("supports 无需 API Key and discards the typed key without credential headers", async () => {
+    const { bridge, save } = setupBridge([]);
+    render(<ModelSettings bridge={bridge} />);
+    fireEvent.click(await screen.findByText("添加服务商"));
+    fill("Base URL", "http://127.0.0.1:11434/v1");
+    fill("模型 ID", "local-model");
+    fill("API Key", "test-secret");
+    fireEvent.click(screen.getByText("无需 API Key"));
+
+    expect(screen.queryByLabelText("API Key")).toBeNull();
+    validateSave();
+    await waitFor(() => expect(mocks.upsertModelProvider).toHaveBeenCalledTimes(1));
+    expect(mocks.upsertModelProvider.mock.calls[0]?.[1]).toMatchObject({
+      credentialCapability: "none",
+      models: [{ id: "local-model", input: ["text"] }],
+    });
+    const request = mocks.validateModelDraft.mock.calls[0]?.[0];
+    expect(request.provider.credentialCapability).toBe("none");
+    expect(request.secret).toBeUndefined();
+    expect(request.credentialProviderId).toBeUndefined();
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("keeps the tunnel-only no-auth explanation for old none providers", async () => {
+    const cfg = configuration();
+    cfg.providers[0] = provider({ id: "local-none", credentialCapability: "none" });
+    mocks.modelConfiguration.mockImplementation(async () => cfg);
+    render(<ModelSettings bridge={null} />);
+    await screen.findByText("1 套配置");
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    expect(screen.getByText(/首版只支持隧道模式，禁止直连档案/).textContent).toContain(
+      "不读取也不发送密钥",
+    );
+  });
+
+  it("disables key entry without a desktop bridge and allows non-key saving", async () => {
+    render(<ModelSettings bridge={null} />);
+    fireEvent.click(await screen.findByText("添加服务商"));
+    expect((screen.getByLabelText("API Key") as HTMLInputElement).disabled).toBe(true);
+  });
+
+  it("clears typed key when choosing a preset and stops on secure storage failure", async () => {
+    const { bridge, save } = setupBridge([]);
+    render(<ModelSettings bridge={bridge} />);
+    fireEvent.click(await screen.findByText("添加服务商"));
+    fill("Base URL", "https://example.org");
+    fill("API Key", "test-secret");
+    fireEvent.click(screen.getByTestId("model-preset-deepseek"));
+    expect((screen.getByLabelText("API Key") as HTMLInputElement).value).toBe("");
+
+    fill("API Key", "test-secret");
+    save.mockRejectedValueOnce(new Error("安全存储失败"));
+    validateSave();
+    await screen.findByText(/安全存储失败/);
+    expect(mocks.upsertModelProvider).not.toHaveBeenCalled();
+  });
+
+  it("generates a non-colliding ID when adding a preset that already exists", async () => {
+    const cfg = configuration();
+    cfg.providers = [
+      provider({
+        id: "deepseek",
+        baseUrl: "https://api.deepseek.com",
+        models: [{ id: "deepseek-flash" }],
+      }),
+    ];
+    cfg.selection = { worker: null, router: null };
+    mocks.modelConfiguration.mockImplementation(async () => cfg);
+    render(<ModelSettings bridge={null} />);
+    fireEvent.click(await screen.findByText("添加服务商"));
+    fireEvent.click(screen.getByTestId("model-preset-deepseek"));
+    expect((screen.getByLabelText("服务商 ID") as HTMLInputElement).value).not.toBe("deepseek");
+  });
+
+  it("asks for a qwen workspace ID before validating a draft", async () => {
+    render(<ModelSettings bridge={null} />);
+    fireEvent.click(await screen.findByText("添加服务商"));
+    fireEvent.click(screen.getByTestId("model-preset-qwen"));
+    validateSave();
+    expect(await screen.findByText(/请输入阿里云百炼业务空间 ID/)).toBeTruthy();
+    expect(mocks.validateModelDraft).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("百炼业务空间 ID")).toBeTruthy();
+  });
 });
-it("warns about every other provider before replacing a shared credential", async () => {
-  const config = configuration();
-  config.providers.push({ ...config.providers[0]!, id: "gateway-b" });
-  mocks.modelConfiguration.mockResolvedValue(config);
-  const { save } = setup();
-  fireEvent.click((await screen.findAllByText("编辑"))[0]!);
-  fill("服务商 API Key", "test-secret");
-  submit();
-  expect((await screen.findByRole("dialog")).textContent).toContain(
-    "其他使用该密钥的服务商：gateway-b",
-  );
-  expect(save).not.toHaveBeenCalled();
+
+describe("ModelSettings discovery and model list", () => {
+  it("fetches models with the typed key and fills manual target from picks", async () => {
+    const { bridge } = setupBridge([]);
+    mocks.discoverModels.mockResolvedValue(
+      discovered([
+        { id: "glm-5.3", name: "GLM-5.3", contextWindow: 200_000 },
+        { id: "glm-5.3-flash" },
+      ]),
+    );
+    render(<ModelSettings bridge={bridge} />);
+    fireEvent.click(await screen.findByText("添加服务商"));
+    fill("Base URL", "https://example.org");
+    fill("API Key", "test-secret");
+    fireEvent.click(screen.getByTestId("model-discover-button"));
+    await screen.findByTestId("model-discovered-item-1");
+    expect(mocks.discoverModels).toHaveBeenCalledWith({
+      baseUrl: "https://example.org",
+      api: "openai-completions",
+      secret: "test-secret",
+    });
+    fireEvent.click(screen.getByTestId("model-discovered-item-0"));
+    expect((screen.getByLabelText("模型 ID") as HTMLInputElement).value).toBe("glm-5.3");
+    fireEvent.click(screen.getByTestId("model-discovered-item-1"));
+    expect((screen.getByLabelText("模型 ID") as HTMLInputElement).value).toBe("glm-5.3-flash");
+
+    validateSave();
+    await waitFor(() => expect(mocks.upsertModelProvider).toHaveBeenCalledTimes(1));
+    expect(
+      mocks.upsertModelProvider.mock.calls[0]?.[1].models.map((m: { id: string }) => m.id),
+    ).toEqual(["glm-5.3", "glm-5.3-flash"]);
+  });
+
+  it("clears fetched models and ignores in-flight results when the API key changes", async () => {
+    const { bridge } = setupBridge([]);
+    let resolveFetch: ((value: unknown) => void) | null = null;
+    mocks.discoverModels.mockImplementationOnce(
+      () => new Promise((resolve) => (resolveFetch = resolve)),
+    );
+    render(<ModelSettings bridge={bridge} />);
+    fireEvent.click(await screen.findByText("添加服务商"));
+    fill("Base URL", "https://example.org");
+    fill("API Key", "first-secret");
+    fireEvent.click(screen.getByTestId("model-discover-button"));
+    await waitFor(() => expect(mocks.discoverModels).toHaveBeenCalledTimes(1));
+
+    // Key change while request is in flight invalidates that request.
+    fill("API Key", "second-secret");
+    resolveFetch!(discovered([{ id: "stale-model" }]));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(screen.queryByTestId("model-discovered-list")).toBeNull();
+
+    mocks.discoverModels.mockResolvedValueOnce(discovered([{ id: "fresh-model" }]));
+    fireEvent.click(screen.getByTestId("model-discover-button"));
+    await screen.findByTestId("model-discovered-item-0");
+    expect(screen.getByTestId("model-discovered-list").textContent).toContain("fresh-model");
+    fill("API Key", "third-secret");
+    expect(screen.queryByTestId("model-discovered-list")).toBeNull();
+    expect(screen.getByTestId("model-discover-button").textContent).toContain("拉取模型");
+  });
+
+  it("uses saved key for unchanged provider discovery without prompting", async () => {
+    const { bridge } = setupBridge();
+    mocks.discoverModels.mockResolvedValue(discovered([{ id: "model-a1" }, { id: "model-a2" }]));
+    render(<ModelSettings bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "编辑" }));
+    fireEvent.click(screen.getByTestId("model-discover-button"));
+    await screen.findByTestId("model-discovered-item-0");
+    expect(mocks.discoverModels).toHaveBeenCalledWith({
+      baseUrl: "https://a.example/v1",
+      api: "openai-completions",
+      credentialProviderId: "gateway-a",
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("drops fetched lists on endpoint change and falls back to manual IDs on failure", async () => {
+    const { bridge } = setupBridge([]);
+    mocks.discoverModels.mockResolvedValueOnce(discovered([{ id: "model-b1" }]));
+    render(<ModelSettings bridge={bridge} />);
+    fireEvent.click(await screen.findByText("添加服务商"));
+    fill("Base URL", "https://example.org");
+    fireEvent.click(screen.getByText("无需 API Key"));
+    fireEvent.click(screen.getByTestId("model-discover-button"));
+    await screen.findByTestId("model-discovered-item-0");
+    fill("Base URL", "https://other.example.org");
+    expect(screen.queryByTestId("model-discovered-item-0")).toBeNull();
+
+    mocks.discoverModels.mockRejectedValueOnce(
+      new mocks.ApiRequestError("validation_failed", "出站地址被拒绝", 400),
+    );
+    fireEvent.click(screen.getByTestId("model-discover-button"));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("可以继续手动填写模型 ID");
+
+    fill("模型 ID", "manual-model");
+    validateSave();
+    await waitFor(() => expect(mocks.upsertModelProvider).toHaveBeenCalledTimes(1));
+    expect(mocks.discoverModels).toHaveBeenLastCalledWith({
+      baseUrl: "https://other.example.org",
+      api: "openai-completions",
+    });
+    expect(mocks.upsertModelProvider.mock.calls[0]?.[1].models).toEqual([
+      { id: "manual-model", input: ["text"] },
+    ]);
+  });
+
+  it("validates token limits before key writes and keeps advanced controls simple", async () => {
+    const { bridge, save } = setupBridge([]);
+    render(<ModelSettings bridge={bridge} />);
+    fireEvent.click(await screen.findByText("添加服务商"));
+    fill("Base URL", "http://192.168.1.8:3000/v1");
+    fill("模型 ID", "m");
+    expect(screen.getByText(/当前使用 HTTP/)).toBeTruthy();
+    fill("API Key", "test-secret");
+
+    fireEvent.click(screen.getByText("高级设置"));
+    fireEvent.click(screen.getByLabelText("展开模型 1 的参数与 Token 上限"));
+    const context = within(screen.getByRole("group", { name: "上下文窗口快捷选择" }));
+    const output = within(screen.getByRole("group", { name: "最大输出快捷选择" }));
+    fireEvent.click(context.getByRole("button", { name: "128K" }));
+    fireEvent.click(output.getByRole("button", { name: "256K" }));
+    validateSave();
+    expect(await screen.findByText(/不能超过上下文窗口/)).toBeTruthy();
+    expect(save).not.toHaveBeenCalled();
+    expect(mocks.validateModelDraft).not.toHaveBeenCalled();
+
+    fireEvent.click(output.getByRole("button", { name: "32K" }));
+    fireEvent.click(screen.getByLabelText("图片输入"));
+    validateSave();
+    await waitFor(() => expect(mocks.upsertModelProvider).toHaveBeenCalledTimes(1));
+    expect(mocks.upsertModelProvider.mock.calls[0]?.[1].models).toEqual([
+      { id: "m", input: ["text", "image"], contextWindow: 128_000, maxTokens: 32_000 },
+    ]);
+  });
+
+  it("labels model pills as declarations rather than verified Computer Use support", async () => {
+    render(<ModelSettings bridge={null} />);
+    fireEvent.click(await screen.findByText("添加服务商"));
+    fireEvent.click(screen.getByText("高级设置"));
+    expect(screen.getAllByText("仅文本声明").length).toBeGreaterThan(0);
+    expect(screen.queryByText(/Computer Use 可用/)).toBeNull();
+  });
+});
+
+describe("ModelSettings default model selection", () => {
+  it("treats selection.worker=null as following Router and sends exact Worker-only payload", async () => {
+    const cfg = configuration();
+    cfg.selection.worker = null;
+    cfg.routerLockedByEnv = true;
+    mocks.modelConfiguration.mockImplementation(async () => cfg);
+    render(<ModelSettings bridge={null} />);
+    await screen.findByText("1 套配置");
+    expect((screen.getByLabelText(/跟随 Router 模型/) as HTMLInputElement).checked).toBe(true);
+    expect(screen.queryByLabelText("Worker 默认服务商")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "仅保存 Worker 默认" }));
+    await waitFor(() =>
+      expect(mocks.updateModelConfiguration).toHaveBeenCalledWith({ worker: null }),
+    );
+    expect(mocks.updateModelConfiguration.mock.calls[0]?.[0]).toEqual({ worker: null });
+    expect(mocks.routerConfigure).not.toHaveBeenCalled();
+  });
+
+  it("sends only explicit worker when 单独指定 Worker 模型 is saved alone", async () => {
+    const cfg = configuration();
+    cfg.providers.push(
+      provider({
+        id: "gateway-b",
+        models: [
+          { id: "text-model", input: ["text"] },
+          { id: "vision-model", input: ["text", "image"] },
+        ],
+      }),
+    );
+    cfg.selection.worker = null;
+    mocks.modelConfiguration.mockImplementation(async () => cfg);
+    render(<ModelSettings bridge={null} />);
+    await screen.findByText("2 套配置");
+    fireEvent.click(screen.getByLabelText("单独指定 Worker 模型"));
+    chooseOption("Worker 默认服务商", "gateway-b");
+    expect((screen.getByLabelText("Worker 默认模型") as HTMLElement).textContent).toContain(
+      "vision-model",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "仅保存 Worker 默认" }));
+    await waitFor(() =>
+      expect(mocks.updateModelConfiguration).toHaveBeenCalledWith({
+        worker: { providerId: "gateway-b", model: "vision-model" },
+      }),
+    );
+    expect(mocks.updateModelConfiguration.mock.calls[0]?.[0]).toEqual({
+      worker: { providerId: "gateway-b", model: "vision-model" },
+    });
+  });
+
+  it("uses applyRouter:true without calling routerConfigure on 保存并应用", async () => {
+    const cfg = configuration();
+    cfg.selection.worker = { providerId: "gateway-a", model: "model-a1" };
+    mocks.modelConfiguration.mockImplementation(async () => cfg);
+    render(<ModelSettings bridge={null} />);
+    await screen.findByText("1 套配置");
+    fireEvent.click(screen.getByLabelText(/跟随 Router 模型/));
+    fireEvent.click(screen.getByRole("button", { name: "保存并应用" }));
+
+    await waitFor(() =>
+      expect(mocks.updateModelConfiguration).toHaveBeenCalledWith({
+        router: { providerId: "gateway-a", model: "model-a1" },
+        worker: null,
+        applyRouter: true,
+      }),
+    );
+    expect(mocks.routerConfigure).not.toHaveBeenCalled();
+  });
+
+  it("does not invent implicit Worker defaults when selections are empty", async () => {
+    const cfg = configuration();
+    cfg.selection = { worker: null, router: null };
+    mocks.modelConfiguration.mockImplementation(async () => cfg);
+    render(<ModelSettings bridge={null} />);
+    await screen.findByText("1 套配置");
+
+    fireEvent.click(screen.getByRole("button", { name: "保存并应用" }));
+    expect(await screen.findByText(/请选择 Router Provider 和模型/)).toBeTruthy();
+    expect(mocks.updateModelConfiguration).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "仅保存 Worker 默认" }));
+    await waitFor(() =>
+      expect(mocks.updateModelConfiguration).toHaveBeenCalledWith({ worker: null }),
+    );
+  });
+
+  it("reports tool and image probes honestly instead of equating declared input with capability", async () => {
+    mocks.validateModelDraft.mockResolvedValue(
+      draftOk({ supportsImage: true, toolsVerified: true, imageVerified: false }),
+    );
+    render(<ModelSettings bridge={null} />);
+    await screen.findByText("1 套配置");
+    fireEvent.click(screen.getByRole("button", { name: "验证 Worker 模型" }));
+
+    await screen.findByTestId("model-validation-result");
+    expect(screen.getByText("工具调用：实测通过")).toBeTruthy();
+    expect(screen.getByText("图片输入：实测未通过")).toBeTruthy();
+    expect(screen.queryByText(/支持虚拟机图片输入/)).toBeNull();
+
+    mocks.validateModelDraft.mockResolvedValueOnce(
+      draftOk({ supportsImage: true, toolsVerified: undefined, imageVerified: undefined }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "验证 Worker 模型" }));
+    await waitFor(() => expect(screen.getByText("图片输入：已声明支持（未实测）")).toBeTruthy());
+    expect(screen.getByText("工具调用：未实测")).toBeTruthy();
+  });
 });

@@ -1,293 +1,167 @@
-/* 服务商模型列表：紧凑、可展开 Token 上限，复用全局 .field / .input / .sp-check / .btn / .pill。 */
-.provider-models {
+/* 模型白名单编辑器：紧凑行 + 展开参数。 */
+.pm {
   display: grid;
   gap: 10px;
   min-width: 0;
-  max-width: 100%;
 }
-
-.provider-models .provider-models-toolbar {
+.pm-toolbar,
+.pm-actions,
+.pm-checks,
+.pm-presets {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
 }
-
-.provider-models .provider-models-summary {
-  display: inline-flex;
-  align-items: center;
+.pm-toolbar {
+  flex-wrap: wrap;
+  justify-content: space-between;
   gap: 8px;
-  min-width: 0;
+}
+.pm-summary {
   color: var(--text-2);
   font-size: 13px;
   font-weight: 600;
 }
-
-.provider-models .provider-models-count {
+.pm-summary span {
+  margin-left: 6px;
   color: var(--muted);
   font-size: 12px;
   font-weight: 500;
 }
-
-/* 覆盖全局 button.sm / body button.secondary 的高度，保持工具栏紧凑。 */
-.provider-models button.provider-models-add {
+.pm button.pm-btn {
   height: 32px;
   min-height: 32px;
 }
-
-.provider-models .provider-models-list {
-  display: grid;
-  gap: 10px;
-  min-width: 0;
+.pm .pm-btn svg {
+  width: 14px;
+  height: 14px;
 }
 
-.provider-models .provider-models-item {
+.pm-list {
+  display: grid;
+  gap: 8px;
+}
+.pm-item {
   min-width: 0;
   padding: 10px 12px;
   border: 1px solid var(--border);
   border-radius: var(--r-md);
   background: var(--surface-2);
-  transition: border-color 140ms ease;
 }
-
-.provider-models .provider-models-item:focus-within {
-  border-color: var(--border-2);
-}
-
-.provider-models .provider-models-row {
+.pm-row {
   display: grid;
-  grid-template-columns: minmax(150px, 1.2fr) minmax(130px, 1fr) auto auto auto auto;
-  grid-template-areas: "id name reasoning image cu actions";
-  align-items: end;
+  grid-template-columns: minmax(180px, 1fr) auto auto;
   gap: 10px 12px;
-  min-width: 0;
+  align-items: end;
 }
-
-.provider-models .provider-models-area-id {
-  grid-area: id;
-}
-.provider-models .provider-models-area-name {
-  grid-area: name;
-}
-.provider-models .provider-models-area-reasoning {
-  grid-area: reasoning;
-}
-.provider-models .provider-models-area-image {
-  grid-area: image;
-}
-.provider-models .provider-models-area-cu {
-  grid-area: cu;
-}
-.provider-models .provider-models-area-actions {
-  grid-area: actions;
-}
-
-/* 优先级高于 body .field（0,1,1），让标签保持小巧。 */
-.provider-models .provider-models-item .provider-models-field {
+.pm .pm-id {
+  display: grid;
   gap: 4px;
   min-width: 0;
   color: var(--muted);
   font-size: 12px;
   font-weight: 500;
 }
-
-.provider-models .provider-models-item .provider-models-field > span {
-  overflow: hidden;
-  line-height: 1.35;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.provider-models .provider-models-item .provider-models-check {
-  height: 38px;
-  min-height: 38px;
-  gap: 6px;
-  padding: 0 2px;
-  color: var(--text-2);
-  font-size: 12.5px;
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.provider-models .provider-models-cu {
+.pm-cap {
   display: flex;
   align-items: center;
   height: 38px;
-  min-width: 0;
 }
-
-.provider-models .provider-models-cu .pill {
-  padding: 0.2rem 0.5rem;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0;
-}
-
-.provider-models .provider-models-actions {
-  display: flex;
-  align-items: center;
+.pm-actions {
   justify-content: flex-end;
   gap: 4px;
   height: 38px;
 }
-
-.provider-models .provider-models-item button.provider-models-expand {
-  height: 34px;
-  min-height: 34px;
-  padding: 0 8px;
+.pm button.pm-item-expand,
+.pm-item .pm-actions .pm-btn {
   gap: 4px;
-  border-radius: var(--r-sm);
-  color: var(--text-2);
+  padding: 0 8px;
   font-size: 12px;
-  font-weight: 500;
 }
-
-.provider-models .provider-models-item button.provider-models-expand[aria-expanded="true"] {
-  background: var(--accent-soft);
-  color: var(--accent-text);
-}
-
-.provider-models .provider-models-item button.provider-models-expand svg {
-  width: 14px;
-  height: 14px;
-}
-
-.provider-models .provider-models-limit-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: var(--r-full);
-  background: var(--accent);
-  flex: none;
-}
-
-.provider-models .provider-models-item button.provider-models-delete {
+.pm-del {
   color: var(--muted);
-  border-radius: var(--r-sm);
 }
-
-.provider-models .provider-models-item button.provider-models-delete:hover {
+.pm-del:hover {
   background: var(--bad-soft);
   color: var(--bad);
 }
 
-.provider-models .provider-models-limits {
+.pm-params {
   display: grid;
   gap: 8px;
   margin-top: 10px;
   padding-top: 10px;
   border-top: 1px solid var(--border);
 }
-
-.provider-models .provider-models-limits-grid {
+.pm-param-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px 14px;
-  width: 100%;
-  max-width: 600px;
 }
-
-.provider-models .provider-models-limits-hint {
-  margin: 0;
+.pm-checks {
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px 20px;
+  min-height: 38px;
+}
+.pm .pm-check {
+  height: auto;
+  min-height: 32px;
+  font-size: 12.5px;
+}
+.pm-presets {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.pm button.pm-chip {
+  height: 24px;
+  min-height: 24px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+.pm-limit {
+  min-width: 0;
+}
+.pm-limit > label {
   color: var(--muted);
   font-size: 12px;
-  line-height: 1.5;
+  font-weight: 500;
 }
 
-.provider-models .provider-models-empty {
-  padding: 18px 14px;
+.pm-empty {
+  padding: 16px 12px;
   border: 1px dashed var(--border-2);
   border-radius: var(--r-md);
-  background: var(--surface-2);
   color: var(--muted);
-  font-size: 13px;
-  line-height: 1.5;
+  font-size: 12.5px;
   text-align: center;
 }
-
-.provider-models .provider-models-note {
+.pm-note {
   display: flex;
   align-items: flex-start;
   gap: 6px;
   margin: 0;
   color: var(--muted);
   font-size: 12px;
-  line-height: 1.55;
+  line-height: 1.5;
 }
-
-.provider-models .provider-models-note > svg {
+.pm-footnote svg {
   width: 14px;
   height: 14px;
   margin-top: 2px;
   flex: none;
 }
 
-@media (max-width: 1080px) {
-  .provider-models .provider-models-row {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    grid-template-areas:
-      "id name"
-      "reasoning image"
-      "cu actions";
-    align-items: center;
-    row-gap: 8px;
-  }
-
-  .provider-models .provider-models-item .provider-models-field {
-    align-self: end;
-  }
-
-  .provider-models .provider-models-item .provider-models-check {
-    height: 32px;
-    min-height: 32px;
-  }
-
-  .provider-models .provider-models-cu,
-  .provider-models .provider-models-actions {
-    height: 34px;
-  }
-}
-
 @media (max-width: 900px) {
-  /* 遵循全局触控目标规范：900px 以下按钮至少 44px。 */
-  .provider-models button.provider-models-add,
-  .provider-models .provider-models-item button.provider-models-expand {
+  .pm button.pm-btn {
     min-height: 44px;
   }
-
-  .provider-models .provider-models-item button.provider-models-expand {
-    height: 44px;
-  }
-
-  .provider-models .provider-models-item .provider-models-check {
-    min-height: 40px;
-  }
 }
-
 @media (max-width: 560px) {
-  .provider-models .provider-models-item {
-    padding: 12px;
-  }
-
-  .provider-models .provider-models-row {
+  .pm-row,
+  .pm-param-grid {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-areas:
-      "id"
-      "name"
-      "reasoning"
-      "image"
-      "cu"
-      "actions";
-    row-gap: 6px;
   }
-
-  .provider-models .provider-models-actions {
-    justify-content: space-between;
-    padding-top: 4px;
-  }
-
-  .provider-models .provider-models-limits-grid {
-    grid-template-columns: minmax(0, 1fr);
-    max-width: none;
+  .pm-row {
+    gap: 6px;
   }
 }

@@ -72,10 +72,25 @@ const BLOCKED_CIDRS = [
 
 const BLOCKED_NETWORKS = BLOCKED_CIDRS.map((cidr) => ipaddr.parseCIDR(cidr));
 const LOOPBACK_NETWORKS = [ipaddr.parseCIDR("127.0.0.0/8"), ipaddr.parseCIDR("::1/128")];
+// The same destinations SSH targets allow (see ssh-address.ts): LAN, Tailscale
+// and IPv6 ULA gateways. All of them sit inside BLOCKED_CIDRS.
+const PRIVATE_NETWORKS = [
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+  "100.64.0.0/10",
+  "fc00::/7",
+].map((cidr) => ipaddr.parseCIDR(cidr));
 
 export interface OutboundSecurityOptions {
   /** Loopback is an explicit opt-in for local model servers and test adapters. */
   allowLoopback?: boolean;
+  /**
+   * Private, CGNAT (Tailscale) and ULA destinations are an explicit opt-in for
+   * operator-configured endpoints such as intranet model gateways. Link-local
+   * metadata, multicast and reserved ranges stay blocked either way.
+   */
+  allowPrivate?: boolean;
 }
 
 export interface VerifiedOutboundUrl {
@@ -111,11 +126,16 @@ export function isLoopbackAddress(address: string): boolean {
   return parsed !== null && matches(parsed, LOOPBACK_NETWORKS);
 }
 
-/** Only globally routable unicast addresses (plus explicitly allowed loopback) pass. */
-export function isSafeOutboundAddress(address: string, allowLoopback = false): boolean {
+/** Only globally routable unicast addresses pass, plus explicitly allowed loopback and private ranges. */
+export function isSafeOutboundAddress(
+  address: string,
+  allowLoopback = false,
+  allowPrivate = false,
+): boolean {
   const parsed = parseAddress(address);
   if (!parsed) return false;
   if (matches(parsed, LOOPBACK_NETWORKS)) return allowLoopback;
+  if (allowPrivate && matches(parsed, PRIVATE_NETWORKS)) return true;
   if (parsed.range() !== "unicast" || matches(parsed, BLOCKED_NETWORKS)) return false;
   return true;
 }
@@ -169,16 +189,19 @@ export async function resolveSafeOutboundUrl(
   }
 
   const allowLoopback = options.allowLoopback === true;
+  const allowPrivate = options.allowPrivate === true;
   if (
     addresses.length === 0 ||
-    addresses.some((item) => !isSafeOutboundAddress(item.address, allowLoopback))
+    addresses.some((item) => !isSafeOutboundAddress(item.address, allowLoopback, allowPrivate))
   ) {
     const loopback = addresses.some((item) => isLoopbackAddress(item.address));
     throw new PersistenceError(
       "validation_failed",
       loopback && !allowLoopback
         ? "出站地址不能使用本机回环地址"
-        : "出站地址不能指向私有、保留或非全局地址",
+        : allowPrivate
+          ? "出站地址不能指向链路本地（含云 metadata）、组播或保留地址"
+          : "出站地址不能指向私有、保留或非全局地址",
     );
   }
   return { url, addresses };

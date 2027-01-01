@@ -6,6 +6,7 @@ import { ModelAnalyticsService } from "./model-analytics.service";
 import { ModelBrokerService } from "./model-broker.service";
 import { ModelController } from "./model.controller";
 import { ModelProviderService } from "./model-provider.service";
+import { ModelRouterRuntimeRegistry } from "./model-router-runtime";
 import { ModelTokenService } from "./model-token.service";
 import { ModelValidationService } from "./model-validation.service";
 import { MODEL_CREDENTIAL_PROVIDER } from "./tokens";
@@ -22,6 +23,7 @@ import { MODEL_CREDENTIAL_PROVIDER } from "./tokens";
     },
     ModelBrokerService,
     ModelValidationService,
+    ModelRouterRuntimeRegistry,
     ModelAnalyticsService,
   ],
   exports: [
@@ -29,6 +31,7 @@ import { MODEL_CREDENTIAL_PROVIDER } from "./tokens";
     ModelTokenService,
     ModelBrokerService,
     ModelValidationService,
+    ModelRouterRuntimeRegistry,
     ModelAnalyticsService,
     MODEL_CREDENTIAL_PROVIDER,
   ],

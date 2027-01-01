@@ -1,5 +1,23 @@
 import type { ModelProviderUpsert } from "@agent-in-box/protocol";
 
+// Mirrors the control plane so the editor fails before writing to desktop secure
+// storage. HTTP is allowed on any host; discovery uses the same rules.
+export function providerBaseUrl(value: string): string {
+  const baseUrl = value.trim();
+  if (/\{[^}]+\}/.test(baseUrl)) throw new Error("请替换 Base URL 中的业务空间占位符");
+  if (!URL.canParse(baseUrl)) throw new Error("请填写完整的 Base URL");
+  const url = new URL(baseUrl);
+  if (
+    (url.protocol !== "https:" && url.protocol !== "http:") ||
+    url.username ||
+    url.password ||
+    url.hash ||
+    url.search
+  )
+    throw new Error("Base URL 只支持 HTTP 或 HTTPS，不能包含凭据、查询参数或锚点");
+  return baseUrl.replace(/\/$/, "");
+}
+
 // Check the complete draft before making a separate write to desktop secure storage.
 export function normalizeProvider(
   draft: Required<ModelProviderUpsert> & { id: string },
@@ -13,19 +31,7 @@ export function normalizeProvider(
     throw new Error(
       "服务商和密钥引用 ID 应为 1–40 位小写字母、数字、短横线或下划线，以字母或数字开头。密钥引用不能以 bot- 开头。",
     );
-  const baseUrl = draft.baseUrl.trim();
-  if (/\{[^}]+\}/.test(baseUrl)) throw new Error("请替换 Base URL 中的业务空间占位符");
-  if (!URL.canParse(baseUrl)) throw new Error("请填写完整的 Base URL");
-  const url = new URL(baseUrl);
-  const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-  if (
-    (url.protocol !== "https:" && !(local && url.protocol === "http:")) ||
-    url.username ||
-    url.password ||
-    url.hash ||
-    url.search
-  )
-    throw new Error("Base URL 请使用 HTTPS，仅本机回环地址允许 HTTP；不能包含凭据、查询参数或锚点");
+  const baseUrl = providerBaseUrl(draft.baseUrl);
   if (!draft.models.length || draft.models.length > 50)
     throw new Error("每个服务商需配置 1–50 个模型");
   const seen = new Set<string>();
@@ -55,7 +61,7 @@ export function normalizeProvider(
   const { api, credentialProviderId, credentialCapability, enabled } = draft;
   return {
     api,
-    baseUrl: baseUrl.replace(/\/$/, ""),
+    baseUrl,
     credentialProviderId,
     credentialCapability,
     enabled,

@@ -3,23 +3,29 @@ import { useCallback, useEffect, useState } from "react";
 import type {
   DesktopBridge,
   DesktopCredentialStatus,
-  ModelConfigurationUpdate,
   ModelConfigurationView,
-  ModelCredentialCapability,
-  ModelDefinition,
   ModelProviderView,
   ModelSelection,
   WorkerModelApi,
 } from "@agent-in-box/protocol";
-import { Cpu, Eye, EyeOff, Pencil, Plus, Sparkles, X } from "lucide-react";
+import { Cpu, Pencil, Plus, Sparkles, X } from "lucide-react";
 import { api } from "./api";
 import { apiErrorMessage } from "./errorMessage";
 import { credentialStatus } from "./desktop";
-import { ProviderModels } from "./ProviderModels";
-import { normalizeProvider } from "./providerDraft";
+import {
+  effectiveModelSelection,
+  suggestedSelection,
+  updateModelConfigurationWithApply,
+  type ModelDraftValidationResult,
+} from "./modelConnection";
+import {
+  ModelCapabilityResult,
+  ModelConnectionForm,
+  validateSavedProviderModel,
+  type ModelConnectionSaveResult,
+} from "./ModelConnectionForm";
 import { Select } from "./Select";
-import { CUSTOM_PRESET_ID, PROVIDER_PRESETS } from "./provider-presets";
-import { ConfirmDialog, EmptyState, ErrorState, LoadingState, useToast } from "./ui";
+import { EmptyState, ErrorState, LoadingState, useToast } from "./ui";
 
 interface ModelSettingsProps {
   bridge: DesktopBridge | null;
@@ -27,57 +33,10 @@ interface ModelSettingsProps {
   onChanged?(): void;
 }
 
-const EMPTY_MODELS: ModelDefinition[] = [{ id: "", input: ["text"] }];
-
 const API_LABELS: Record<WorkerModelApi, string> = {
   "openai-completions": "OpenAI 兼容",
   "anthropic-messages": "Anthropic Messages",
 };
-
-interface ProviderDraft {
-  id: string;
-  baseUrl: string;
-  api: WorkerModelApi;
-  credentialProviderId: string;
-  credentialCapability: ModelCredentialCapability;
-  models: ModelDefinition[];
-  enabled: boolean;
-}
-
-function emptyDraft(): ProviderDraft {
-  return {
-    id: "",
-    baseUrl: "",
-    api: "openai-completions",
-    credentialProviderId: "",
-    credentialCapability: "main_only",
-    models: [...EMPTY_MODELS],
-    enabled: true,
-  };
-}
-
-function draftFromProvider(provider: ModelProviderView): ProviderDraft {
-  return {
-    id: provider.id,
-    baseUrl: provider.baseUrl,
-    api: provider.api,
-    credentialProviderId: provider.credentialProviderId,
-    credentialCapability: provider.credentialCapability,
-    models: provider.models.map((model) => ({ ...model })),
-    enabled: provider.enabled,
-  };
-}
-
-function selectionFrom(
-  providerId: string,
-  model: string,
-  providers: readonly ModelProviderView[],
-): ModelSelection | null {
-  if (!providerId || !model) return null;
-  const provider = providers.find((candidate) => candidate.id === providerId);
-  if (!provider?.models.some((candidate) => candidate.id === model)) return null;
-  return { providerId, model };
-}
 
 export function ModelSettings({
   bridge,
@@ -86,35 +45,37 @@ export function ModelSettings({
 }: ModelSettingsProps): React.JSX.Element {
   const [configuration, setConfiguration] = useState<ModelConfigurationView | null>(null);
   const [credentials, setCredentials] = useState<DesktopCredentialStatus | null>(null);
-  const [draft, setDraft] = useState<ProviderDraft>(emptyDraft);
+  const [routerRunning, setRouterRunning] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingInitialModel, setEditingInitialModel] = useState<string | undefined>(undefined);
+
+  const [workerMode, setWorkerMode] = useState<"follow" | "custom">("follow");
   const [workerProvider, setWorkerProvider] = useState("");
   const [workerModel, setWorkerModel] = useState("");
   const [routerProvider, setRouterProvider] = useState("");
   const [routerModel, setRouterModel] = useState("");
-  const [routerRunning, setRouterRunning] = useState(false);
-  const [secret, setSecret] = useState("");
-  const [secretVisible, setSecretVisible] = useState(false);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [presetValue, setPresetValue] = useState<string>(CUSTOM_PRESET_ID);
-  const [credentialToRemove, setCredentialToRemove] = useState<string | null>(null);
-  const [confirmReplaceCredential, setConfirmReplaceCredential] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
+  const [selectionBusy, setSelectionBusy] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [providerError, setProviderError] = useState<string | null>(null);
   const [selectionError, setSelectionError] = useState<string | null>(null);
-  const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [selectionValidation, setSelectionValidation] = useState<ModelDraftValidationResult | null>(
+    null,
+  );
   const toast = useToast();
 
   const applyConfiguration = useCallback((next: ModelConfigurationView): void => {
     setConfiguration(next);
-    const worker = next.selection.worker ?? fallbackSelection(next.providers);
-    const router = next.selection.router ?? fallbackSelection(next.providers);
+    // selection.worker === null means Worker follows Router, not an implicit first model.
+    const worker = next.selection?.worker ?? null;
+    const router = next.selection?.router ?? null;
+    setWorkerMode(worker ? "custom" : "follow");
     setWorkerProvider(worker?.providerId ?? "");
     setWorkerModel(worker?.model ?? "");
     setRouterProvider(router?.providerId ?? "");
     setRouterModel(router?.model ?? "");
+    setSelectionValidation(null);
+    setSelectionError(null);
   }, []);
 
   const load = useCallback(async (): Promise<void> => {
@@ -139,245 +100,242 @@ export function ModelSettings({
     void load();
   }, [load, revision]);
 
-  function clearKey() {
-    setSecret("");
-    setSecretVisible(false);
-  }
-  function updateDraft(patch: Partial<ProviderDraft>) {
-    setDraft((current) => ({ ...current, ...patch }));
-    setProviderError(null);
-  }
-  function applyPreset(id: string) {
-    clearKey();
-    setPresetValue(id);
-    setProviderError(null);
-    const preset = PROVIDER_PRESETS.find((item) => item.id === id);
-    setDraft(
-      preset
-        ? {
-            ...emptyDraft(),
-            id: preset.id,
-            api: preset.api,
-            baseUrl: preset.baseUrl,
-            models: preset.models.map((model) => ({ ...model })),
-          }
-        : emptyDraft(),
-    );
-  }
-  function openEditor(provider?: ModelProviderView) {
-    clearKey();
-    setProviderError(null);
+  const providers = configuration?.providers ?? [];
+  const selectedProvider = providers.find((provider) => provider.id === editingId) ?? null;
+  const credentialIds = new Set(
+    (credentials?.providers ?? [])
+      .filter((item) => item.kind === "model")
+      .map((item) => item.providerId),
+  );
+
+  function openEditor(provider?: ModelProviderView): void {
     setEditingId(provider?.id ?? null);
-    setPresetValue(CUSTOM_PRESET_ID);
-    setDraft(provider ? draftFromProvider(provider) : emptyDraft());
+    let initialModel: string | undefined;
+    if (provider) {
+      const selection = configuration?.selection;
+      const fromRouter =
+        selection?.router?.providerId === provider.id ? selection.router.model : undefined;
+      const fromWorker =
+        selection?.worker?.providerId === provider.id ? selection.worker.model : undefined;
+      const candidate = fromRouter ?? fromWorker;
+      if (candidate && provider.models.some((item) => item.id === candidate)) {
+        initialModel = candidate;
+      }
+    }
+    setEditingInitialModel(initialModel);
     setEditorOpen(true);
   }
-  function closeEditor() {
-    clearKey();
+
+  function closeEditor(): void {
     setEditorOpen(false);
     setEditingId(null);
-    setProviderError(null);
-  }
-  const providers = configuration?.providers ?? [];
-  const selectedProvider = providers.find((provider) => provider.id === editingId);
-  const credentialId = draft.credentialProviderId.trim() || draft.id.trim();
-  const credentialIds = new Set(
-    credentials?.providers.filter((item) => item.kind === "model").map((item) => item.providerId),
-  );
-  const saved = credentialIds.has(credentialId);
-  const canStore = Boolean(bridge && credentials?.secureStorageAvailable);
-  const authenticated = draft.credentialCapability !== "none";
-  const shared = providers
-    .filter(
-      (p) =>
-        p.credentialProviderId === credentialId &&
-        p.id !== editingId &&
-        p.credentialCapability !== "none",
-    )
-    .map((p) => p.id);
-  const changedTarget =
-    selectedProvider?.baseUrl !== draft.baseUrl.trim().replace(/[/]$/, "") ||
-    selectedProvider?.credentialProviderId !== credentialId ||
-    selectedProvider?.credentialCapability === "none";
-  const newKey = authenticated ? secret.trim() : "";
-  const keyImpact = shared.length ? "其他使用该密钥的服务商：" + shared.join("、") + "。" : "";
-  async function saveProvider(confirmed = false) {
-    setProviderError(null);
-    setConfirmReplaceCredential(false);
-    const id = draft.id.trim();
-    let writtenSlot: string | undefined;
-    try {
-      const body = normalizeProvider({ ...draft, id, credentialProviderId: credentialId });
-      if (!editingId && providers.some((item) => item.id === id))
-        throw new Error("服务商 ID 已存在，请使用其他 ID 或编辑已有服务商");
-      if (authenticated && canStore && !saved && !newKey)
-        throw new Error("请填写 API Key，或选择无鉴权");
-      if (newKey && (!bridge || !canStore)) throw new Error("请在安全存储可用的桌面应用中保存密钥");
-      if (newKey && (newKey.length < 8 || newKey.length > 16384))
-        throw new Error("API Key 长度应为 8 至 16384 个字符");
-      if (
-        !confirmed &&
-        authenticated &&
-        ((newKey && (saved || shared.length)) ||
-          (!newKey && changedTarget && (saved || !credentials || Boolean(selectedProvider))))
-      ) {
-        setConfirmReplaceCredential(true);
-        return;
-      }
-      setBusy(true);
-      // A key already in use must never be temporarily routed to another endpoint.
-      // Stage a new slot when moving a provider and rotating its key together.
-      if (newKey && bridge) {
-        if (
-          selectedProvider &&
-          selectedProvider.credentialProviderId === credentialId &&
-          selectedProvider.baseUrl !== body.baseUrl &&
-          selectedProvider.credentialCapability !== "none"
-        ) {
-          body.credentialProviderId = id.slice(0, 24) + "-" + crypto.randomUUID().slice(0, 12);
-        }
-        const next = await bridge.credentials.save({
-          kind: "model",
-          providerId: body.credentialProviderId,
-          secret: newKey,
-        });
-        setCredentials(next);
-        writtenSlot = body.credentialProviderId;
-        if (writtenSlot !== credentialId) updateDraft({ credentialProviderId: writtenSlot });
-        clearKey();
-      }
-      await api.upsertModelProvider(id, body);
-      closeEditor();
-      toast.success("服务商 " + id + " 已保存");
-      await load();
-      onChanged?.();
-    } catch (cause) {
-      setProviderError(
-        writtenSlot
-          ? "API Key 已写入安全存储（" +
-              writtenSlot +
-              "），服务商配置未确认。留空密钥重试。" +
-              apiErrorMessage(cause)
-          : apiErrorMessage(cause),
-      );
-    } finally {
-      setBusy(false);
-    }
-  }
-  async function removeCredential(providerId: string): Promise<void> {
-    if (!bridge) return;
-    setBusy(true);
-    setConfirmError(null);
-    try {
-      setCredentials(await bridge.credentials.remove("model", providerId));
-      setCredentialToRemove(null);
-      toast.success(`已删除 ${providerId} 的长期密钥`);
-    } catch (cause) {
-      setConfirmError(apiErrorMessage(cause));
-    } finally {
-      setBusy(false);
-    }
+    setEditingInitialModel(undefined);
   }
 
-  async function saveSelection(applyRouter: boolean): Promise<void> {
-    setSelectionError(null);
-    if (!workerProvider || !workerModel) {
-      setSelectionError("请选择 Worker 默认 Provider 和模型");
-      return;
-    }
-    const worker = selectionFrom(workerProvider, workerModel, providers);
-    if (!worker) {
-      setSelectionError("请选择该服务商下的模型");
-      return;
-    }
-    const router = selectionFrom(routerProvider, routerModel, providers);
-    if (applyRouter) {
-      if (!routerProvider || !routerModel) {
-        setSelectionError("请选择 Router Provider 和模型");
-        return;
-      }
-      if (!router) {
-        setSelectionError("请选择该服务商下的模型");
-        return;
-      }
-    } else if (!configuration?.routerLockedByEnv && (routerProvider || routerModel) && !router) {
-      setSelectionError("请选择该服务商下的模型");
-      return;
-    }
-    setBusy(true);
-    try {
-      if (applyRouter && router) {
-        await api.routerConfigure(router);
-      }
-      const body: ModelConfigurationUpdate = { worker };
-      if (!configuration?.routerLockedByEnv) body.router = router;
-      const next = await api.updateModelConfiguration(body);
-      applyConfiguration(next);
-      toast.success(
-        applyRouter ? "Worker 默认与 Router 模型已保存" : "Worker 默认模型已保存",
-        applyRouter ? { description: "Router 空闲时会使用新模型启动会话。" } : undefined,
-      );
-      onChanged?.();
-    } catch (cause) {
-      setSelectionError(apiErrorMessage(cause));
-    } finally {
-      setBusy(false);
-    }
-  }
+  async function handleProviderSaved(result: ModelConnectionSaveResult): Promise<void> {
+    const savedProvider = result.provider;
+    const nextProviders = providers.some((item) => item.id === savedProvider.id)
+      ? providers.map((item) => (item.id === savedProvider.id ? savedProvider : item))
+      : [...providers, savedProvider];
+    const routerLocked = configuration?.routerLockedByEnv === true;
+    const currentWorker = configuration?.selection?.worker ?? null;
+    const currentRouter = configuration?.selection?.router ?? null;
 
-  async function validateSelected(): Promise<void> {
-    setSelectionError(null);
-    if (!workerProvider || !workerModel) {
-      setSelectionError("请选择要验证的 Worker Provider 和模型");
-      return;
+    // Preserve existing explicit defaults whenever they remain valid. Only clear
+    // a dangling override for the edited provider or fill an empty Router slot.
+    const workerStillValid = currentWorker
+      ? Boolean(
+          effectiveModelSelection(currentWorker.providerId, currentWorker.model, nextProviders),
+        )
+      : true;
+    const nextWorker = workerStillValid ? currentWorker : null;
+    const routerShouldFill =
+      !routerLocked &&
+      savedProvider.enabled &&
+      (!currentRouter ||
+        (currentRouter.providerId === savedProvider.id &&
+          !effectiveModelSelection(currentRouter.providerId, currentRouter.model, nextProviders)));
+
+    if (routerShouldFill) {
+      await updateModelConfigurationWithApply({
+        router: { providerId: savedProvider.id, model: result.model },
+        worker: nextWorker,
+        applyRouter: true,
+      });
+    } else if (!workerStillValid) {
+      await api.updateModelConfiguration({ worker: null });
     }
-    const selected = selectionFrom(workerProvider, workerModel, providers);
-    if (!selected) {
-      setSelectionError("请选择该服务商下的模型");
-      return;
-    }
-    setBusy(true);
-    try {
-      const result = await api.validateModel(selected);
-      if (!result.ok) {
-        setSelectionError(
-          result.error?.message ?? "模型验证失败，请检查服务商配置与 API Key 后重试",
-        );
-      } else {
-        toast.success("模型验证通过", {
-          description: `响应 ${result.latencyMs ?? 0} ms · ${
-            result.supportsImage ? "支持虚拟机图片输入" : "仅适合文本对话"
-          }`,
-        });
-      }
-    } catch (cause) {
-      setSelectionError(apiErrorMessage(cause));
-    } finally {
-      setBusy(false);
-    }
+
+    closeEditor();
+    toast.success(`服务商 ${result.id} 已验证并保存`);
+    await load();
+    onChanged?.();
   }
 
   function providerOptions(): ModelProviderView[] {
     return providers.filter((provider) => provider.enabled);
   }
 
-  function modelsFor(providerId: string): ModelDefinition[] {
-    return providerOptions().find((provider) => provider.id === providerId)?.models ?? [];
+  function modelsFor(providerId: string) {
+    return providers.find((provider) => provider.id === providerId)?.models ?? [];
+  }
+
+  function preferredModelId(providerId: string): string {
+    const models = modelsFor(providerId);
+    return (
+      models.find((item) => (item.input ?? ["text", "image"]).includes("image"))?.id ??
+      models[0]?.id ??
+      ""
+    );
   }
 
   function changeWorkerProvider(providerId: string): void {
     setWorkerProvider(providerId);
-    setWorkerModel(modelsFor(providerId)[0]?.id ?? "");
+    setWorkerModel(preferredModelId(providerId));
     setSelectionError(null);
+    setSelectionValidation(null);
   }
 
   function changeRouterProvider(providerId: string): void {
     setRouterProvider(providerId);
-    setRouterModel(modelsFor(providerId)[0]?.id ?? "");
+    setRouterModel(preferredModelId(providerId));
     setSelectionError(null);
+    setSelectionValidation(null);
+  }
+
+  function switchWorkerMode(mode: "follow" | "custom"): void {
+    setWorkerMode(mode);
+    setSelectionError(null);
+    setSelectionValidation(null);
+    if (mode === "custom" && !workerProvider) {
+      const suggestion = suggestedSelection(providers, {
+        providerId: routerProvider,
+        model: routerModel,
+      });
+      setWorkerProvider(suggestion?.providerId ?? "");
+      setWorkerModel(suggestion?.model ?? "");
+    }
+  }
+
+  function currentWorkerSelection(): ModelSelection | null {
+    if (workerMode === "follow") return null;
+    return effectiveModelSelection(workerProvider, workerModel, providers);
+  }
+
+  async function saveSelection(applyRouter: boolean): Promise<void> {
+    setSelectionError(null);
+    setSelectionValidation(null);
+    const worker = currentWorkerSelection();
+    if (workerMode === "custom" && !worker) {
+      setSelectionError(
+        workerProvider && workerModel
+          ? "Worker 服务商已停用或模型不在该服务商白名单中，请重新选择"
+          : "请选择 Worker 默认服务商和模型",
+      );
+      return;
+    }
+    const routerLocked = configuration?.routerLockedByEnv === true;
+    if (applyRouter) {
+      if (routerLocked) {
+        setSelectionError("Router 模型由环境变量锁定，请使用「仅保存 Worker 默认」");
+        return;
+      }
+      const router = effectiveModelSelection(routerProvider, routerModel, providers);
+      if (!router) {
+        setSelectionError(
+          routerProvider && routerModel
+            ? "请选择 Router 服务商下的模型"
+            : "请选择 Router Provider 和模型",
+        );
+        return;
+      }
+      setSelectionBusy(true);
+      try {
+        const next = await updateModelConfigurationWithApply({
+          router,
+          worker,
+          applyRouter: true,
+        });
+        applyConfiguration(next);
+        toast.success("默认模型已保存并应用", {
+          description:
+            worker === null
+              ? "Worker 跟随 Router 模型。"
+              : "单独指定的 Worker 默认仅作用于默认 Pi 档案。",
+        });
+        onChanged?.();
+      } catch (cause) {
+        setSelectionError(apiErrorMessage(cause));
+      } finally {
+        setSelectionBusy(false);
+      }
+      return;
+    }
+
+    setSelectionBusy(true);
+    try {
+      // Worker-only save never includes router or applyRouter.
+      const next = await api.updateModelConfiguration({ worker });
+      applyConfiguration(next);
+      toast.success("Worker 默认已保存", {
+        description:
+          worker === null
+            ? "已恢复跟随 Router 模型（worker: null）。"
+            : "单独指定的 Worker 默认仅作用于默认 Pi 档案。",
+      });
+      onChanged?.();
+    } catch (cause) {
+      setSelectionError(apiErrorMessage(cause));
+    } finally {
+      setSelectionBusy(false);
+    }
+  }
+
+  async function validateSelected(): Promise<void> {
+    setSelectionError(null);
+    setSelectionValidation(null);
+    const targetProviderId = workerMode === "custom" ? workerProvider : routerProvider;
+    const targetModel = workerMode === "custom" ? workerModel : routerModel;
+    const provider = providers.find((item) => item.id === targetProviderId);
+    if (!provider || !targetModel || !provider.models.some((item) => item.id === targetModel)) {
+      setSelectionError(
+        workerMode === "custom"
+          ? "请先选择有效的 Worker 服务商和模型"
+          : "Worker 当前跟随 Router，请先选择有效的 Router 服务商和模型",
+      );
+      return;
+    }
+    setSelectionBusy(true);
+    try {
+      const result = await validateSavedProviderModel(provider, targetModel);
+      setSelectionValidation(result);
+      if (!result.ok) {
+        setSelectionError(
+          result.error?.message ?? "模型验证失败，请检查服务商配置与 API Key 后重试",
+        );
+      } else {
+        toast.success("模型连接验证完成");
+      }
+    } catch (cause) {
+      setSelectionError(apiErrorMessage(cause));
+    } finally {
+      setSelectionBusy(false);
+    }
   }
 
   const routerLocked = configuration?.routerLockedByEnv === true;
+  const enabledProviders = providerOptions();
+  const workerProviderMissing =
+    Boolean(workerProvider) && !enabledProviders.some((item) => item.id === workerProvider);
+  const routerProviderMissing =
+    Boolean(routerProvider) && !enabledProviders.some((item) => item.id === routerProvider);
+  const effectiveWorkerLabelModel =
+    workerMode === "custom"
+      ? modelsFor(workerProvider).find((m) => m.id === workerModel)
+      : modelsFor(routerProvider).find((m) => m.id === routerModel);
+  const effectiveWorkerDeclaredImage = effectiveWorkerLabelModel
+    ? (effectiveWorkerLabelModel.input ?? ["text", "image"]).includes("image")
+    : true;
 
   if (loading && !configuration) {
     return (
@@ -456,57 +414,63 @@ export function ModelSettings({
               <EmptyState
                 icon={<Sparkles aria-hidden="true" />}
                 title="还没有服务商"
-                description="添加服务商，配置连接地址、API Key 和可用模型。"
+                description="选择常用服务商或自定义地址，填入 API Key（本地免密网关可勾选无需 API Key），验证通过即可保存。"
               />
             ) : (
-              providers.map((provider) => (
-                <div className="prov" key={provider.id}>
-                  <div className="prov-main">
-                    <h3>
-                      {provider.id}
-                      {provider.enabled ? (
-                        <span className="pill ok">已启用</span>
-                      ) : (
-                        <span className="pill">已停用</span>
-                      )}
-                      {provider.credentialCapability === "none" ? (
-                        <span className="pill">无鉴权</span>
-                      ) : !credentials ? (
-                        <span className="pill">密钥状态未知</span>
-                      ) : credentialIds.has(provider.credentialProviderId) ? (
-                        <span className="pill ok">密钥已保存</span>
-                      ) : (
-                        <span className="pill warn">未保存密钥</span>
-                      )}
-                    </h3>
-                    <p>
-                      {provider.baseUrl} · {API_LABELS[provider.api]} · {provider.models.length}{" "}
-                      个模型
-                    </p>
-                    <div className="models">
-                      {provider.models.map((model) => (
-                        <span className="tagchip" key={model.id}>
-                          {model.name ? `${model.name} · ${model.id}` : model.id}
-                        </span>
-                      ))}
+              providers.map((provider) => {
+                const declaredImageCount = provider.models.filter((model) =>
+                  (model.input ?? ["text", "image"]).includes("image"),
+                ).length;
+                return (
+                  <div className="prov" key={provider.id}>
+                    <div className="prov-main">
+                      <h3>
+                        {provider.id}
+                        {provider.enabled ? (
+                          <span className="pill ok">已启用</span>
+                        ) : (
+                          <span className="pill">已停用</span>
+                        )}
+                        {provider.credentialCapability === "none" ? (
+                          <span className="pill">无鉴权</span>
+                        ) : !credentials ? (
+                          <span className="pill">密钥状态未知</span>
+                        ) : credentialIds.has(provider.credentialProviderId) ? (
+                          <span className="pill ok">密钥已保存</span>
+                        ) : (
+                          <span className="pill warn">未保存密钥</span>
+                        )}
+                      </h3>
+                      <p>
+                        {provider.baseUrl} · {API_LABELS[provider.api]} · {provider.models.length}{" "}
+                        个模型（{declaredImageCount} 个声明支持图片）
+                      </p>
+                      <div className="models">
+                        {provider.models.map((model) => (
+                          <span className="tagchip" key={model.id}>
+                            {model.name ? `${model.name} · ${model.id}` : model.id}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="prov-actions">
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        onClick={() => openEditor(provider)}
+                      >
+                        <Pencil aria-hidden="true" />
+                        编辑
+                      </button>
                     </div>
                   </div>
-                  <div className="prov-actions">
-                    <button
-                      type="button"
-                      className="btn ghost sm"
-                      onClick={() => openEditor(provider)}
-                    >
-                      <Pencil aria-hidden="true" />
-                      编辑
-                    </button>
-                  </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </section>
       )}
+
       {editorOpen && (
         <section className="card" aria-labelledby="model-editor-title">
           <div className="card-h">
@@ -515,216 +479,25 @@ export function ModelSettings({
               {selectedProvider ? `编辑 ${selectedProvider.id}` : "添加服务商"}
             </h2>
             <span className="spacer" />
-            <button type="button" className="btn ghost sm" disabled={busy} onClick={closeEditor}>
+            <button type="button" className="btn ghost sm" onClick={closeEditor}>
               <X aria-hidden="true" />
               收起
             </button>
           </div>
-          <fieldset className="card-b provider-editor" disabled={busy}>
-            {!editingId && (
-              <label className="field">
-                <span>服务商预设</span>
-                <Select
-                  value={presetValue}
-                  aria-label="选择服务商预设"
-                  onChange={(event) => applyPreset(event.target.value)}
-                >
-                  <option value={CUSTOM_PRESET_ID}>自定义</option>
-                  {PROVIDER_PRESETS.map((preset) => (
-                    <option key={preset.id} value={preset.id}>
-                      {preset.label}
-                    </option>
-                  ))}
-                </Select>
-              </label>
-            )}
-            <div className="sp-form-grid">
-              <label className="field">
-                <span>服务商 ID</span>
-                <input
-                  className="input"
-                  value={draft.id}
-                  disabled={Boolean(editingId)}
-                  onChange={(event) => updateDraft({ id: event.target.value })}
-                />
-              </label>
-              <label className="field">
-                <span>API 类型</span>
-                <Select
-                  value={draft.api}
-                  aria-label="API 类型"
-                  onChange={(event) => updateDraft({ api: event.target.value as WorkerModelApi })}
-                >
-                  <option value="openai-completions">OpenAI 兼容</option>
-                  <option value="anthropic-messages">Anthropic Messages</option>
-                </Select>
-              </label>
-              <label className="field span-2">
-                <span>Base URL</span>
-                <input
-                  className="input"
-                  aria-label="Base URL"
-                  placeholder="https://api.example.com/v1"
-                  value={draft.baseUrl}
-                  spellCheck={false}
-                  onChange={(event) => updateDraft({ baseUrl: event.target.value })}
-                />
-                <small className="muted">使用 HTTPS；仅本机回环地址支持 HTTP。</small>
-                {draft.baseUrl.includes("{WorkspaceId}") && (
-                  <small className="muted">
-                    将 {"{WorkspaceId}"} 替换为百炼业务空间 ID；API Key 必须与所选地域一致。
-                  </small>
-                )}
-              </label>
-
-              <div className="field span-2">
-                <div className="provider-key-label">
-                  <strong>{authenticated ? "API Key" : "无鉴权"}</strong>
-                  {authenticated && saved && <span className="pill ok">已保存</span>}
-                  <label className="sp-check">
-                    <input
-                      type="checkbox"
-                      checked={!authenticated}
-                      onChange={(event) => {
-                        clearKey();
-                        updateDraft({
-                          credentialCapability: event.target.checked
-                            ? "none"
-                            : selectedProvider?.credentialCapability === "scoped"
-                              ? "scoped"
-                              : "main_only",
-                        });
-                      }}
-                    />
-                    无需 API Key
-                  </label>
-                </div>
-                {authenticated ? (
-                  <>
-                    <div className="input-affix">
-                      <input
-                        className="input"
-                        type={secretVisible ? "text" : "password"}
-                        value={secret}
-                        autoComplete="off"
-                        aria-label="服务商 API Key"
-                        disabled={!canStore}
-                        placeholder={saved ? "留空沿用已保存的密钥" : "粘贴 API Key"}
-                        onChange={(event) => setSecret(event.target.value)}
-                      />
-                      <button
-                        type="button"
-                        className="ibtn"
-                        aria-label={secretVisible ? "隐藏密钥" : "显示密钥"}
-                        title={secretVisible ? "隐藏密钥" : "显示密钥"}
-                        onClick={() => setSecretVisible((current) => !current)}
-                      >
-                        {secretVisible ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
-                      </button>
-                    </div>
-                    <small className="muted">
-                      {canStore
-                        ? "密钥保存在系统安全存储中，不会回显。"
-                        : "仅桌面应用可写入安全存储。当前只能保存非密钥配置。"}
-                    </small>
-                  </>
-                ) : (
-                  <small className="muted">
-                    无鉴权网关首版只支持隧道模式，禁止直连档案。请求不读取也不发送密钥。
-                  </small>
-                )}
-              </div>
-            </div>
-            <ProviderModels models={draft.models} onChange={(models) => updateDraft({ models })} />
-            <details className="provider-advanced">
-              <summary>高级设置 · 启用状态与凭据</summary>
-              <div className="sp-form-grid">
-                <div className="row sp-row-inline">
-                  <div className="row-main">
-                    <strong>启用此配置</strong>
-                    <span>停用后不会出现在默认模型的选择列表里。</span>
-                  </div>
-                  <div className="row-ctl">
-                    <button
-                      type="button"
-                      className="switch"
-                      role="switch"
-                      aria-checked={draft.enabled}
-                      aria-label="启用此服务商配置"
-                      onClick={() => updateDraft({ enabled: !draft.enabled })}
-                    />
-                  </div>
-                </div>
-                {authenticated && (
-                  <>
-                    <label className="field">
-                      <span>直连 Worker 凭据</span>
-                      <Select
-                        aria-label="直连 Worker 凭据"
-                        value={draft.credentialCapability}
-                        onChange={(event) =>
-                          updateDraft({
-                            credentialCapability: event.target.value as ModelCredentialCapability,
-                          })
-                        }
-                      >
-                        <option value="main_only">仅主密钥</option>
-                        <option value="scoped">可签发子密钥</option>
-                      </Select>
-                      <small className="muted">
-                        {draft.credentialCapability === "scoped"
-                          ? "直连时使用独立子密钥。"
-                          : "直连时 Worker 会收到主密钥。"}
-                      </small>
-                    </label>
-                    <label className="field">
-                      <span>密钥引用 ID</span>
-                      <input
-                        className="input"
-                        placeholder={draft.id || "默认与服务商 ID 相同"}
-                        value={draft.credentialProviderId}
-                        onChange={(event) => {
-                          clearKey();
-                          updateDraft({ credentialProviderId: event.target.value });
-                        }}
-                      />
-                      <small className="muted">
-                        {keyImpact || "需要共享密钥时，填写已有引用 ID。"}
-                      </small>
-                    </label>
-                    {saved && canStore && (
-                      <div className="sp-actions">
-                        <button
-                          type="button"
-                          className="btn ghost sm"
-                          onClick={() => {
-                            setConfirmError(null);
-                            setCredentialToRemove(credentialId);
-                          }}
-                        >
-                          删除已保存的密钥
-                        </button>
-                      </div>
-                    )}
-                  </>
-                )}
-              </div>
-            </details>
-            {providerError && <ErrorState title="保存未完成" message={providerError} />}
-            <div className="sp-actions sp-editor-actions">
-              <button
-                type="button"
-                className="btn primary"
-                disabled={busy}
-                onClick={() => void saveProvider()}
-              >
-                {busy ? "保存中…" : "保存配置"}
-              </button>
-              <button type="button" className="btn ghost" onClick={closeEditor}>
-                取消
-              </button>
-            </div>
-          </fieldset>
+          <div className="card-b provider-editor">
+            <ModelConnectionForm
+              key={selectedProvider?.id ?? "new"}
+              bridge={bridge}
+              providers={providers}
+              initialProvider={selectedProvider}
+              initialPresetId="custom"
+              initialModel={editingInitialModel}
+              submitLabel="验证并保存"
+              testLabel="仅测试连接"
+              onSaved={handleProviderSaved}
+              onCancel={closeEditor}
+            />
+          </div>
         </section>
       )}
 
@@ -735,60 +508,28 @@ export function ModelSettings({
           <span className="spacer" />
           {routerRunning && <span className="pill warn">Router 会话运行中</span>}
         </div>
-        <div className="card-b tight">
-          <div className="row">
-            <div className="row-main">
-              <strong>Worker 默认模型</strong>
-              <span>执行桌面任务的 Worker 使用，必须支持图片输入。</span>
-            </div>
-            <div className="row-ctl model-pick">
-              <Select
-                value={workerProvider}
-                aria-label="Worker 默认服务商"
-                onChange={(event) => changeWorkerProvider(event.target.value)}
-              >
-                <option value="">选择服务商</option>
-                {providerOptions().map((provider) => (
-                  <option key={provider.id} value={provider.id}>
-                    {provider.id}
-                  </option>
-                ))}
-              </Select>
-              <Select
-                value={workerModel}
-                aria-label="Worker 默认模型"
-                onChange={(event) => {
-                  setWorkerModel(event.target.value);
-                  setSelectionError(null);
-                }}
-              >
-                <option value="">选择模型</option>
-                {modelsFor(workerProvider).map((model) => (
-                  <option key={model.id} value={model.id}>
-                    {model.name ? `${model.name} · ${model.id}` : model.id}
-                  </option>
-                ))}
-              </Select>
-            </div>
-          </div>
+        <div className="card-b tight model-default-body">
           <div className="row">
             <div className="row-main">
               <strong>Router 模型</strong>
               <span>
                 {routerLocked
                   ? "由环境变量锁定，界面只能查看。"
-                  : "主会话使用；切换后会在空闲时重建会话。"}
+                  : "主会话默认使用；保存并应用后，Router 空闲时会使用新模型。"}
               </span>
             </div>
             <div className="row-ctl model-pick">
               <Select
                 value={routerProvider}
                 aria-label="Router 服务商"
-                disabled={routerLocked}
+                disabled={routerLocked || selectionBusy}
                 onChange={(event) => changeRouterProvider(event.target.value)}
               >
                 <option value="">选择服务商</option>
-                {providerOptions().map((provider) => (
+                {routerProviderMissing && (
+                  <option value={routerProvider}>{routerProvider}（已停用或不可用）</option>
+                )}
+                {enabledProviders.map((provider) => (
                   <option key={provider.id} value={provider.id}>
                     {provider.id}
                   </option>
@@ -797,10 +538,11 @@ export function ModelSettings({
               <Select
                 value={routerModel}
                 aria-label="Router 模型"
-                disabled={routerLocked}
+                disabled={routerLocked || selectionBusy}
                 onChange={(event) => {
                   setRouterModel(event.target.value);
                   setSelectionError(null);
+                  setSelectionValidation(null);
                 }}
               >
                 <option value="">选择模型</option>
@@ -812,24 +554,104 @@ export function ModelSettings({
               </Select>
             </div>
           </div>
+
+          <div className="model-worker-default">
+            <div className="model-worker-default-head">
+              <strong>Worker 默认模型</strong>
+              <span className="muted small">
+                普通用户保持跟随 Router 即可；单独指定仅覆盖默认 Pi 档案。
+              </span>
+            </div>
+            <div className="model-worker-modes" role="radiogroup" aria-label="Worker 模型来源">
+              <label className="mc-radio-option">
+                <input
+                  type="radio"
+                  name="worker-default-mode"
+                  checked={workerMode === "follow"}
+                  disabled={selectionBusy}
+                  onChange={() => switchWorkerMode("follow")}
+                />
+                <span>跟随 Router 模型（推荐，Worker 默认为空）</span>
+              </label>
+              <label className="mc-radio-option">
+                <input
+                  type="radio"
+                  name="worker-default-mode"
+                  checked={workerMode === "custom"}
+                  disabled={selectionBusy}
+                  onChange={() => switchWorkerMode("custom")}
+                />
+                <span>单独指定 Worker 模型</span>
+              </label>
+            </div>
+            {workerMode === "custom" && (
+              <div className="model-pick model-worker-pick">
+                <Select
+                  value={workerProvider}
+                  aria-label="Worker 默认服务商"
+                  disabled={selectionBusy}
+                  onChange={(event) => changeWorkerProvider(event.target.value)}
+                >
+                  <option value="">选择服务商</option>
+                  {workerProviderMissing && (
+                    <option value={workerProvider}>{workerProvider}（已停用或不可用）</option>
+                  )}
+                  {enabledProviders.map((provider) => (
+                    <option key={provider.id} value={provider.id}>
+                      {provider.id}
+                    </option>
+                  ))}
+                </Select>
+                <Select
+                  value={workerModel}
+                  aria-label="Worker 默认模型"
+                  disabled={selectionBusy}
+                  onChange={(event) => {
+                    setWorkerModel(event.target.value);
+                    setSelectionError(null);
+                    setSelectionValidation(null);
+                  }}
+                >
+                  <option value="">选择模型</option>
+                  {modelsFor(workerProvider).map((model) => (
+                    <option key={model.id} value={model.id}>
+                      {model.name ? `${model.name} · ${model.id}` : model.id}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+            )}
+            {!effectiveWorkerDeclaredImage && (
+              <p className="sp-note">
+                当前生效模型按配置声明仅支持文本输入；读取屏幕截图的虚拟机任务可能不可用。
+              </p>
+            )}
+          </div>
+
+          {selectionValidation?.ok && (
+            <ModelCapabilityResult
+              result={selectionValidation}
+              fallbackModel={selectionValidation.model ?? undefined}
+            />
+          )}
           {selectionError && <ErrorState title="默认模型设置没有完成" message={selectionError} />}
-          <div className="sp-actions sp-block-actions">
+          <div className="sp-actions sp-block-actions model-default-actions">
             <button
               type="button"
-              className="btn secondary"
-              disabled={busy || routerRunning || routerLocked}
+              className="btn primary"
+              disabled={selectionBusy || routerRunning || routerLocked}
               onClick={() => void saveSelection(true)}
             >
               {routerRunning
-                ? "Router 运行中，暂不可应用"
+                ? "Router 处理中，稍候再应用"
                 : routerLocked
                   ? "Router 已锁定"
                   : "保存并应用"}
             </button>
             <button
               type="button"
-              className="btn ghost"
-              disabled={busy}
+              className="btn secondary"
+              disabled={selectionBusy}
               onClick={() => void saveSelection(false)}
             >
               仅保存 Worker 默认
@@ -837,7 +659,7 @@ export function ModelSettings({
             <button
               type="button"
               className="btn ghost"
-              disabled={busy || !workerProvider || !workerModel}
+              disabled={selectionBusy}
               onClick={() => void validateSelected()}
             >
               验证 Worker 模型
@@ -845,57 +667,6 @@ export function ModelSettings({
           </div>
         </div>
       </section>
-
-      <ConfirmDialog
-        open={credentialToRemove !== null}
-        title="删除长期密钥？"
-        description={
-          credentialToRemove
-            ? `将删除系统安全存储中 ${credentialToRemove} 的 API Key。删除后，该服务商的模型请求会立即失败，直到重新保存密钥。${keyImpact}`
-            : ""
-        }
-        confirmLabel="删除密钥"
-        danger
-        busy={busy}
-        error={confirmError}
-        onConfirm={() => {
-          if (credentialToRemove) void removeCredential(credentialToRemove);
-        }}
-        onCancel={() => {
-          setCredentialToRemove(null);
-          setConfirmError(null);
-        }}
-      />
-
-      <ConfirmDialog
-        open={confirmReplaceCredential}
-        title={newKey ? "确认保存新密钥？" : "确认沿用已有密钥？"}
-        description={
-          (newKey
-            ? "将为 " +
-              draft.baseUrl +
-              " 保存新密钥。" +
-              (selectedProvider?.baseUrl !== draft.baseUrl &&
-              selectedProvider?.credentialProviderId === credentialId
-                ? "原密钥将保留在旧引用中。"
-                : "同一引用中的旧密钥将被替换。")
-            : "将向 " +
-              draft.baseUrl +
-              " 发送引用 " +
-              credentialId +
-              " 对应的密钥。请确认该地址可信。") + keyImpact
-        }
-        confirmLabel="确认保存"
-        busy={busy}
-        onConfirm={() => void saveProvider(true)}
-        onCancel={() => setConfirmReplaceCredential(false)}
-      />
     </div>
   );
-}
-
-function fallbackSelection(providers: ModelProviderView[]): ModelSelection | null {
-  const provider = providers.find((candidate) => candidate.enabled);
-  const model = provider?.models[0];
-  return provider && model ? { providerId: provider.id, model: model.id } : null;
 }

@@ -108,6 +108,10 @@ import type {
   ModelAnalyticsResponse,
   ModelConfigurationUpdate,
   ModelConfigurationView,
+  ModelDiscoveryRequest,
+  ModelDiscoveryResult,
+  ModelDraftValidationRequest,
+  ModelDraftValidationResult,
   ModelProviderUpsert,
   ModelProviderView,
   ModelValidationRequest,
@@ -738,9 +742,31 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(body),
     }),
+  deleteModelProvider: (id: string) =>
+    apiFetch<{ deleted: true; id: string }>(`/api/v1/models/providers/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
   validateModel: (body: ModelValidationRequest = {}) =>
     apiFetch<ModelValidationResult>(
       "/api/v1/models/validate",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+      { timeoutMs: null },
+    ),
+  validateModelDraft: (body: ModelDraftValidationRequest) =>
+    apiFetch<ModelDraftValidationResult>(
+      "/api/v1/models/validate-draft",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+      { timeoutMs: null },
+    ),
+  discoverModels: (body: ModelDiscoveryRequest) =>
+    apiFetch<ModelDiscoveryResult>(
+      "/api/v1/models/discover",
       {
         method: "POST",
         body: JSON.stringify(body),

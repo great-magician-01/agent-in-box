@@ -23,6 +23,7 @@ function statusForCode(code: ApiErrorCode): number {
     case "not_found":
       return HttpStatus.NOT_FOUND;
     case "conflict":
+    case "desktop_unavailable":
     case "idempotency_conflict":
     case "lease_conflict":
       return HttpStatus.CONFLICT;

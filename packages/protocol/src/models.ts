@@ -16,11 +16,27 @@ export interface ModelDefinition {
   input?: ModelInputModality[];
 }
 
+/**
+ * What a gateway can do about credentials for direct (offline) use: issue
+ * scoped sub-keys, only a main key, or no authentication at all.
+ */
+export const MODEL_CREDENTIAL_CAPABILITIES = ["scoped", "main_only", "none"] as const;
+export type ModelCredentialCapability = (typeof MODEL_CREDENTIAL_CAPABILITIES)[number];
+
+export function isModelCredentialCapability(value: unknown): value is ModelCredentialCapability {
+  return (
+    typeof value === "string" &&
+    (MODEL_CREDENTIAL_CAPABILITIES as readonly string[]).includes(value)
+  );
+}
+
 export interface ModelProviderView {
   id: string;
   baseUrl: string;
   api: WorkerModelApi;
   credentialProviderId: string;
+  /** Defaults to main_only for providers created before this was recorded. */
+  credentialCapability: ModelCredentialCapability;
   models: ModelDefinition[];
   enabled: boolean;
   createdAt: IsoTimestamp;
@@ -31,6 +47,7 @@ export interface ModelProviderUpsert {
   baseUrl: string;
   api: WorkerModelApi;
   credentialProviderId: string;
+  credentialCapability?: ModelCredentialCapability;
   models: ModelDefinition[];
   enabled?: boolean;
 }

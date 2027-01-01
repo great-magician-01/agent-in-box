@@ -29,6 +29,8 @@ const TASK_STATUS_LABELS: Partial<Record<TaskStatus, string>> = {
   waiting_approval: "等待审批",
   waiting_human: "等待人工处理",
   blocked: "已阻塞",
+  disconnected: "失联",
+  awaiting_acceptance: "待验收",
   completed: "已完成",
   failed: "失败",
   cancelled: "已取消",
@@ -110,6 +112,8 @@ export function notificationForEvent(
         cancelled: ["warning", "任务已取消"],
         waiting_resources: ["warning", "任务等待本机资源"],
         waiting_vm: ["info", "任务等待虚拟机启动"],
+        disconnected: ["warning", "任务失联"],
+        awaiting_acceptance: ["info", "任务待验收"],
       };
       const entry = labels[to];
       if (!entry) return null;
@@ -123,6 +127,47 @@ export function notificationForEvent(
         vmId: task.vmId,
         workerId,
       };
+    }
+    case "task.review_completed": {
+      const verdict = text(input.verdict);
+      const outcome = text(input.outcome);
+      if (verdict === "needs_human") {
+        const gaps = Array.isArray(input.gaps)
+          ? input.gaps
+              .map((gap) => (typeof gap === "string" ? gap : JSON.stringify(gap)))
+              .filter(Boolean)
+              .join("；")
+          : "";
+        return {
+          kind: "task",
+          severity: "warning",
+          title: `验收需要人工裁决：${truncate(task?.objective ?? taskId ?? "", 60)}`,
+          body: truncate(
+            text(input.notes) ?? text(gaps) ?? `任务 ${taskId ?? ""} 等待人工给出验收结论。`,
+            400,
+          ),
+          projectId,
+          taskId,
+          vmId,
+          workerId,
+        };
+      }
+      if (verdict === "rejected" && outcome === "requeued") {
+        return {
+          kind: "task",
+          severity: "info",
+          title: `验收未通过，已安排返工：${truncate(task?.objective ?? taskId ?? "", 50)}`,
+          body: truncate(
+            text(input.reworkInstruction) ?? text(input.notes) ?? "任务已携带返工说明重新排队。",
+            400,
+          ),
+          projectId,
+          taskId,
+          vmId,
+          workerId,
+        };
+      }
+      return null;
     }
     case "task.approval_requested": {
       const actionType = text(input.actionType) ?? "敏感动作";
@@ -253,6 +298,36 @@ export function notificationForEvent(
         vmId,
         workerId,
       };
+    case "router.autonomy_tripped": {
+      const noOps = typeof input.consecutiveNoOps === "number" ? input.consecutiveNoOps : null;
+      return {
+        kind: "router",
+        severity: "warning",
+        title: "Router 自主回合已暂停",
+        body: `Router 连续${noOps !== null ? ` ${noOps} ` : ""}次自主回合没有执行任何操作，已触发熔断；自主决策暂停 30 分钟，期间新事件会保留在队列中。`,
+        projectId,
+        taskId,
+        vmId,
+        workerId,
+      };
+    }
+    case "router.acceptance_stalled": {
+      return {
+        kind: "router",
+        severity: "warning",
+        title: "启动验收多次尝试未成功",
+        body: truncate(
+          `任务 ${taskId ?? "（未知）"} 的启动验收已失败/无结论 ${
+            typeof input.attempts === "number" ? input.attempts : ""
+          } 次，宿主仍在退避重试。最近原因：${text(input.error) ?? "未知"}`,
+          400,
+        ),
+        projectId,
+        taskId,
+        vmId,
+        workerId,
+      };
+    }
     case "router.status_changed": {
       const status = text(input.status);
       if (status !== "failed") return null;

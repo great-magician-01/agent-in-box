@@ -149,6 +149,80 @@ describe("database migrations", () => {
     ).resolves.toMatchObject({ fileName: "" });
   });
 
+  it("creates the agent routing decisions table and indexes", async () => {
+    const tables = (
+      ctx.app.sqlite
+        .prepare("select name from sqlite_master where type = 'table' and name = ?")
+        .all("agent_routing_decisions") as Array<{ name: string }>
+    ).map((row) => row.name);
+    expect(tables).toEqual(["agent_routing_decisions"]);
+    const columns = (
+      ctx.app.sqlite.pragma("table_info(agent_routing_decisions)") as Array<{ name: string }>
+    ).map((column) => column.name);
+    expect(columns).toEqual([
+      "id",
+      "task_id",
+      "conversation_id",
+      "chosen_profile_id",
+      "chosen_engine_type",
+      "worker_id",
+      "required_capabilities_json",
+      "candidates_json",
+      "reason",
+      "created_at",
+    ]);
+    const indexes = (
+      ctx.app.sqlite
+        .prepare("select name from sqlite_master where type = 'index' and tbl_name = ?")
+        .all("agent_routing_decisions") as Array<{ name: string }>
+    ).map((row) => row.name);
+    expect(indexes).toEqual(
+      expect.arrayContaining([
+        "agent_routing_decisions_task_idx",
+        "agent_routing_decisions_created_at_idx",
+      ]),
+    );
+  });
+
+  it("adds the VM edition column defaulting to desktop for existing rows", async () => {
+    const columns = ctx.app.sqlite.pragma("table_info(vm_instances)") as Array<{
+      name: string;
+      notnull: number;
+      dflt_value: string | null;
+    }>;
+    const edition = columns.find((column) => column.name === "edition");
+    expect(edition).toMatchObject({ name: "edition", notnull: 1, dflt_value: "'desktop'" });
+    const seeded = await ctx.app.db
+      .selectFrom("vm_instances")
+      .select(["id", "edition"])
+      .where("id", "=", ctx.vmId)
+      .executeTakeFirstOrThrow();
+    expect(seeded.edition).toBe("desktop");
+    const updated = await ctx.app.db
+      .updateTable("vm_instances")
+      .set({ edition: "server" })
+      .where("id", "=", ctx.vmId)
+      .returning(["edition"])
+      .executeTakeFirstOrThrow();
+    expect(updated.edition).toBe("server");
+  });
+
+  it("upgrades a pre-037 database without losing existing VMs", async () => {
+    ctx.app.sqlite
+      .prepare("delete from schema_migrations where id = '037_vm_instance_edition'")
+      .run();
+    ctx.app.sqlite.prepare("alter table vm_instances drop column edition").run();
+
+    const applied = await ctx.app.migrate();
+    expect(applied).toContain("037_vm_instance_edition");
+    const row = await ctx.app.db
+      .selectFrom("vm_instances")
+      .select(["id", "edition"])
+      .where("id", "=", ctx.vmId)
+      .executeTakeFirstOrThrow();
+    expect(row.edition).toBe("desktop");
+  });
+
   it("is idempotent", async () => {
     const applied = await ctx.app.migrate();
     expect(applied).toEqual([]);

@@ -169,11 +169,24 @@ export interface DataRetentionSettings {
   chatRetentionDays: number;
 }
 
+/**
+ * Opt-in autonomous-turn policy for the host Router. The Router tails task
+ * status outbox events and reacts to them within this budget; disabled by
+ * default so the Router only runs when the user or a bot sends a message.
+ */
+export interface RouterAutonomyPolicy {
+  enabled: boolean;
+  maxTurnsPerHour: number;
+  maxConsecutiveNoOps: number;
+  minIntervalMs: number;
+}
+
 export interface SettingsView {
   resourcePolicy: ResourcePolicy;
   security: SecuritySettings;
   workerLifecycle: WorkerLifecyclePolicy;
   retention: DataRetentionSettings;
+  routerAutonomy: RouterAutonomyPolicy;
   /**
    * True when the stored retention settings were unreadable and `retention`
    * falls back to defaults. Saving a valid value through PATCH repairs it.

@@ -227,6 +227,11 @@ export interface CuaCompleteRequest {
   /** Files to pull to the host after independent evidence verification. */
   artifacts?: CuaArtifactInput[];
   requestId?: string;
+  /**
+   * Optional structured handoff for a successor Worker (done / left / where /
+   * gotchas / next). Untrusted Worker input: the host handler validates it.
+   */
+  handoff?: unknown;
 }
 
 export interface CuaEvidenceResult {

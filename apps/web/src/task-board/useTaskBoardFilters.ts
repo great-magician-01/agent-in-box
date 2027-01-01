@@ -31,6 +31,8 @@ export function useTaskBoardFilters(board: TaskBoardSnapshot | null) {
       all: scopedTasks.length,
       active: 0,
       approval: 0,
+      disconnected: 0,
+      acceptance: 0,
       queued: 0,
       done: 0,
       failed: 0,

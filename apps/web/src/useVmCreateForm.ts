@@ -1,5 +1,10 @@
 import { useMemo, useState } from "react";
-import type { HostInspectionReport, ImageRecord, VmInstanceView } from "@agent-in-box/protocol";
+import type {
+  HostInspectionReport,
+  ImageRecord,
+  VmEdition,
+  VmInstanceView,
+} from "@agent-in-box/protocol";
 import { api } from "./api";
 import { errorMessage } from "./errorMessage";
 import { useMountedRef } from "./useMountedRef";
@@ -17,6 +22,7 @@ export interface VmCreateFormController {
   memoryInput: string;
   diskInput: string;
   seedInput: string;
+  edition: VmEdition;
   createBusy: boolean;
   createError: string | null;
   setCreateError(value: string | null): void;
@@ -25,6 +31,7 @@ export interface VmCreateFormController {
   setMemoryInput(value: string): void;
   setDiskInput(value: string): void;
   setSeedInput(value: string): void;
+  setEdition(value: VmEdition): void;
   selectImage(nextId: string): void;
   createVm(event: React.FormEvent<HTMLFormElement>): Promise<void>;
 }
@@ -48,6 +55,7 @@ export function useVmCreateForm(input: UseVmCreateFormInput): VmCreateFormContro
   const [memoryInput, setMemoryInput] = useState("4");
   const [diskInput, setDiskInput] = useState("20");
   const [seedInput, setSeedInput] = useState("");
+  const [editionInput, setEdition] = useState<VmEdition>("desktop");
   const mountedRef = useMountedRef();
 
   const policy = useMemo(
@@ -59,6 +67,7 @@ export function useVmCreateForm(input: UseVmCreateFormInput): VmCreateFormContro
         memoryInput,
         diskInput,
         seedInput,
+        editionInput,
         availableImages: input.availableImages,
         createBusy,
         supervisorAvailable: input.supervisorAvailable,
@@ -72,6 +81,7 @@ export function useVmCreateForm(input: UseVmCreateFormInput): VmCreateFormContro
       memoryInput,
       diskInput,
       seedInput,
+      editionInput,
       input.availableImages,
       input.host,
       input.hostReserveBytes,
@@ -116,6 +126,7 @@ export function useVmCreateForm(input: UseVmCreateFormInput): VmCreateFormContro
     memoryInput,
     diskInput,
     seedInput,
+    edition: policy.edition,
     createBusy,
     createError,
     setCreateError,
@@ -124,6 +135,7 @@ export function useVmCreateForm(input: UseVmCreateFormInput): VmCreateFormContro
     setMemoryInput,
     setDiskInput,
     setSeedInput,
+    setEdition,
     selectImage,
     createVm,
   };

@@ -123,6 +123,15 @@ export class CuaExecutionService {
     return guardOps.expireIfNeeded(this.deps, taskId);
   }
 
+  /** Extends the current execution deadline by extraMs; best-effort and never throws. */
+  async extendDeadline(taskId: string, executionAttempt: number, extraMs: number): Promise<void> {
+    try {
+      await guardOps.extendDeadline(this.deps, taskId, executionAttempt, extraMs);
+    } catch {
+      // Deadline extension is advisory: stale/missing state must not fail a turn.
+    }
+  }
+
   async observe(
     token: CuaTokenContext,
     input: { actionId?: string } = {},

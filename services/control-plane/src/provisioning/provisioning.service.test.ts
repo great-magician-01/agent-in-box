@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -83,6 +83,14 @@ describe("ProvisioningService", () => {
     const userData = await response.text();
     expect(userData).toContain("#cloud-config");
     expect(userData).toContain("xfce4");
+    expect(userData).toContain("lightdm");
+    expect(userData).toContain("x11-xserver-utils");
+    expect(userData).toContain("dbus-x11");
+    expect(userData).toContain("autologin-user=aib");
+    expect(userData).toContain("name: aib");
+    expect(userData).toContain("/tmp/.X11-unix/X0");
+    expect(userData).toContain("linux-desktop-worker");
+    expect(userData).not.toContain("linux-server-worker");
     expect(userData).toContain("agent-in-box-guest-agent.service");
     expect(userData).toContain("install.sh");
     expect(userData).toContain("--rpc-token-file");
@@ -159,5 +167,84 @@ describe("ProvisioningService", () => {
       .executeTakeFirstOrThrow();
     expect(row.provisioning_state).toBe("ready");
     expect(row.provisioning_message).not.toContain("late failure");
+  });
+
+  it("serves both edition profiles because the assets are shared", () => {
+    expect(service!.availableFor("linux-desktop-worker")).toBe(true);
+    expect(service!.availableFor("linux-server-worker")).toBe(true);
+    expect(service!.availableFor("linux-unknown-worker")).toBe(false);
+    expect(service!.contextFor(ctx.vmId).profile).toBe("linux-desktop-worker");
+    expect(service!.contextFor(ctx.vmId, "linux-server-worker").profile).toBe(
+      "linux-server-worker",
+    );
+  });
+
+  it("accepts a manifest packaged for the server profile", async () => {
+    const manifestPath = path.join(runtimeDir, "manifest.json");
+    const original = JSON.parse(await readFile(manifestPath, "utf8")) as Record<string, unknown>;
+    await writeFile(manifestPath, JSON.stringify({ ...original, profile: "linux-server-worker" }));
+    const second = new ProvisioningService({ dataRoot: ctx.dir } as DatabaseService, ctx.app.db);
+    await second.onModuleInit();
+    try {
+      expect(second.availableFor("linux-desktop-worker")).toBe(true);
+      expect(second.availableFor("linux-server-worker")).toBe(true);
+    } finally {
+      second.onModuleDestroy();
+    }
+  });
+
+  it("serves a headless user-data payload for server-edition VMs", async () => {
+    await ctx.app.db
+      .updateTable("vm_instances")
+      .set({ edition: "server" })
+      .where("id", "=", ctx.vmId)
+      .execute();
+
+    const response = await fetch(`${baseUrl()}user-data`);
+    expect(response.status).toBe(200);
+    const userData = await response.text();
+
+    // Server guests have no display stack at all.
+    for (const desktop of [
+      "xfce4",
+      "lightdm",
+      "x11-xserver-utils",
+      "dbus-x11",
+      "/etc/lightdm",
+      "autologin",
+      "/tmp/.X11-unix",
+      "  - name: aib",
+    ]) {
+      expect(userData, `server user-data must not mention ${desktop}`).not.toContain(desktop);
+    }
+    // Minimal package set, profile marker and the unchanged runtime install.
+    expect(userData).toContain("linux-server-worker");
+    expect(userData).toContain("  - curl");
+    expect(userData).toContain("  - ca-certificates");
+    expect(userData).toContain("agent-in-box-guest-agent.service");
+    expect(userData).toContain("install.sh");
+    expect(userData).toContain("--rpc-token-file");
+    expect(userData).toContain("--cua-extension");
+    expect(userData).toContain("tokens/guest-agent.token");
+    expect(userData).toContain('"${BASE}fail?message=');
+    expect(userData).toContain('"${BASE}ready"');
+    expect(userData).not.toContain("apiKey");
+
+    const installing = await ctx.app.db
+      .selectFrom("vm_instances")
+      .select(["provisioning_state", "provisioning_message"])
+      .where("id", "=", ctx.vmId)
+      .executeTakeFirstOrThrow();
+    expect(installing.provisioning_state).toBe("installing");
+    expect(installing.provisioning_message).toContain("无桌面");
+
+    expect((await fetch(`${baseUrl()}ready`, { method: "POST" })).status).toBe(200);
+    const ready = await ctx.app.db
+      .selectFrom("vm_instances")
+      .select(["provisioning_state", "provisioning_message"])
+      .where("id", "=", ctx.vmId)
+      .executeTakeFirstOrThrow();
+    expect(ready.provisioning_state).toBe("ready");
+    expect(ready.provisioning_message).toContain("无桌面");
   });
 });

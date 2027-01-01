@@ -35,3 +35,7 @@ export * from "./notifications";
 export * from "./task-rules";
 export * from "./replay";
 export * from "./ssh";
+export * from "./agent-profiles";
+export * from "./offline-completion";
+export * from "./agent-routing";
+export * from "./router-governance";

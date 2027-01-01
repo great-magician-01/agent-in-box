@@ -8,7 +8,12 @@ import {
   type SshFileTransferView,
 } from "@agent-in-box/protocol";
 import type { TaskArtifactInput, TaskRecord } from "@agent-in-box/protocol";
-import type { CuaEvidenceResult } from "@agent-in-box/protocol";
+import type {
+  CuaArtifactInput,
+  CuaEvidenceResult,
+  CuaPolicy,
+  TaskHandoffContent,
+} from "@agent-in-box/protocol";
 import { classifyShellCommand } from "@agent-in-box/domain";
 import { PersistenceError, NotFoundError } from "../persistence/errors";
 import { DatabaseService } from "../persistence/database.service";
@@ -18,10 +23,12 @@ import type { DatabaseSchema } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
 import { CuaTokenService, type CuaTokenContext } from "../computer-use/cua-token.service";
 import { CuaExecutionService } from "../computer-use/cua-execution.service";
+import { validateCompletionHandoff } from "../computer-use/cua-execution/complete";
 import type { CuaExecutionDeps } from "../computer-use/cua-execution/context";
 import * as guards from "../computer-use/cua-execution/guards";
 import { validateActionId } from "../computer-use/cua-execution.policy";
 import type { TaskBinding } from "../computer-use/cua-execution/types";
+import { HandoffService } from "../governance/handoff.service";
 import { redactText } from "../security/redaction";
 import { SshConnectionManager } from "./ssh-connection-manager";
 import { SshFileTransferService, type SshPathContext } from "./ssh-file-transfer.service";
@@ -63,6 +70,24 @@ interface BashLineEvent {
 const MAX_BASH_STREAM_BYTES = 32 * 1024 * 1024;
 const MAX_BASH_NDJSON_LINE_BYTES = 4 * 1024 * 1024;
 
+type FileEvidenceInput = { type: "file"; path: string; sha256?: string; sizeBytes?: number };
+type ProcessEvidenceInput = { type: "process"; name: string };
+type OrderedEvidenceInput =
+  { kind: "file"; value: FileEvidenceInput } | { kind: "process"; value: ProcessEvidenceInput };
+
+function offlineArtifactErrorMessage(error: unknown): string {
+  const message = (error instanceof Error ? error.message : String(error)).trim();
+  return redactText(message || "产物拉取失败").slice(0, 500);
+}
+
+interface ValidatedCompletionInput {
+  summary: string;
+  handoff: TaskHandoffContent | null;
+  fileItems: FileEvidenceInput[];
+  procItems: ProcessEvidenceInput[];
+  ordered: OrderedEvidenceInput[];
+}
+
 @Injectable()
 export class WorkspaceExecutionService {
   private readonly logger = new Logger(WorkspaceExecutionService.name);
@@ -79,6 +104,7 @@ export class WorkspaceExecutionService {
     private readonly files: SshFileTransferService,
     private readonly profiles: SshProfileService,
     private readonly targets: SshTargetRuntimeService,
+    private readonly handoffs: HandoffService,
   ) {
     this.deps = cua.executionDeps();
   }
@@ -135,6 +161,85 @@ export class WorkspaceExecutionService {
       throw new PersistenceError("unauthorized", "工作区令牌受众不匹配");
     }
     const binding = await guards.requireBinding(this.deps, token, statuses, "远程工作区");
+    return this.workspaceContextForBinding(binding);
+  }
+
+  /**
+   * Host-internal workspace context for offline completion verification. It
+   * resolves the task/Worker/target relationship from identifiers instead of a
+   * live token row: workspace tokens expire while the host is offline, and a
+   * host restart revokes every previously issued token.
+   */
+  private async offlineWorkspaceContext(token: CuaTokenContext): Promise<WorkspaceContext> {
+    const binding = await this.offlineTaskBinding(token);
+    return this.workspaceContextForBinding(binding);
+  }
+
+  private async offlineTaskBinding(token: CuaTokenContext): Promise<TaskBinding> {
+    const taskId = token.taskId;
+    const executionAttempt = token.executionAttempt;
+    const workerId = token.workerId;
+    const vmId = token.vmId;
+    if (!taskId || executionAttempt === null || !workerId || !vmId) {
+      throw new PersistenceError("conflict", "离线完成核验缺少任务、Worker 或执行代际信息");
+    }
+    const task = await this.deps.tasks.get(taskId);
+    if (!task) throw new PersistenceError("not_found", "任务不存在");
+    if (
+      task.status !== "running" &&
+      task.status !== "disconnected" &&
+      task.status !== "awaiting_acceptance"
+    ) {
+      throw new PersistenceError("conflict", `任务状态 ${task.status} 不允许离线完成核验`);
+    }
+    if (task.attemptCount !== executionAttempt) {
+      throw new PersistenceError("conflict", "任务执行代际已变化，离线完成核验无效");
+    }
+    if (task.assignedWorkerId !== workerId) {
+      throw new PersistenceError("conflict", "任务不是由该 Worker 认领");
+    }
+    if (task.vmId !== vmId) {
+      throw new PersistenceError("conflict", "任务与目标 VM 不一致");
+    }
+    const worker = await this.db
+      .selectFrom("workers")
+      .select(["id", "vm_id"])
+      .where("id", "=", workerId)
+      .executeTakeFirst();
+    if (!worker) throw new PersistenceError("not_found", "Worker 不存在");
+    if (worker.vm_id !== vmId) {
+      throw new PersistenceError("conflict", "Worker 与目标 VM 不一致");
+    }
+    const [vm, bindingRow] = await Promise.all([
+      this.db
+        .selectFrom("vm_instances")
+        .select("storage_root")
+        .where("id", "=", vmId)
+        .executeTakeFirst(),
+      this.db
+        .selectFrom("project_vm_bindings")
+        .select(["guest_workspace_path"])
+        .where("project_id", "=", task.projectId)
+        .where("vm_id", "=", vmId)
+        .executeTakeFirst(),
+    ]);
+    if (!vm) throw new PersistenceError("not_found", "目标 VM 不存在");
+    if (!bindingRow) {
+      throw new PersistenceError("conflict", "项目尚未绑定到该执行目标，无法核验离线完成");
+    }
+    return {
+      task,
+      workerId,
+      vmId,
+      projectId: task.projectId,
+      storageRoot: vm.storage_root,
+      leaseId: "",
+      tokenId: token.id,
+      executionAttempt,
+    };
+  }
+
+  private async workspaceContextForBinding(binding: TaskBinding): Promise<WorkspaceContext> {
     const [vm, cfg] = await Promise.all([
       this.db
         .selectFrom("vm_instances")
@@ -1006,6 +1111,7 @@ export class WorkspaceExecutionService {
       evidence?: unknown;
       artifacts?: unknown;
       requestId?: unknown;
+      handoff?: unknown;
     },
   ): Promise<{ ok: true; taskId: string; completed: true; evidence: CuaEvidenceResult[] }> {
     const requestId = validateActionId(input?.requestId);
@@ -1030,90 +1136,11 @@ export class WorkspaceExecutionService {
       const ctx = await this.workspaceContext(token, ["running"]);
       await this.consumeBudget(ctx);
       const policy = await this.deps.policies.effective(ctx.binding.projectId);
-      const summary = typeof input.summary === "string" ? input.summary.trim() : "";
-      if (!summary || summary.length > 4000) {
-        throw new PersistenceError("validation_failed", "完成摘要必须为 1～4000 个字符");
-      }
-      if (!policy.credentials.allowInGuest && /api[_-]?key|secret|password/i.test(summary)) {
-        throw new PersistenceError(
-          "validation_failed",
-          "完成摘要包含疑似凭据关键词，请改用不含秘密的说明",
-        );
-      }
-      if (
-        !Array.isArray(input.evidence) ||
-        input.evidence.length === 0 ||
-        input.evidence.length > 8
-      ) {
-        throw new PersistenceError(
-          "validation_failed",
-          "完成证据必须包含 1～8 个 file 或 process 断言（不支持截图）",
-        );
-      }
-
-      type FileEvidenceInput = { type: "file"; path: string; sha256?: string; sizeBytes?: number };
-      type ProcessEvidenceInput = { type: "process"; name: string };
-      const fileItems: FileEvidenceInput[] = [];
-      const procItems: ProcessEvidenceInput[] = [];
-      const ordered: Array<
-        | { kind: "file"; value: FileEvidenceInput }
-        | { kind: "process"; value: ProcessEvidenceInput }
-      > = [];
-      for (const raw of input.evidence) {
-        if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-          throw new PersistenceError("validation_failed", "证据项必须是对象");
-        }
-        const item = raw as Record<string, unknown>;
-        if (item.type === "screenshot") {
-          throw new PersistenceError(
-            "validation_failed",
-            "SSH 远程目标不支持截图证据，请提供 file 或 process 证据",
-          );
-        }
-        if (item.type === "file") {
-          if (typeof item.path !== "string" || !item.path)
-            throw new PersistenceError("validation_failed", "file 证据缺少 path");
-          const p = assertWorkspaceFilePath(
-            item.path,
-            ctx.pathContext.workspaceRoot,
-            ctx.pathContext.allowedRoots,
-          );
-          const sha = typeof item.sha256 === "string" ? item.sha256.toLowerCase() : undefined;
-          if (sha !== undefined && !/^[a-f0-9]{64}$/.test(sha))
-            throw new PersistenceError("validation_failed", "file 证据 sha256 格式无效");
-          const size = item.sizeBytes === undefined ? undefined : item.sizeBytes;
-          if (
-            size !== undefined &&
-            (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0)
-          ) {
-            throw new PersistenceError("validation_failed", "file 证据 sizeBytes 必须是非负整数");
-          }
-          if (size === undefined && !sha)
-            throw new PersistenceError(
-              "validation_failed",
-              "file 证据至少需要 sizeBytes 或 sha256 之一",
-            );
-          if (size !== undefined && size > policy.fileExchange.maxBytes)
-            throw new PersistenceError("validation_failed", "file 证据大小超过项目策略上限");
-          const entry: FileEvidenceInput = {
-            type: "file",
-            path: p,
-            ...(sha ? { sha256: sha } : {}),
-            ...(size !== undefined ? { sizeBytes: size } : {}),
-          };
-          fileItems.push(entry);
-          ordered.push({ kind: "file", value: entry });
-        } else if (item.type === "process") {
-          const name = typeof item.name === "string" ? item.name : "";
-          if (!/^[A-Za-z0-9_.:+-]{1,100}$/.test(name))
-            throw new PersistenceError("validation_failed", "process 证据 name 必须为精确进程名");
-          const entry: ProcessEvidenceInput = { type: "process", name };
-          procItems.push(entry);
-          ordered.push({ kind: "process", value: entry });
-        } else {
-          throw new PersistenceError("validation_failed", `不支持的证据类型：${String(item.type)}`);
-        }
-      }
+      const { summary, handoff, fileItems, procItems, ordered } = this.validateCompletionInput(
+        ctx,
+        policy,
+        input,
+      );
 
       const execution = await guards.execution(this.deps, ctx.binding.task.id);
       if (!execution) throw new PersistenceError("conflict", "任务没有执行状态记录");
@@ -1138,88 +1165,7 @@ export class WorkspaceExecutionService {
         throw new PersistenceError("conflict", "完成证据校验次数已达上限，任务已阻塞");
       }
 
-      // Independent verification executed by fixed remote verify script on bundled node.
-      const paths = await this.targets.getRemoteHelperPaths(ctx.binding.vmId);
-      const payload = {
-        allowedRoots: ctx.pathContext.allowedRoots,
-        files: fileItems.map((f, index) => ({ id: `f${index}`, path: f.path })),
-        processes: procItems.map((p, index) => ({ id: `p${index}`, name: p.name })),
-      };
-      const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64");
-      const verifyRes = await this.connections.exec(
-        ctx.binding.vmId,
-        `${posixQuote(paths.nodeBin)} ${posixQuote(paths.verifyEvidence)} ${posixQuote(payloadB64)}`,
-        { timeoutMs: 45_000, maxOutputBytes: 128 * 1024 },
-      );
-      let parsedVerify: {
-        ok?: boolean;
-        files?: Array<{
-          id: string;
-          ok: boolean;
-          realPath?: string;
-          sizeBytes?: number;
-          sha256?: string;
-          error?: string;
-        }>;
-        processes?: Array<{ id: string; name: string; pids: number[] }>;
-      };
-      try {
-        parsedVerify = JSON.parse(verifyRes.stdout.trim()) as typeof parsedVerify;
-      } catch {
-        throw new PersistenceError(
-          "unavailable",
-          `远端证据校验脚本返回异常：${scrubSshError(verifyRes.stderr || verifyRes.stdout, [], 500)}`,
-        );
-      }
-      if (
-        !parsedVerify?.ok ||
-        !Array.isArray(parsedVerify.files) ||
-        !Array.isArray(parsedVerify.processes)
-      ) {
-        throw new PersistenceError("unavailable", "远端证据校验脚本未完成");
-      }
-      const fileById = new Map(parsedVerify.files.map((f) => [f.id, f]));
-      const procById = new Map(parsedVerify.processes.map((p) => [p.id, p]));
-      const evidenceResults: CuaEvidenceResult[] = ordered.map((entry, idx) => {
-        if (entry.kind === "file") {
-          const r = fileById.get(`f${fileItems.indexOf(entry.value)}`);
-          if (!r || !r.ok || r.sizeBytes === undefined || r.sha256 === undefined) {
-            return {
-              type: "file",
-              verified: false,
-              detail: `远端文件不存在或校验失败（${r?.error ?? "unknown"}）`,
-              path: entry.value.path,
-            };
-          }
-          const realOk =
-            r.realPath !== undefined && posixWithinRoots(r.realPath, ctx.pathContext.allowedRoots);
-          const sizeOk =
-            entry.value.sizeBytes === undefined || entry.value.sizeBytes === r.sizeBytes;
-          const shaOk =
-            entry.value.sha256 === undefined || entry.value.sha256 === r.sha256.toLowerCase();
-          const verified = realOk && sizeOk && shaOk;
-          return {
-            type: "file",
-            verified,
-            detail: verified ? "远端文件大小/SHA-256 独立校验通过" : "远端文件实际值与断言不一致",
-            path: entry.value.path,
-            sha256: r.sha256.toLowerCase(),
-            sizeBytes: r.sizeBytes,
-          };
-        }
-        const r = procById.get(`p${procItems.indexOf(entry.value)}`);
-        const pids = r?.pids ?? [];
-        const verified = pids.length > 0;
-        return {
-          type: "process",
-          verified,
-          detail: verified
-            ? `远端进程 ${entry.value.name} 正在运行（PID ${pids.join(", ")}）`
-            : `未找到名为 ${entry.value.name} 的远端进程`,
-          ...(pids.length > 0 ? { pids } : {}),
-        } as CuaEvidenceResult;
-        void idx;
-      });
+      const evidenceResults = await this.verifyRemoteEvidence(ctx, fileItems, procItems, ordered);
 
       if (!evidenceResults.every((item) => item.verified)) {
         await this.deps.tasks.recordWorkerEvent(ctx.binding.task.id, "worker.completion_rejected", {
@@ -1305,6 +1251,17 @@ export class WorkspaceExecutionService {
           },
         );
         committed = true;
+        if (handoff) {
+          try {
+            await this.handoffs.upsert(current.binding.task.id, current.binding.workerId, handoff);
+          } catch (error) {
+            this.logger.warn(
+              `Task ${current.binding.task.id} completed but storing the handoff failed: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
+          }
+        }
         await this.deps.tasks.recordWorkerEvent(
           current.binding.task.id,
           "worker.completion_verified",
@@ -1333,6 +1290,318 @@ export class WorkspaceExecutionService {
         }
         throw error;
       }
+    });
+  }
+
+  /**
+   * Verifies an offline Worker's completion evidence on its target without
+   * landing the task: no budget, completion attempts, artifacts, handoff or
+   * status changes. The caller persists the verified result itself. Host
+   * internal path: it resolves the task/Worker/target binding directly and
+   * never consults a live token row.
+   */
+  async verifyOfflineCompletion(
+    token: CuaTokenContext,
+    input: {
+      summary?: unknown;
+      evidence?: unknown;
+      artifacts?: unknown;
+      requestId?: unknown;
+      handoff?: unknown;
+    },
+  ): Promise<{
+    summary: string;
+    evidence: CuaEvidenceResult[];
+    handoff: unknown;
+    artifacts: CuaArtifactInput[];
+    artifactsPulled: boolean;
+    artifactError: string | null;
+  }> {
+    const ctx = await this.offlineWorkspaceContext(token);
+    const policy = await this.deps.policies.effective(ctx.binding.projectId);
+    const { summary, handoff, fileItems, procItems, ordered } = this.validateCompletionInput(
+      ctx,
+      policy,
+      input,
+    );
+    const evidence = await this.verifyRemoteEvidence(ctx, fileItems, procItems, ordered);
+    // Artifact failures never invalidate evidence verification; they surface in artifactError.
+    const pulled = await this.pullOfflineArtifacts(ctx, policy, input.artifacts);
+    return { summary, evidence, handoff, ...pulled };
+  }
+
+  private async pullOfflineArtifacts(
+    ctx: WorkspaceContext,
+    policy: CuaPolicy,
+    rawArtifacts: unknown,
+  ): Promise<{
+    artifacts: CuaArtifactInput[];
+    artifactsPulled: boolean;
+    artifactError: string | null;
+  }> {
+    if (rawArtifacts === undefined || rawArtifacts === null) {
+      return { artifacts: [], artifactsPulled: false, artifactError: null };
+    }
+    if (!Array.isArray(rawArtifacts) || rawArtifacts.length > 8) {
+      return {
+        artifacts: [],
+        artifactsPulled: false,
+        artifactError: "artifacts 必须是最多 8 个元素的数组",
+      };
+    }
+    if (rawArtifacts.length === 0) {
+      return { artifacts: [], artifactsPulled: false, artifactError: null };
+    }
+    if (!policy.fileExchange.enabled) {
+      return {
+        artifacts: [],
+        artifactsPulled: false,
+        artifactError: "项目策略禁止文件交换，不能回收产物",
+      };
+    }
+    const declared: CuaArtifactInput[] = [];
+    try {
+      for (const raw of rawArtifacts) {
+        if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+          throw new PersistenceError("validation_failed", "artifact 项无效");
+        }
+        const a = raw as Record<string, unknown>;
+        const p =
+          typeof a.path === "string"
+            ? assertWorkspaceFilePath(
+                a.path,
+                ctx.pathContext.workspaceRoot,
+                ctx.pathContext.allowedRoots,
+              )
+            : "";
+        if (!p) throw new PersistenceError("validation_failed", "artifact 缺少有效 path");
+        const sha = typeof a.sha256 === "string" ? a.sha256.toLowerCase() : "";
+        if (!/^[a-f0-9]{64}$/.test(sha)) {
+          throw new PersistenceError("validation_failed", "artifact 的 sha256 格式无效");
+        }
+        const size = a.sizeBytes;
+        if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0) {
+          throw new PersistenceError("validation_failed", "artifact 的 sizeBytes 必须是非负整数");
+        }
+        if (size > policy.fileExchange.maxBytes) {
+          throw new PersistenceError("validation_failed", "artifact 大小超过项目策略上限");
+        }
+        declared.push({
+          path: p,
+          sha256: sha,
+          sizeBytes: size,
+          ...(typeof a.name === "string" ? { name: a.name } : {}),
+          ...(typeof a.mediaType === "string" ? { mediaType: a.mediaType } : {}),
+        });
+      }
+    } catch (error) {
+      return {
+        artifacts: [],
+        artifactsPulled: false,
+        artifactError: offlineArtifactErrorMessage(error),
+      };
+    }
+
+    const staged: StagedTaskArtifact[] = [];
+    try {
+      for (const declaration of declared) {
+        staged.push(
+          await this.taskFiles.stageArtifact(
+            ctx.binding.task.id,
+            declaration,
+            policy.fileExchange.maxBytes,
+          ),
+        );
+      }
+      const finalized: TaskArtifactInput[] = [];
+      for (const item of staged) finalized.push(await item.finalize());
+      await this.deps.tasks.recordArtifacts(ctx.binding.task.id, finalized, {
+        workerId: ctx.binding.workerId,
+        executionAttempt: ctx.binding.executionAttempt,
+      });
+      return { artifacts: declared, artifactsPulled: true, artifactError: null };
+    } catch (error) {
+      for (const item of staged) await item.discard().catch(() => undefined);
+      return {
+        artifacts: [],
+        artifactsPulled: false,
+        artifactError: offlineArtifactErrorMessage(error),
+      };
+    }
+  }
+
+  /** Shared input validation for task_complete and offline completion verification. */
+  private validateCompletionInput(
+    ctx: WorkspaceContext,
+    policy: CuaPolicy,
+    input: { summary?: unknown; evidence?: unknown; handoff?: unknown },
+  ): ValidatedCompletionInput {
+    const summary = typeof input.summary === "string" ? input.summary.trim() : "";
+    if (!summary || summary.length > 4000) {
+      throw new PersistenceError("validation_failed", "完成摘要必须为 1～4000 个字符");
+    }
+    if (!policy.credentials.allowInGuest && /api[_-]?key|secret|password/i.test(summary)) {
+      throw new PersistenceError(
+        "validation_failed",
+        "完成摘要包含疑似凭据关键词，请改用不含秘密的说明",
+      );
+    }
+    const handoff = validateCompletionHandoff(input.handoff);
+    const rawEvidence = input.evidence;
+    if (!Array.isArray(rawEvidence) || rawEvidence.length === 0 || rawEvidence.length > 8) {
+      throw new PersistenceError(
+        "validation_failed",
+        "完成证据必须包含 1～8 个 file 或 process 断言（不支持截图）",
+      );
+    }
+
+    const fileItems: FileEvidenceInput[] = [];
+    const procItems: ProcessEvidenceInput[] = [];
+    const ordered: OrderedEvidenceInput[] = [];
+    for (const raw of rawEvidence) {
+      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+        throw new PersistenceError("validation_failed", "证据项必须是对象");
+      }
+      const item = raw as Record<string, unknown>;
+      if (item.type === "screenshot") {
+        throw new PersistenceError(
+          "validation_failed",
+          "SSH 远程目标不支持截图证据，请提供 file 或 process 证据",
+        );
+      }
+      if (item.type === "file") {
+        if (typeof item.path !== "string" || !item.path)
+          throw new PersistenceError("validation_failed", "file 证据缺少 path");
+        const p = assertWorkspaceFilePath(
+          item.path,
+          ctx.pathContext.workspaceRoot,
+          ctx.pathContext.allowedRoots,
+        );
+        const sha = typeof item.sha256 === "string" ? item.sha256.toLowerCase() : undefined;
+        if (sha !== undefined && !/^[a-f0-9]{64}$/.test(sha))
+          throw new PersistenceError("validation_failed", "file 证据 sha256 格式无效");
+        const size = item.sizeBytes === undefined ? undefined : item.sizeBytes;
+        if (
+          size !== undefined &&
+          (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0)
+        ) {
+          throw new PersistenceError("validation_failed", "file 证据 sizeBytes 必须是非负整数");
+        }
+        if (size === undefined && !sha)
+          throw new PersistenceError(
+            "validation_failed",
+            "file 证据至少需要 sizeBytes 或 sha256 之一",
+          );
+        if (size !== undefined && size > policy.fileExchange.maxBytes)
+          throw new PersistenceError("validation_failed", "file 证据大小超过项目策略上限");
+        const entry: FileEvidenceInput = {
+          type: "file",
+          path: p,
+          ...(sha ? { sha256: sha } : {}),
+          ...(size !== undefined ? { sizeBytes: size } : {}),
+        };
+        fileItems.push(entry);
+        ordered.push({ kind: "file", value: entry });
+      } else if (item.type === "process") {
+        const name = typeof item.name === "string" ? item.name : "";
+        if (!/^[A-Za-z0-9_.:+-]{1,100}$/.test(name))
+          throw new PersistenceError("validation_failed", "process 证据 name 必须为精确进程名");
+        const entry: ProcessEvidenceInput = { type: "process", name };
+        procItems.push(entry);
+        ordered.push({ kind: "process", value: entry });
+      } else {
+        throw new PersistenceError("validation_failed", `不支持的证据类型：${String(item.type)}`);
+      }
+    }
+    return { summary, handoff, fileItems, procItems, ordered };
+  }
+
+  /** Runs the fixed remote verify-evidence script and maps every item's result. */
+  private async verifyRemoteEvidence(
+    ctx: WorkspaceContext,
+    fileItems: FileEvidenceInput[],
+    procItems: ProcessEvidenceInput[],
+    ordered: OrderedEvidenceInput[],
+  ): Promise<CuaEvidenceResult[]> {
+    // Independent verification executed by fixed remote verify script on bundled node.
+    const paths = await this.targets.getRemoteHelperPaths(ctx.binding.vmId);
+    const payload = {
+      allowedRoots: ctx.pathContext.allowedRoots,
+      files: fileItems.map((f, index) => ({ id: `f${index}`, path: f.path })),
+      processes: procItems.map((p, index) => ({ id: `p${index}`, name: p.name })),
+    };
+    const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64");
+    const verifyRes = await this.connections.exec(
+      ctx.binding.vmId,
+      `${posixQuote(paths.nodeBin)} ${posixQuote(paths.verifyEvidence)} ${posixQuote(payloadB64)}`,
+      { timeoutMs: 45_000, maxOutputBytes: 128 * 1024 },
+    );
+    let parsedVerify: {
+      ok?: boolean;
+      files?: Array<{
+        id: string;
+        ok: boolean;
+        realPath?: string;
+        sizeBytes?: number;
+        sha256?: string;
+        error?: string;
+      }>;
+      processes?: Array<{ id: string; name: string; pids: number[] }>;
+    };
+    try {
+      parsedVerify = JSON.parse(verifyRes.stdout.trim()) as typeof parsedVerify;
+    } catch {
+      throw new PersistenceError(
+        "unavailable",
+        `远端证据校验脚本返回异常：${scrubSshError(verifyRes.stderr || verifyRes.stdout, [], 500)}`,
+      );
+    }
+    if (
+      !parsedVerify?.ok ||
+      !Array.isArray(parsedVerify.files) ||
+      !Array.isArray(parsedVerify.processes)
+    ) {
+      throw new PersistenceError("unavailable", "远端证据校验脚本未完成");
+    }
+    const fileById = new Map(parsedVerify.files.map((f) => [f.id, f]));
+    const procById = new Map(parsedVerify.processes.map((p) => [p.id, p]));
+    return ordered.map((entry): CuaEvidenceResult => {
+      if (entry.kind === "file") {
+        const r = fileById.get(`f${fileItems.indexOf(entry.value)}`);
+        if (!r || !r.ok || r.sizeBytes === undefined || r.sha256 === undefined) {
+          return {
+            type: "file",
+            verified: false,
+            detail: `远端文件不存在或校验失败（${r?.error ?? "unknown"}）`,
+            path: entry.value.path,
+          };
+        }
+        const realOk =
+          r.realPath !== undefined && posixWithinRoots(r.realPath, ctx.pathContext.allowedRoots);
+        const sizeOk = entry.value.sizeBytes === undefined || entry.value.sizeBytes === r.sizeBytes;
+        const shaOk =
+          entry.value.sha256 === undefined || entry.value.sha256 === r.sha256.toLowerCase();
+        const verified = realOk && sizeOk && shaOk;
+        return {
+          type: "file",
+          verified,
+          detail: verified ? "远端文件大小/SHA-256 独立校验通过" : "远端文件实际值与断言不一致",
+          path: entry.value.path,
+          sha256: r.sha256.toLowerCase(),
+          sizeBytes: r.sizeBytes,
+        };
+      }
+      const r = procById.get(`p${procItems.indexOf(entry.value)}`);
+      const pids = r?.pids ?? [];
+      const verified = pids.length > 0;
+      return {
+        type: "process",
+        verified,
+        detail: verified
+          ? `远端进程 ${entry.value.name} 正在运行（PID ${pids.join(", ")}）`
+          : `未找到名为 ${entry.value.name} 的远端进程`,
+        ...(pids.length > 0 ? { pids } : {}),
+      } as CuaEvidenceResult;
     });
   }
 

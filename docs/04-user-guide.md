@@ -9,7 +9,7 @@
 ## 1. 安装与首次启动
 
 1. 在 Windows Host 上运行安装包。当前为 per-user 安装，不需要管理员权限。
-2. 首次启动只需确认或改选数据保存目录，然后选择服务商、填写 API Key 和默认模型。保存时会执行一次最小模型验证；长期凭据保存在宿主 OS 安全存储（Electron `safeStorage`），不会写入 VM。
+2. 首次启动只需确认或改选数据保存目录，然后选择服务商、填写 API Key 和默认模型。保存时会执行一次最小模型验证；长期凭据保存在宿主 OS 安全存储（Electron `safeStorage`），不会写入 VM。SSH 远程目标上的"直连"（云端离线）档案是显式例外：它会把子密钥或主密钥放进远端进程内存（不落盘），见"设置 → Agent 档案"。
 3. 验证通过后直接进入主会话。应用在后台自动准备 QEMU、默认 Linux VM、Guest Runtime 和“我的工作区”；可对话与可执行状态分开显示，任务可以提前排队。
 4. 资源、自动启动、敏感操作审批和关闭行为使用安全默认值，可在高级设置中修改。关闭窗口默认继续在托盘运行。
 5. 只有虚拟化功能、管理员授权、系统重启、网络或模型配置需要用户处理时，后台状态条才显示对应操作。高级“运行环境”页仍可选择已有 QEMU、查看 Supervisor 和执行恢复。
@@ -56,6 +56,7 @@
 - 归档不会删除任务或 Router 历史消息；恢复后仍需重新观察桌面。
 - “设置 → 模型与 API 配置”可以保存多套 Provider（配置名、Base URL、API 类型、模型白名单、凭据引用），并分别选择新 Worker 默认模型和 Router 模型。Router 空闲时可“应用并重启会话”，下一次发送使用新模型；已有 Worker 需要“切换模型（归档并新建会话）”。运行中的 Router 不能切换。
 - 长期 API Key 只通过桌面应用保存到系统安全存储；设置页只显示凭据是否已保存，不读取或回显密钥。
+- "设置 → Agent 档案"里，`credentialMode=direct`（云端离线）的档案可以单独保存一把子密钥（同样在系统安全存储，引用名 `agent_profile:<credentialRef>`）；未配置子密钥时，直连会把该 Provider 的主密钥交给云端进程，界面会明确标出。Provider 的"凭据能力"标明网关能否签子密钥。
 
 ### 插件与 AI 插件开发模式
 
@@ -148,6 +149,7 @@ SSH 远程主机是与本地 QEMU VM 并列的一等执行目标：Worker（Pi�
 - 在档案上点击“添加为执行目标”（或“确保目标存在”）会生成一个 `target_kind='ssh'` 的目标，出现在“虚拟机”列表与项目绑定对话框中，带 SSH 徽标。
 - **启动（连接）**：连接 SSH → 预检系统/架构/glibc/`tar` → 按需通过 SFTP 流式上传自包含运行时包（约 83 MB，含 Node 与 Pi，带大小、SHA-256 与关键文件哈希校验，按内容哈希目录原子激活）→ 启动或复用远端用户态 Supervisor 与 Worker RPC（仅绑远端 `127.0.0.1`）→ 建立本地转发与两条反向隧道 → 确认 Worker RPC 握手支持 `workspace_broker`。远端状态默认放在 `<登录HOME>/.agent-in-box`，可在目标设置中改 `remoteRuntimeRoot` 与附加允许根目录。
 - **停止（断开）**：停止向该目标调度新任务、断开托管连接；远端托管 Worker 进程会被优雅停止（仅对 `/proc/<pid>/cmdline` 精确匹配核实过的 Supervisor PID 发送信号）。**绝不执行关机、断电或重启远端机器**。
+- **远端 Supervisor 环境（受控传递）**：SSH 非交互命令通道不会加载 `.profile` / `.bashrc`，sshd 默认 `PATH` 常缺少 `~/.local/bin`（Claude Code 原生安装的默认目录）。连接时会用包含 `$HOME/.local/bin` 的受控 `PATH` 探测可选的 Claude Code（`claudeBinary` 及由 `claude --version` 解析出的 `claudeVersion`）与浏览器（`browserBinary`），只把这些校验过的字段写入权限 `0600` 的 `supervisor.json`；Supervisor 再把它们透传为 Worker 的 `AGENT_IN_BOX_CLAUDE_BINARY`、`AGENT_IN_BOX_CLAUDE_VERSION`、`AGENT_IN_BOX_BROWSER_BINARY`，Worker `PATH` 固定包含自带 Node 目录、`$HOME/.local/bin` 和系统目录。宿主机上的同名环境变量或 Supervisor 进程环境不会直接透传给 Worker；Worker 预检/浏览器探针命令也会临时带上 `$HOME/.local/bin`。已运行的 Supervisor 在这些启动配置变化时会先核实并停止旧实例再启动新实例，不会继续复用旧环境。
 - 显式停止后 `desiredState` 为 `disconnected`，不会被空闲策略自动拉起；若“按需自动启动”策略开启，新排队的任务可以触发自动连接。
 - 不支持的能力在 UI 中隐藏并在服务端返回明确错误：快照、休眠/恢复、电源关机、VNC/noVNC、Guest 桌面 Computer Use、镜像重装、项目目录备份与恢复。删除目标只删除本地数据库记录与本地令牌文件，**不会删除远端运行时或远端任何文件**。删除连接档案前会先断开其目标，目标保留非密端点快照，之后可“重新绑定”到其他档案（需目标处于停止状态且无活动任务）。
 
@@ -196,3 +198,26 @@ SSH 远程主机是与本地 QEMU VM 并列的一等执行目标：Worker（Pi�
 | `write`/`edit` 报哈希冲突（CAS） | 文件在读取后被外部修改；让 Worker 重新 `read` 后再 `edit` |
 | 命令看起来卡住无输出 | 检查命令是否启动了后台守护进程占用 stdout/stderr 管道；用 `nohup ... >/tmp/x.log 2>&1 </dev/null &` 脱离管道。分页器已由 Broker 注入 `PAGER=cat` 禁用 |
 | 忘记主密钥文件位置 / 数据根恢复后 SSH 密码失效 | 主密钥在配置目录 `ssh-credentials.key`（不是数据根里）；若该文件丢失，数据库中的密文无法解密，需在档案页重新填写密码/私钥 |
+
+## 13. 浏览器工具、服务器版 VM 与 Claude Code 适配器
+
+### 13.1 浏览器工具（目标内已装浏览器）
+
+- 在"设置 → Agent 档案"的能力标签里加上 `browser`，用该档案新建的 Worker 就会带上 11 个 `browser_*` 工具（打开、导航、快照、点击、输入、按键、下拉选择、等待、截图、执行脚本、关闭）。
+- 工具驱动的是**目标里已经安装的** Chrome / Chromium / Edge（无头模式、独立 profile），不经过宿主，也不额外安装任何东西；目标里没有浏览器时，工具会明确报错"目标内没有可用的浏览器"，会话本身照常运行。SSH 目标会在建 Worker 时先探测一次。
+- SSH 连接阶段会按 `chromium`、`chromium-browser`、`google-chrome`、`google-chrome-stable`、`microsoft-edge`、`microsoft-edge-stable` 顺序在 `$HOME/.local/bin` 与系统目录中探测浏览器，把找到的绝对路径作为 `browserBinary` 写入 `supervisor.json` 并传给 Worker 的 `AGENT_IN_BOX_BROWSER_BINARY`；预检探针同样包含 `$HOME/.local/bin`，避免"预检通过但扩展找不到浏览器"的路径不一致。
+- 只能打开 `http`/`https` 页面和空白页；截图只能写入工作目录内的普通文件。
+
+### 13.2 服务器版（无桌面）本地 VM
+
+- 在"虚拟机"页创建 VM 时把"版本"选成"服务器版（无桌面）"。它需要一份注册为 `linux-server-worker` 的镜像；选了别的镜像会明确报错，不会悄悄换成桌面版。镜像要求见 `images/linux-server/README.md`，仓库不自带服务器版镜像。
+- 服务器版 VM 没有图形环境：Worker 只能用文件与命令行工具（`filesystem`、`shell`），可以用纯文本模型；Computer Use 与实时控制台不可用，请求会明确返回"桌面不可用"，不会回退到桌面版。
+- 目前只做了单元测试验证，真实镜像上的首启 provisioning 与 Worker 启动仍需在验收环境确认。
+
+### 13.3 Claude Code 适配器（直连/离线）
+
+- 第一个非 Pi 的 Worker 引擎，首版**只支持直连/离线会话**：目标必须是 SSH 远程主机，Agent 档案的引擎选 `claude-code`，并且 `credentialMode=direct`、`toolPolicy=native`；不满足时创建 Worker 会直接报错。隧道（宿主 Broker）模式不支持。
+- 目标主机上需要装有 Claude Code（默认引擎版本 2.1.358；推荐原生安装到 `~/.local/bin/claude`）。SSH 连接时会在 `$HOME/.local/bin` 与系统 `PATH` 中查找 `claude`：找到后把绝对路径 `claudeBinary` 写入 `supervisor.json`（Supervisor 受控传给 Worker 的 `AGENT_IN_BOX_CLAUDE_BINARY`），并执行 `claude --version` 解析出版本号写入 `claudeVersion`（`AGENT_IN_BOX_CLAUDE_VERSION`）；`--version` 失败或输出无法解析时 `claudeVersion` 回退到默认版本 `2.1.358`，找不到 `claude` 时省略这两个字段、不注册该引擎，不影响 Pi。Worker 的 `PATH` 固定包含 `$HOME/.local/bin`，因此直接依赖 PATH 查找也能命中 `~/.local/bin/claude`。网关必须兼容 Anthropic Messages 协议（模型请求经目标内的回环模型代理，只把代理地址与代理令牌交给 CLI）。Worker 使用 Claude Code 自己的工具在目标工作区内执行；离线完成与待决策事项走同一个本地 MCP 桥（`task_complete`、`request_decision`）。
+- "引导"（steer）和"跟进"（follow-up）在回合进行中由引擎先收下，当前 CLI 回合结束后按到达顺序逐个执行，都算同一个 Worker 回合，全部结束才结束回合（与 Pi 的排队语义一致）；空闲时两者都会被拒绝（空闲或决策暂停后的跟进由宿主直接开新回合）。
+- 取消/超时会先发中断并等 CLI 确认；若 CLI 不响应则强杀进程树，下一次任务用新的 CLI 会话启动——**强杀后该 Worker 的对话上下文会丢失**。宿主不支持恢复离线 Worker（包括 Claude Code Worker），失败的 Worker 请新建。
+- 已知限制：POSIX 上的强杀分支没有在 Linux 实跑；目标内没有 Claude Code 时不会注册该引擎；离线 MCP 令牌在目标内可被 Worker 自己的命令行读取（与 Pi 离线相同）。

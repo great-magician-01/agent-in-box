@@ -12,6 +12,7 @@ import {
 } from "@nestjs/common";
 import type { Kysely } from "kysely";
 import type { ModelRequestRecord, ModelRequestUsage } from "@agent-in-box/protocol";
+import { listenOnFetchSafePort } from "../http/fetch-safe-port";
 import { PersistenceError } from "../persistence/errors";
 import type { DatabaseSchema } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
@@ -116,13 +117,23 @@ export class ModelBrokerService implements OnModuleInit, OnModuleDestroy {
     if (!["127.0.0.1", "127.0.0.2", "localhost", "::1"].includes(this.host)) {
       throw new Error(`Model Broker 只允许绑定回环地址，当前为 ${this.host}`);
     }
-    await new Promise<void>((resolve, reject) => {
-      this.server.once("error", reject);
-      this.server.listen(this.requestedPort, this.host, () => {
-        this.server.off("error", reject);
-        resolve();
+    if (this.requestedPort === 0) {
+      await listenOnFetchSafePort(this.server, {
+        host: this.host,
+        onBlocked: () => {
+          for (const socket of this.sockets) socket.destroy();
+          this.sockets.clear();
+        },
       });
-    });
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        this.server.once("error", reject);
+        this.server.listen(this.requestedPort, this.host, () => {
+          this.server.off("error", reject);
+          resolve();
+        });
+      });
+    }
     this.listening = true;
     this.retentionTask.start();
     // Rate-limit history is keyed by token id. Drop it as soon as the token is
@@ -287,7 +298,10 @@ export class ModelBrokerService implements OnModuleInit, OnModuleDestroy {
     }
     if (token.kind === "worker" && token.taskId) await this.assertTaskActive(token);
     await assertSafeOutboundUrl(provider.baseUrl, { allowLoopback: true });
-    const secret = await this.credentials.getSecret(provider.credentialProviderId);
+    const secret =
+      provider.credentialCapability === "none"
+        ? null
+        : await this.credentials.getSecret(provider.credentialProviderId);
     const state: RequestState = {
       id: randomUUID(),
       token,
@@ -340,13 +354,17 @@ export class ModelBrokerService implements OnModuleInit, OnModuleDestroy {
           const headers: Record<string, string> = {
             accept: headerString(request.headers.accept) ?? "application/json",
             "content-type": "application/json",
-            ...(provider.api === "openai-completions"
-              ? { authorization: `Bearer ${secret}` }
-              : {
-                  "x-api-key": secret,
+            ...(secret !== null
+              ? provider.api === "openai-completions"
+                ? { authorization: `Bearer ${secret}` }
+                : { "x-api-key": secret }
+              : {}),
+            ...(provider.api === "anthropic-messages"
+              ? {
                   "anthropic-version":
                     headerString(request.headers["anthropic-version"]) ?? "2023-06-01",
-                }),
+                }
+              : {}),
           };
           const beta = headerString(request.headers["anthropic-beta"]);
           if (beta) headers["anthropic-beta"] = beta;

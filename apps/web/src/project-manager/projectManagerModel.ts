@@ -65,8 +65,13 @@ export function primaryBindingOf(project: ProjectDetail): ProjectBindingView | n
 
 export function taskTone(status: TaskStatus): string {
   if (status === "completed") return "ok";
-  if (status === "failed") return "bad";
-  if (status === "waiting_approval" || status === "waiting_human" || status === "blocked") {
+  if (status === "failed" || status === "disconnected") return "bad";
+  if (
+    status === "waiting_approval" ||
+    status === "waiting_human" ||
+    status === "blocked" ||
+    status === "awaiting_acceptance"
+  ) {
     return "warn";
   }
   if (status === "running") return "accent";

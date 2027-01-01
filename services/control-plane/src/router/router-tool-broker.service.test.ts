@@ -114,7 +114,40 @@ describe("RouterToolBrokerService", () => {
       .where("conversation_id", "=", harness.conversationId)
       .execute();
     expect(calls).toHaveLength(1);
-    expect(calls[0]).toMatchObject({ tool_name: "list_projects", status: "ok" });
+    expect(calls[0]).toMatchObject({
+      tool_name: "list_projects",
+      status: "ok",
+      turn_id: null,
+    });
+  });
+
+  it("records the routed active turn id on audited tool calls", async () => {
+    const harness = await createHarness();
+    harnesses.push(harness);
+    await harness.ctx.app.db
+      .updateTable("router_sessions")
+      .set({ active_turn_id: "turn-active-1" })
+      .where("conversation_id", "=", harness.conversationId)
+      .execute();
+
+    const response = await fetch(`http://127.0.0.1:${harness.broker.port}/v1/tools/list_projects`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${harness.token}`,
+        "content-type": "application/json",
+      },
+      body: "{}",
+    });
+    expect(response.status).toBe(200);
+    await response.arrayBuffer();
+
+    const calls = await harness.ctx.app.db
+      .selectFrom("router_tool_calls")
+      .selectAll()
+      .where("conversation_id", "=", harness.conversationId)
+      .execute();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ tool_name: "list_projects", turn_id: "turn-active-1" });
   });
 
   it("rejects missing, expired and unknown tool access", async () => {

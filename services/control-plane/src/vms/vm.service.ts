@@ -9,6 +9,7 @@ import type {
   VmActiveWorkerView,
   VmConsole,
   VmCreateRequest,
+  VmEdition,
   VmInstanceView,
   VmListResponse,
   VmPowerState,
@@ -39,6 +40,15 @@ import { SupervisorClient } from "./supervisor.client";
 import { SshTargetRuntimeService } from "../ssh/ssh-target-runtime.service";
 
 const GIB = 1024 * 1024 * 1024;
+/** Upper bound for the per-target Worker memory reserve: 1 TiB. */
+const MAX_MEMORY_RESERVE_BYTES = 1024 * GIB;
+/** Built-in cloud-init profiles; each edition provisions from its own image. */
+const DESKTOP_PROVISIONING_PROFILE = "linux-desktop-worker";
+const SERVER_PROVISIONING_PROFILE = "linux-server-worker";
+
+function provisioningProfileFor(edition: VmEdition): string {
+  return edition === "server" ? SERVER_PROVISIONING_PROFILE : DESKTOP_PROVISIONING_PROFILE;
+}
 
 async function writeToken(file: string): Promise<void> {
   await writeFile(file, randomBytes(32).toString("base64url"), { mode: 0o600, flag: "wx" });
@@ -52,6 +62,8 @@ const ACTIVE_TASK_STATUSES = [
   "waiting_approval",
   "waiting_human",
   "blocked",
+  "disconnected",
+  "awaiting_acceptance",
 ] as const;
 
 export const VM_SERVICE_OPTIONS = Symbol("AGENT_IN_BOX_VM_SERVICE_OPTIONS");
@@ -190,6 +202,10 @@ export class VmService {
     ) {
       throw new PersistenceError("validation_failed", "provisioning 必须是 auto 或 none");
     }
+    if (input.edition !== undefined && input.edition !== "desktop" && input.edition !== "server") {
+      throw new PersistenceError("validation_failed", "edition 必须是 desktop 或 server");
+    }
+    const edition: VmEdition = input.edition ?? "desktop";
     const image = await this.images.get(input.imageId);
     if (image.status !== "available" || !image.localPath || !image.verifiedAt) {
       throw new PersistenceError("conflict", "只有校验通过的 Available 镜像可以创建 VM");
@@ -219,11 +235,21 @@ export class VmService {
     const id = randomUUID();
     const storageRoot = path.join(this.database.layout.vms, id);
     const profile = image.provisioningProfile;
+    const wantsProvisioning = !seedImagePath && input.provisioning !== "none";
+    const expectedProfile = provisioningProfileFor(edition);
+    if (wantsProvisioning && profile && profile !== expectedProfile) {
+      // Each edition provisions only from its own image profile: never fall
+      // back silently to the other edition's cloud-init recipe. Images without
+      // any provisioning profile are plain images and simply get no cloud-init.
+      throw new PersistenceError(
+        "validation_failed",
+        edition === "server"
+          ? `未找到服务器版镜像 ${SERVER_PROVISIONING_PROFILE}；请先导入`
+          : `未找到桌面版镜像 ${DESKTOP_PROVISIONING_PROFILE}；请先导入`,
+      );
+    }
     const autoProvision =
-      !seedImagePath &&
-      input.provisioning !== "none" &&
-      profile === "linux-desktop-worker" &&
-      image.osFamily === "linux";
+      wantsProvisioning && profile === expectedProfile && image.osFamily === "linux";
     let provisioningUrl: string | undefined;
     if (autoProvision) {
       if (!profile || !this.provisioning?.availableFor(profile)) {
@@ -238,7 +264,7 @@ export class VmService {
         writeToken(path.join(storageRoot, "guest-agent.token")),
         writeToken(path.join(storageRoot, "worker-rpc.token")),
       ]);
-      provisioningUrl = this.provisioning.contextFor(id).url;
+      provisioningUrl = this.provisioning.contextFor(id, expectedProfile).url;
     }
     const runtime = await this.supervisor.create({
       id,
@@ -250,7 +276,7 @@ export class VmService {
       cpuCount: input.cpuCount,
       memoryMb: input.memoryGb * 1024,
       diskSizeGb: input.diskGb,
-      desktop: true,
+      desktop: edition !== "server",
       qmpPort: 0,
       sshHostPort: 0,
       guestHostPort: 0,
@@ -263,6 +289,7 @@ export class VmService {
       .values({
         id,
         name,
+        edition,
         image_id: image.id,
         os_family: image.osFamily,
         cpu_count: input.cpuCount,
@@ -275,7 +302,9 @@ export class VmService {
         last_started_at: null,
         provisioning_state: provisioningUrl ? "waiting" : "none",
         provisioning_message: provisioningUrl
-          ? "VM 已创建；首次启动时由 cloud-init 安装桌面与 Worker"
+          ? edition === "server"
+            ? "VM 已创建；首次启动时由 cloud-init 安装 Guest Agent 与 Worker（无桌面）"
+            : "VM 已创建；首次启动时由 cloud-init 安装桌面与 Worker"
           : null,
         provisioning_started_at: null,
       })
@@ -342,6 +371,20 @@ export class VmService {
     const vm = await this.requireVm(id);
     if (vm.targetKind === "ssh") return this.start(id);
     return this.action(id, () => this.supervisor.resume(id));
+  }
+
+  async setMemoryReserve(id: string, bytes: number): Promise<VmInstanceView> {
+    if (!Number.isInteger(bytes) || bytes < 0 || bytes > MAX_MEMORY_RESERVE_BYTES) {
+      throw new PersistenceError("validation_failed", "内存保留量必须是 0～1 TiB 之间的整数字节");
+    }
+    // VMs and SSH targets share vm_instances, so the same write path covers both.
+    await this.requireVm(id);
+    await this.db
+      .updateTable("vm_instances")
+      .set({ memory_reserve_bytes: bytes })
+      .where("id", "=", id)
+      .execute();
+    return this.get(id);
   }
 
   async delete(id: string): Promise<{ deleted: true; vmId: string }> {
@@ -459,6 +502,12 @@ export class VmService {
       throw new PersistenceError(
         "validation_failed",
         "SSH 远程主机没有图形桌面控制台，请使用交互式 SSH 终端接口",
+      );
+    }
+    if (vm.edition === "server") {
+      throw new PersistenceError(
+        "validation_failed",
+        "服务器版 VM 没有桌面，没有图形控制台；请使用 SSH 访问该 VM",
       );
     }
     const revision = this.nextRevision(id);

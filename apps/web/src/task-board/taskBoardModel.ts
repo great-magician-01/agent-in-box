@@ -15,10 +15,12 @@ import {
 import { formatDate, TASK_STATUS_LABELS } from "../format";
 
 export type RunAction = <T>(action: () => Promise<T>, successMessage?: string) => Promise<T | null>;
-export type TaskScope = "all" | "active" | "approval" | "queued" | "done" | "failed";
+export type TaskScope =
+  "all" | "active" | "approval" | "disconnected" | "acceptance" | "queued" | "done" | "failed";
 
 export const DETAIL_TABS = [
   { id: "overview", label: "概览" },
+  { id: "acceptance", label: "验收" },
   { id: "trace", label: "轨迹" },
   { id: "replay", label: "回放" },
   { id: "shots", label: "截图" },
@@ -35,6 +37,8 @@ export const TASK_SCOPES: ReadonlyArray<{ id: TaskScope; label: string }> = [
   { id: "all", label: "全部" },
   { id: "active", label: "进行中" },
   { id: "approval", label: "待审批" },
+  { id: "disconnected", label: "失联" },
+  { id: "acceptance", label: "待验收" },
   { id: "queued", label: "排队" },
   { id: "done", label: "已完成" },
   { id: "failed", label: "失败" },
@@ -44,6 +48,8 @@ export const TASK_SCOPES: ReadonlyArray<{ id: TaskScope; label: string }> = [
 const TASK_SCOPE_STATUSES: Record<Exclude<TaskScope, "all">, readonly TaskStatus[]> = {
   active: ["running", "waiting_human"],
   approval: ["waiting_approval"],
+  disconnected: ["disconnected"],
+  acceptance: ["awaiting_acceptance"],
   queued: ["created", "waiting_resources", "waiting_vm", "queued", "blocked"],
   done: ["completed"],
   failed: ["failed", "cancelled"],
@@ -52,6 +58,8 @@ const TASK_SCOPE_STATUSES: Record<Exclude<TaskScope, "all">, readonly TaskStatus
 export const TASK_SCOPE_KEYS: ReadonlyArray<Exclude<TaskScope, "all">> = [
   "active",
   "approval",
+  "disconnected",
+  "acceptance",
   "queued",
   "done",
   "failed",
@@ -66,6 +74,8 @@ export const STATUS_TONES: Record<TaskStatus, string> = {
   waiting_approval: "warn",
   waiting_human: "warn",
   blocked: "bad",
+  disconnected: "bad",
+  awaiting_acceptance: "warn",
   completed: "ok",
   failed: "bad",
   cancelled: "",
@@ -180,6 +190,10 @@ export function taskHint(task: TaskBoardItem): string {
       return "等待你在虚拟机中完成人工步骤";
     case "blocked":
       return task.errorMessage ?? "执行受阻，可以重新排队";
+    case "disconnected":
+      return task.latestSummary ?? "与目标失联，等待重新连接";
+    case "awaiting_acceptance":
+      return task.latestSummary ?? "等待验收确认";
     case "completed":
       return task.latestSummary ?? "任务已完成";
     case "failed":

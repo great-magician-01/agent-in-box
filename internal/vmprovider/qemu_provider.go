@@ -720,6 +720,8 @@ func buildQemuArgsWithResolver(metadata *vmMetadata, accelerator string, cpuMode
 			// Windows Guest Agent without requiring virtio input drivers.
 			args = append(args, "-vga", "std", "-device", "qemu-xhci", "-device", "usb-tablet")
 		}
+		// Server edition (Desktop == false) attaches no display adapter, GPU or
+		// pointer device; only the serial console and the VNC listener remain.
 	} else {
 		args = append(args, "-drive", "file="+qemuOptionValue(diskPath)+",if=virtio,format=qcow2")
 		if spec.SeedImagePath != "" {
@@ -735,6 +737,8 @@ func buildQemuArgsWithResolver(metadata *vmMetadata, accelerator string, cpuMode
 			// absolute pointer input without requiring a q35 USB controller.
 			args = append(args, "-vga", "none", "-device", "virtio-gpu-pci", "-device", "virtio-tablet-pci")
 		}
+		// Server edition (Desktop == false) adds no -vga, virtio-gpu or
+		// pointer device; the guest boots headless with -display none.
 	}
 	network := fmt.Sprintf("user,id=n0,hostfwd=tcp:%s:%d-:22", hostLoopbackAlias, spec.SSHHostPort)
 	if spec.GuestHostPort > 0 {
@@ -749,8 +753,11 @@ func buildQemuArgsWithResolver(metadata *vmMetadata, accelerator string, cpuMode
 	} else {
 		args = append(args, "-device", "virtio-net-pci,netdev=n0")
 	}
+	// No local QEMU window in either edition. Only desktop VMs expose the VNC
+	// listener below; a server-edition VM has no display, so it has no console
+	// to attach to and must not open a VNC socket.
 	args = append(args, "-display", "none")
-	if state.Transport == transportUnix || state.Transport == transportTLS {
+	if spec.Desktop && (state.Transport == transportUnix || state.Transport == transportTLS) {
 		// VNC is TLS-protected on every platform so no unauthenticated console
 		// listener exists. The control plane terminates VeNCrypt and enforces the
 		// Lease before forwarding input.
@@ -765,7 +772,7 @@ func buildQemuArgsWithResolver(metadata *vmMetadata, accelerator string, cpuMode
 				hostLoopbackAlias, spec.VNCDisplay,
 			),
 		)
-	} else {
+	} else if spec.Desktop {
 		args = append(args,
 			"-vnc", fmt.Sprintf("%s:%d,share=force-shared", hostLoopbackAlias, spec.VNCDisplay),
 		)

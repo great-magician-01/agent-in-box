@@ -1,10 +1,15 @@
 import path from "node:path";
 import {
+  CLAUDE_CODE_ENGINE_VERSION,
+  CLAUDE_CODE_SESSION_FORMAT_VERSION,
+  ClaudeCodeEngine,
   PI_ENGINE_VERSION,
   PI_SESSION_FORMAT_VERSION,
   PiWorkerEngine,
   WorkerRpcServer,
+  resolveClaudeBinary,
   resolvePiLaunch,
+  type WorkerEngine,
 } from "./index";
 
 async function main(): Promise<void> {
@@ -19,6 +24,8 @@ async function main(): Promise<void> {
     "plugin-development-extension.js",
   );
   const workspaceExtensionPath = path.join(__dirname, "..", "extensions", "workspace-extension.js");
+  const offlineExtensionPath = path.join(__dirname, "..", "extensions", "offline-extension.js");
+  const browserExtensionPath = path.join(__dirname, "..", "extensions", "browser-extension.js");
   const piLaunch = resolvePiLaunch();
   const engine = new PiWorkerEngine({
     sessionRoot,
@@ -27,13 +34,31 @@ async function main(): Promise<void> {
     subagentExtensionPath,
     developmentExtensionPath,
     workspaceExtensionPath,
+    offlineExtensionPath,
+    browserExtensionPath,
     ...(extensionPath ? { extensionPaths: [extensionPath] } : {}),
     engineVersion: process.env.AGENT_IN_BOX_PI_VERSION?.trim() || PI_ENGINE_VERSION,
     sessionVersion: PI_SESSION_FORMAT_VERSION,
   });
+  const engines: WorkerEngine[] = [engine];
+  const claudeBinary = resolveClaudeBinary();
+  if (claudeBinary) {
+    engines.push(
+      new ClaudeCodeEngine({
+        sessionRoot,
+        claudeBinary,
+        offlineMcpServerPath: path.join(__dirname, "..", "extensions", "offline-mcp-server.js"),
+        engineVersion:
+          process.env.AGENT_IN_BOX_CLAUDE_VERSION?.trim() || CLAUDE_CODE_ENGINE_VERSION,
+        sessionVersion: CLAUDE_CODE_SESSION_FORMAT_VERSION,
+      }),
+    );
+  }
   const server = new WorkerRpcServer({
-    engine,
+    engines,
+    defaultEngineType: "pi-rpc",
     tokenFile,
+    sessionRoot,
     host: process.env.AGENT_IN_BOX_WORKER_HOST?.trim() || "0.0.0.0",
     port: readPort(process.env.AGENT_IN_BOX_WORKER_PORT),
     engineVersion: process.env.AGENT_IN_BOX_PI_VERSION?.trim() || PI_ENGINE_VERSION,

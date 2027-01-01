@@ -30,6 +30,8 @@ import { KYSELY } from "../persistence/tokens";
 import { ModelBrokerService } from "../models/model-broker.service";
 import { ModelProviderService } from "../models/model-provider.service";
 import { ModelTokenService } from "../models/model-token.service";
+import { MODEL_CREDENTIAL_PROVIDER } from "../models/tokens";
+import type { ModelCredentialProvider } from "../models/credential-provider";
 import { CuaBrokerService } from "../computer-use/cua-broker.service";
 import { CuaExecutionService } from "../computer-use/cua-execution.service";
 import { CuaTokenService } from "../computer-use/cua-token.service";
@@ -45,12 +47,22 @@ import { PluginDevelopmentService } from "../plugins/plugin-development.service"
 import { PeriodicTask } from "../runtime/periodic-task";
 import { WorkerRegistryService } from "./worker-registry.service";
 import { SshTargetRuntimeService } from "../ssh/ssh-target-runtime.service";
+import { AgentProfileService } from "../agents/agent-profile.service";
+import { DecisionRequestService } from "../governance/decision-request.service";
+import { HandoffService } from "../governance/handoff.service";
+import { RouterEventService } from "../governance/router-event.service";
 import { DEFAULT_SYSTEM_PROMPT } from "./worker-runtime.policy";
 import { archiveWorker, switchWorkerModel } from "./worker-runtime/archive";
-import { reconcileRestart, tick as runTick } from "./worker-runtime/claim";
+import {
+  reconcileRestart,
+  scheduleTick,
+  tick as runTick,
+  tickOfflineOutbox,
+} from "./worker-runtime/claim";
 import { createWorker } from "./worker-runtime/create";
 import { createConnectionFactory } from "./worker-runtime/connection";
 import { abortTurn } from "./worker-runtime/lifecycle";
+import { runMemoryPressureMaintenance } from "./worker-runtime/memory-pressure";
 import { followUpWorker, listMessages, promptWorker, steerWorker } from "./worker-runtime/messages";
 import { resumeWorker } from "./worker-runtime/resume";
 import {
@@ -60,8 +72,10 @@ import {
   view,
 } from "./worker-runtime/shared";
 import {
+  OFFLINE_COMPLETION_VERIFIER,
   WORKER_RUNTIME_OPTIONS,
   type ActiveWorker,
+  type OfflineCompletionVerifier,
   type WorkerExecutionExpectation,
   type WorkerGuestConnection,
   type WorkerGuestTarget,
@@ -87,6 +101,8 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
   private readonly busyWorkers = new Set<string>();
   private readonly ctx: WorkerRuntimeContext;
   private readonly tickTask: PeriodicTask;
+  /** Durable Outbox watcher for offline disconnects/reconnects. */
+  private readonly offlineTask: PeriodicTask;
   private ticking = false;
   private stopped = false;
   private lastIdleCheckAt = 0;
@@ -119,6 +135,22 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     conversations?: ConversationRepository,
     @Optional() taskFiles?: TaskFileService,
     @Optional() sshTargets?: SshTargetRuntimeService,
+    @Optional() profiles?: AgentProfileService,
+    @Optional()
+    @Inject(MODEL_CREDENTIAL_PROVIDER)
+    credentials?: ModelCredentialProvider,
+    @Optional()
+    @Inject(DecisionRequestService)
+    decisionRequests?: DecisionRequestService,
+    @Optional()
+    @Inject(HandoffService)
+    handoffs?: HandoffService,
+    @Optional()
+    @Inject(RouterEventService)
+    routerEvents?: RouterEventService,
+    @Optional()
+    @Inject(OFFLINE_COMPLETION_VERIFIER)
+    offlineVerifier?: OfflineCompletionVerifier,
   ) {
     const tickIntervalMs = Math.max(250, options.tickIntervalMs ?? 750);
     const heartbeatIntervalMs = Math.max(1000, options.heartbeatIntervalMs ?? 10_000);
@@ -128,6 +160,8 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     const idleCheckIntervalMs = Math.max(1000, options.idleCheckIntervalMs ?? 10_000);
     const resumeContextRoot =
       options.resumeContextRoot ?? path.join(database.layout.archives, "resume-contexts");
+    const offlineTickIntervalMs = Math.max(1, options.offlineTickIntervalMs ?? 2_000);
+    const decisionPauseTimeoutMs = Math.max(1, options.decisionPauseTimeoutMs ?? 30 * 60_000);
     const state = {
       active: this.active,
       lastTouchAt: this.lastTouchAt,
@@ -135,12 +169,24 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
       ticking: this.ticking,
       stopped: this.stopped,
       lastIdleCheckAt: this.lastIdleCheckAt,
+      offlineOutboxCursor: 0,
+      offlineStartupBoundaryId: 0,
+      offlineOutboxBackfillDone: false,
+      lastOfflineSweepAt: 0,
+      offlinePending: new Map(),
     };
     this.tickTask = new PeriodicTask({
       name: "workers.reconcile",
       intervalMs: tickIntervalMs,
       logger: this.logger,
       task: () => this.tick(),
+    });
+    this.offlineTask = new PeriodicTask({
+      name: "workers.offline",
+      intervalMs: offlineTickIntervalMs,
+      runImmediately: true,
+      logger: this.logger,
+      task: () => tickOfflineOutbox(this.ctx),
     });
     Object.defineProperties(state, {
       ticking: {
@@ -188,6 +234,14 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
       conversations,
       taskFiles,
       ...(sshTargets ? { sshTargets } : {}),
+      ...(profiles ? { profiles } : {}),
+      ...(credentials ? { credentials } : {}),
+      ...(decisionRequests ? { decisionRequests } : {}),
+      ...(handoffs ? { handoffs } : {}),
+      ...(routerEvents ? { routerEvents } : {}),
+      ...((options.offlineVerifier ?? offlineVerifier)
+        ? { offlineVerifier: options.offlineVerifier ?? offlineVerifier }
+        : {}),
       connectorFactory: createConnectionFactory(options),
       tickTask: this.tickTask,
       tickIntervalMs,
@@ -200,6 +254,10 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
       lifecyclePolicyOverride: options.workerLifecyclePolicy,
       idleCheckIntervalMs,
       resumeContextRoot,
+      decisionPauseTimeoutMs,
+      ...(options.offlineVerificationRetryMs !== undefined
+        ? { offlineVerificationRetryMs: Math.max(1, options.offlineVerificationRetryMs) }
+        : {}),
     };
   }
 
@@ -209,11 +267,18 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     // lazily when the first Worker attaches; an empty active set has nothing
     // for a tick to service.
     ensureWorkerTimer(this.ctx);
+    // The offline Outbox watcher is always running: it must also recover
+    // Workers that have no attached session after a host restart. Rows up to
+    // this boundary predate the restart; the watcher's first pass scans them
+    // asynchronously instead of skipping them via the cursor.
+    this.ctx.state.offlineStartupBoundaryId = await this.ctx.outbox.latestId();
+    this.offlineTask.start();
   }
 
   onModuleDestroy(): void {
     this.stopped = true;
     this.tickTask.stop();
+    this.offlineTask.stop();
     for (const worker of this.active.values()) worker.unsubscribe();
     this.active.clear();
     // Do not kill Guest Pi processes on control-plane exit. The next start
@@ -290,8 +355,18 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     return listMessages(this.ctx, workerId, limit);
   }
 
+  /** Schedules a prompt claim/reconcile pass without bypassing the VM queue or lease rules. */
+  requestTick(): void {
+    scheduleTick(this.ctx);
+  }
+
   private async tick(): Promise<void> {
     await runTick(this.ctx);
+    try {
+      await runMemoryPressureMaintenance(this.ctx);
+    } catch (error) {
+      this.logger.warn(`内存维护失败：${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   private async touchWorker(workerId: string, force = false): Promise<void> {

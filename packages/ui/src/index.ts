@@ -11,6 +11,8 @@ export const TASK_STATUS_LABELS: Record<TaskStatus, string> = {
   waiting_approval: "等待审批",
   waiting_human: "等待人工处理",
   blocked: "已阻塞",
+  disconnected: "失联",
+  awaiting_acceptance: "待验收",
   completed: "已完成",
   failed: "失败",
   cancelled: "已取消",
@@ -36,7 +38,10 @@ export function taskStatusTone(status: TaskStatus): StatusTone {
       return "warning";
     case "waiting_approval":
     case "waiting_human":
+    case "awaiting_acceptance":
       return "warning";
+    case "disconnected":
+      return "danger";
     case "waiting_resources":
     case "waiting_vm":
     case "queued":

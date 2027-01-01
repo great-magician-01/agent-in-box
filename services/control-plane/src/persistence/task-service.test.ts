@@ -232,6 +232,108 @@ describe("TaskService", () => {
     );
   });
 
+  it("records artifacts without changing task status for running, disconnected and awaiting_acceptance", async () => {
+    await setVmRunning();
+    mkdirSync(path.join(ctx.dir, "artifacts", "record"), { recursive: true });
+    const artifacts = ["a.txt", "b.txt", "c.txt"].map((name) => {
+      const content = "artifact " + name + "\n";
+      writeFileSync(path.join(ctx.dir, "artifacts", "record", name), content);
+      return {
+        relativePath: "record/" + name,
+        sha256: createHash("sha256").update(content).digest("hex"),
+        sizeBytes: Buffer.byteLength(content),
+      };
+    });
+    const { task } = await service.create(taskInput());
+    await service.claimNext(ctx.vmId);
+
+    await service.recordArtifacts(task.id, [artifacts[0]!]);
+    expect((await service.get(task.id))?.status).toBe("running");
+
+    await service.markDisconnected(task.id, "宿主失联");
+    await service.recordArtifacts(task.id, [artifacts[1]!]);
+    expect((await service.get(task.id))?.status).toBe("disconnected");
+
+    await service.markAwaitingAcceptance(task.id, "离线完成", { offline: true });
+    await service.recordArtifacts(task.id, [artifacts[2]!]);
+    expect((await service.get(task.id))?.status).toBe("awaiting_acceptance");
+
+    const detail = await service.detail(task.id);
+    expect(detail.artifacts).toHaveLength(3);
+    expect(detail.events.filter((event) => event.type === "task.artifacts_verified")).toHaveLength(
+      3,
+    );
+    const outbox = await ctx.app.db
+      .selectFrom("outbox")
+      .select("topic")
+      .where("topic", "=", "task.artifacts_verified")
+      .execute();
+    expect(outbox).toHaveLength(3);
+
+    await service.acceptTask(task.id);
+    await expect(service.recordArtifacts(task.id, [artifacts[0]!])).rejects.toBeInstanceOf(
+      InvalidTransitionError,
+    );
+  });
+
+  it("updates replayed artifacts in place without duplicating rows or events", async () => {
+    await setVmRunning();
+    mkdirSync(path.join(ctx.dir, "artifacts", "replay"), { recursive: true });
+    const filePath = path.join(ctx.dir, "artifacts", "replay", "report.txt");
+    const firstContent = "artifact replay v1\n";
+    writeFileSync(filePath, firstContent);
+    const first = {
+      relativePath: "replay/report.txt",
+      sha256: createHash("sha256").update(firstContent).digest("hex"),
+      sizeBytes: Buffer.byteLength(firstContent),
+    };
+    const { task } = await service.create(taskInput());
+    await service.claimNext(ctx.vmId);
+
+    await service.recordArtifacts(task.id, [first]);
+    await service.recordArtifacts(task.id, [first]);
+    let detail = await service.detail(task.id);
+    expect(detail.artifacts).toHaveLength(1);
+    expect(detail.artifacts[0]).toMatchObject({
+      relativePath: "replay/report.txt",
+      sha256: first.sha256,
+      sizeBytes: first.sizeBytes,
+    });
+    expect(detail.events.filter((event) => event.type === "task.artifacts_verified")).toHaveLength(
+      1,
+    );
+    let outbox = await ctx.app.db
+      .selectFrom("outbox")
+      .select("topic")
+      .where("topic", "=", "task.artifacts_verified")
+      .execute();
+    expect(outbox).toHaveLength(1);
+
+    const updatedContent = "artifact replay v2\n";
+    writeFileSync(filePath, updatedContent);
+    const updatedSha = createHash("sha256").update(updatedContent).digest("hex");
+    await service.recordArtifacts(task.id, [
+      {
+        relativePath: "replay/report.txt",
+        sha256: updatedSha,
+        sizeBytes: Buffer.byteLength(updatedContent),
+      },
+    ]);
+    detail = await service.detail(task.id);
+    expect(detail.artifacts).toHaveLength(1);
+    expect(detail.artifacts[0]?.sha256).toBe(updatedSha);
+    expect(detail.artifacts[0]?.sizeBytes).toBe(Buffer.byteLength(updatedContent));
+    expect(detail.events.filter((event) => event.type === "task.artifacts_verified")).toHaveLength(
+      2,
+    );
+    outbox = await ctx.app.db
+      .selectFrom("outbox")
+      .select("topic")
+      .where("topic", "=", "task.artifacts_verified")
+      .execute();
+    expect(outbox).toHaveLength(2);
+  });
+
   it("rejects bad artifact paths and hashes without completing the task", async () => {
     await setVmRunning();
     const { task } = await service.create(taskInput());
@@ -707,5 +809,141 @@ describe("TaskService", () => {
     expect(await ctx.app.db.selectFrom("conversation_messages").selectAll().execute()).toHaveLength(
       1,
     );
+  });
+
+  describe("cloud-offline and acceptance statuses", () => {
+    async function runningTask(key: string) {
+      await setVmRunning();
+      const { task } = await service.create({ ...taskInput(key), idempotencyKey: key });
+      expect(task.status).toBe("queued");
+      await service.transition(task.id, "running");
+      return task;
+    }
+
+    async function statusOutbox(taskId: string) {
+      const rows = await ctx.app.db
+        .selectFrom("outbox")
+        .selectAll()
+        .where("topic", "=", "task.status_changed")
+        .orderBy("id", "asc")
+        .execute();
+      return rows.filter(
+        (row) => (JSON.parse(row.payload_json) as { taskId?: string }).taskId === taskId,
+      );
+    }
+
+    it("moves a running task through disconnected, awaiting_acceptance and acceptance", async () => {
+      const task = await runningTask("offline-flow");
+
+      const disconnected = await service.markDisconnected(task.id, "tunnel lost");
+      expect(disconnected.status).toBe("disconnected");
+      expect(disconnected.latestSummary).toBe("tunnel lost");
+      expect(disconnected.errorCode).toBe("host_disconnected");
+      expect(disconnected.errorMessage).toBe("tunnel lost");
+
+      const resumed = await service.resumeFromDisconnected(task.id);
+      expect(resumed.status).toBe("running");
+      expect(resumed.errorCode).toBeNull();
+      expect(resumed.errorMessage).toBeNull();
+
+      const awaiting = await service.markAwaitingAcceptance(task.id, "evidence verified");
+      expect(awaiting.status).toBe("awaiting_acceptance");
+      expect(awaiting.latestSummary).toBe("evidence verified");
+      expect(awaiting.completedAt).toBeNull();
+
+      const accepted = await service.acceptTask(task.id);
+      expect(accepted.status).toBe("completed");
+      expect(accepted.completedAt).not.toBeNull();
+
+      const events = await taskRepository.listEvents(task.id);
+      const changed = events.filter((event) => event.type === "task.status_changed");
+      expect(changed.map((event) => (event.payload as { to?: string }).to).slice(-4)).toEqual([
+        "disconnected",
+        "running",
+        "awaiting_acceptance",
+        "completed",
+      ]);
+
+      const outbox = await statusOutbox(task.id);
+      expect(outbox).toHaveLength(5);
+      const last = JSON.parse(outbox.at(-1)!.payload_json) as { to?: string; from?: string };
+      expect(last.to).toBe("completed");
+      expect(last.from).toBe("awaiting_acceptance");
+    });
+
+    it("marks a waiting_approval task as disconnected", async () => {
+      const task = await runningTask("offline-approval");
+      await service.transition(task.id, "waiting_approval");
+      const disconnected = await service.markDisconnected(task.id, "host unreachable");
+      expect(disconnected.status).toBe("disconnected");
+      expect(disconnected.latestSummary).toBe("host unreachable");
+    });
+
+    it("lets disconnected tasks enter acceptance directly", async () => {
+      const task = await runningTask("offline-to-acceptance");
+      await service.markDisconnected(task.id, "tunnel lost");
+      const awaiting = await service.markAwaitingAcceptance(task.id, "worker reported done");
+      expect(awaiting.status).toBe("awaiting_acceptance");
+      expect(awaiting.errorMessage).toBeNull();
+    });
+
+    it("rejects verified results from awaiting_acceptance into blocked", async () => {
+      const task = await runningTask("acceptance-reject");
+      await service.markAwaitingAcceptance(task.id, "evidence verified");
+      const rejected = await service.rejectTask(task.id, "缺少最终截图");
+      expect(rejected.status).toBe("blocked");
+      expect(rejected.latestSummary).toBe("缺少最终截图");
+      expect(rejected.errorCode).toBe("acceptance_rejected");
+      expect(rejected.errorMessage).toBe("缺少最终截图");
+      const outbox = await statusOutbox(task.id);
+      const last = JSON.parse(outbox.at(-1)!.payload_json) as { to?: string };
+      expect(last.to).toBe("blocked");
+    });
+
+    it("rejects each new transition from an invalid source state", async () => {
+      await setVmRunning();
+      const { task } = await service.create({
+        ...taskInput("invalid-sources"),
+        idempotencyKey: "invalid-sources",
+      });
+      expect(task.status).toBe("queued");
+      // queued is never a valid source for disconnected or awaiting_acceptance.
+      await expect(service.markDisconnected(task.id, "x")).rejects.toBeInstanceOf(
+        InvalidTransitionError,
+      );
+      await expect(service.markAwaitingAcceptance(task.id, "x")).rejects.toBeInstanceOf(
+        InvalidTransitionError,
+      );
+      await expect(service.acceptTask(task.id)).rejects.toBeInstanceOf(InvalidTransitionError);
+      await expect(service.rejectTask(task.id, "x")).rejects.toBeInstanceOf(InvalidTransitionError);
+      await service.transition(task.id, "running");
+      const eventsBefore = await taskRepository.listEvents(task.id);
+      const outboxBefore = await statusOutbox(task.id);
+
+      await expect(service.resumeFromDisconnected(task.id)).rejects.toBeInstanceOf(
+        InvalidTransitionError,
+      );
+      await expect(service.acceptTask(task.id)).rejects.toBeInstanceOf(InvalidTransitionError);
+      await expect(service.rejectTask(task.id, "x")).rejects.toBeInstanceOf(InvalidTransitionError);
+
+      // A fresh task waits for the VM when it is stopped, so disconnected is illegal.
+      await ctx.app.db
+        .updateTable("vm_instances")
+        .set({ power_state: "stopped" })
+        .where("id", "=", ctx.vmId)
+        .execute();
+      const stopped = await service.create({
+        ...taskInput("invalid-disconnected-stopped"),
+        idempotencyKey: "invalid-disconnected-stopped",
+      });
+      expect(stopped.task.status).toBe("waiting_vm");
+      await expect(service.markDisconnected(stopped.task.id, "x")).rejects.toBeInstanceOf(
+        InvalidTransitionError,
+      );
+      expect((await service.get(task.id))?.status).toBe("running");
+      expect(await taskRepository.listEvents(task.id)).toHaveLength(eventsBefore.length);
+      expect(await statusOutbox(task.id)).toHaveLength(outboxBefore.length);
+      expect((await service.get(stopped.task.id))?.status).toBe("waiting_vm");
+    });
   });
 });

@@ -7,6 +7,10 @@ import type {
   ModelProviderView,
   WorkerModelApi,
 } from "@agent-in-box/protocol";
+import {
+  isModelCredentialCapability,
+  type ModelCredentialCapability,
+} from "@agent-in-box/protocol";
 import { NotFoundError, PersistenceError } from "../persistence/errors";
 import type { DatabaseSchema } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
@@ -49,6 +53,15 @@ export class ModelProviderService {
     const baseUrl = normalizeBaseUrl(input?.baseUrl);
     const api = normalizeApi(input?.api);
     const credentialProviderId = normalizeModelCredentialId(input?.credentialProviderId);
+    const existing = await this.db
+      .selectFrom("model_providers")
+      .select("credential_capability")
+      .where("id", "=", providerId)
+      .executeTakeFirst();
+    const credentialCapability = normalizeCredentialCapability(
+      input?.credentialCapability,
+      existing ? storedCredentialCapability(existing.credential_capability) : "main_only",
+    );
     const models = normalizeModels(input?.models);
     const enabled = input?.enabled !== false;
     const now = nowIso();
@@ -59,6 +72,7 @@ export class ModelProviderService {
         base_url: baseUrl,
         api,
         credential_provider_id: credentialProviderId,
+        credential_capability: credentialCapability,
         models_json: JSON.stringify(models),
         enabled: enabled ? 1 : 0,
         created_at: now,
@@ -69,6 +83,7 @@ export class ModelProviderService {
           base_url: baseUrl,
           api,
           credential_provider_id: credentialProviderId,
+          credential_capability: credentialCapability,
           models_json: JSON.stringify(models),
           enabled: enabled ? 1 : 0,
           updated_at: now,
@@ -135,6 +150,7 @@ function toView(row: {
   base_url: string;
   api: string;
   credential_provider_id: string;
+  credential_capability: string;
   models_json: string;
   enabled: number;
   created_at: string;
@@ -145,11 +161,28 @@ function toView(row: {
     baseUrl: row.base_url,
     api: normalizeApi(row.api),
     credentialProviderId: row.credential_provider_id,
+    credentialCapability: storedCredentialCapability(row.credential_capability),
     models: JSON.parse(row.models_json) as ModelDefinition[],
     enabled: row.enabled === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function storedCredentialCapability(value: unknown): ModelCredentialCapability {
+  // Rows created before credential capability was recorded default to main_only.
+  return isModelCredentialCapability(value) ? value : "main_only";
+}
+
+function normalizeCredentialCapability(
+  value: unknown,
+  fallback: ModelCredentialCapability,
+): ModelCredentialCapability {
+  if (value === undefined) return fallback;
+  if (!isModelCredentialCapability(value)) {
+    throw new PersistenceError("validation_failed", "Provider 凭据能力无效");
+  }
+  return value;
 }
 
 function normalizeProviderId(value: unknown): string {

@@ -10,6 +10,18 @@ import { migrations017to020 } from "./migrations/repairs-and-indexes";
 import { migrations021to024 } from "./migrations/task-file-exchange";
 import { migrations025 } from "./migrations/task-rules";
 import { migrations026 } from "./migrations/ssh-remote-hosts";
+import { migrations027 } from "./migrations/agent-profiles";
+import { migrations028 } from "./migrations/router-principles";
+import { migrations029 } from "./migrations/task-acceptance";
+import { migrations030 } from "./migrations/router-events";
+import { migrations031 } from "./migrations/worker-agent-profile";
+import { migrations032 } from "./migrations/router-tool-call-turn";
+import { migrations033 } from "./migrations/ssh-offline-budget";
+import { migrations034 } from "./migrations/task-decision-requests";
+import { migrations035 } from "./migrations/agent-routing-decisions";
+import { migrations036 } from "./migrations/agent-credential-refs";
+import { migrations037 } from "./migrations/vm-edition";
+import { migrations038 } from "./migrations/agent-profile-memory";
 import type { MigrationDefinition } from "./migrations/shared";
 
 export type { MigrationDefinition } from "./migrations/shared";
@@ -25,6 +37,18 @@ export const MIGRATION_DEFINITIONS: Record<string, MigrationDefinition> = {
   ...migrations021to024,
   ...migrations025,
   ...migrations026,
+  ...migrations027,
+  ...migrations028,
+  ...migrations029,
+  ...migrations030,
+  ...migrations031,
+  ...migrations032,
+  ...migrations033,
+  ...migrations034,
+  ...migrations035,
+  ...migrations036,
+  ...migrations037,
+  ...migrations038,
 };
 
 const migrations = MIGRATION_DEFINITIONS;

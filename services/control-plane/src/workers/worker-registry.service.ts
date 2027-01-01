@@ -25,7 +25,12 @@ import { TaskService } from "../persistence/services/task-service";
 import { PersistenceError } from "../persistence/errors";
 
 const ROSTER_STATUSES = new Set(["starting", "running", "idle"]);
-const ACTIVE_TASK_STATUSES = new Set(["running", "waiting_approval", "waiting_human"]);
+const ACTIVE_TASK_STATUSES = new Set([
+  "running",
+  "waiting_approval",
+  "waiting_human",
+  "disconnected",
+]);
 const RECENT_TASK_LIMIT = 12;
 
 @Injectable()

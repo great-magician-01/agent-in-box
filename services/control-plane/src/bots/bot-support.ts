@@ -213,6 +213,8 @@ export function taskStatusLabel(status: string): string {
     waiting_approval: "等待审批",
     waiting_human: "等待人工处理",
     blocked: "已阻塞",
+    disconnected: "失联",
+    awaiting_acceptance: "待验收",
     completed: "已完成",
     failed: "失败",
     cancelled: "已取消",

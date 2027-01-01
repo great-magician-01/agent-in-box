@@ -452,6 +452,8 @@ export class BotCommandService {
           "running",
           "waiting_approval",
           "waiting_human",
+          "disconnected",
+          "awaiting_acceptance",
           "waiting_vm",
           "waiting_resources",
         ])
@@ -508,6 +510,8 @@ export class BotCommandService {
       "waiting_approval",
       "waiting_human",
       "blocked",
+      "disconnected",
+      "awaiting_acceptance",
       "completed",
       "failed",
       "cancelled",

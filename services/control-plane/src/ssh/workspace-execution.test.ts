@@ -1,14 +1,17 @@
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Client } from "ssh2";
 import { afterEach, describe, expect, it } from "vitest";
 import { ensureStorageLayout, storageLayout } from "@agent-in-box/config";
 import type { DatabaseService } from "../persistence/database.service";
 import { PersistenceError } from "../persistence/errors";
+import { HandoffService } from "../governance/handoff.service";
+import { CatalogRepository } from "../persistence/repositories/catalog-repository";
 import { OutboxRepository } from "../persistence/repositories/outbox-repository";
 import { LeaseRepository } from "../persistence/repositories/lease-repository";
+import { TaskHandoffRepository } from "../persistence/repositories/task-handoff-repository";
 import { TaskRepository } from "../persistence/repositories/task-repository";
 import { WorkerRepository } from "../persistence/repositories/worker-repository";
 import { LeaseService } from "../persistence/services/lease-service";
@@ -139,6 +142,7 @@ interface Harness {
   service: WorkspaceExecutionService;
   approvals: ApprovalService;
   tasks: TaskService;
+  handoffs: HandoffService;
   tokens: CuaTokenService;
   tokenString: string;
   cuaTokenString: string;
@@ -162,6 +166,7 @@ async function createHarness(
     commandApproval?: "non_readonly" | "all" | "none";
     readOnly?: boolean;
     execTimeoutMs?: number;
+    handoffs?: HandoffService;
   } = {},
 ): Promise<Harness> {
   const ctx = await createTestContext();
@@ -424,6 +429,8 @@ async function createHarness(
     audience: "cua",
   });
 
+  const handoffs =
+    options.handoffs ?? new HandoffService(ctx.app.db, new TaskHandoffRepository(ctx.app.db));
   const service = new WorkspaceExecutionService(
     ctx.app.db,
     database,
@@ -434,6 +441,7 @@ async function createHarness(
     fakeFiles as unknown as SshFileTransferService,
     profiles,
     fakeTargets as unknown as SshTargetRuntimeService,
+    handoffs,
   );
   const token = await service.authenticate(wsIssued.token);
 
@@ -443,6 +451,7 @@ async function createHarness(
     service,
     approvals,
     tasks,
+    handoffs,
     tokens,
     tokenString: wsIssued.token,
     cuaTokenString: cuaIssued.token,
@@ -765,6 +774,523 @@ describe("WorkspaceExecutionService", () => {
     expect(replay.completed).toBe(true);
   }, 20_000);
 
+  it("stores an optional handoff attached to task_complete completion", async () => {
+    const h = await makeHarness();
+    const content = Buffer.from("handoff target bytes");
+    h.remoteFs.set("/workspace/out.txt", content);
+    const done = await h.service.complete(h.token, {
+      summary: "阶段性完成",
+      evidence: [{ type: "file", path: "/workspace/out.txt", sizeBytes: content.length }],
+      handoff: {
+        done: "生成了 out.txt",
+        left: "还需要部署",
+        where: "/workspace/out.txt",
+        gotchas: "注意远端权限",
+        next: "运行部署脚本",
+      },
+    });
+    expect(done.completed).toBe(true);
+    expect((await h.tasks.get(h.taskId))?.status).toBe("completed");
+    const saved = await h.handoffs.latest(h.taskId);
+    expect(saved?.workerId).toBe(h.workerId);
+    expect(saved?.content).toEqual({
+      done: "生成了 out.txt",
+      left: "还需要部署",
+      where: "/workspace/out.txt",
+      gotchas: "注意远端权限",
+      next: "运行部署脚本",
+    });
+  }, 20_000);
+
+  it("defaults omitted handoff fields and rejects invalid handoffs without completing", async () => {
+    const h = await makeHarness();
+    const content = Buffer.from("handoff target bytes");
+    h.remoteFs.set("/workspace/out.txt", content);
+    const evidence = [{ type: "file", path: "/workspace/out.txt", sizeBytes: content.length }];
+    for (const handoff of [
+      { left: "缺少 done" },
+      { done: "x", left: 42 },
+      { done: "x".repeat(4001) },
+      { done: "x", unknown: "y" },
+      "not-an-object",
+    ]) {
+      await expect(
+        h.service.complete(h.token, { summary: "完成", evidence, handoff }),
+      ).rejects.toMatchObject({ code: "validation_failed" });
+      expect((await h.tasks.get(h.taskId))?.status).toBe("running");
+    }
+    expect(await h.handoffs.latest(h.taskId)).toBeNull();
+    const done = await h.service.complete(h.token, {
+      summary: "完成",
+      evidence,
+      handoff: { done: "只写了 done" },
+    });
+    expect(done.completed).toBe(true);
+    expect((await h.handoffs.latest(h.taskId))?.content).toEqual({
+      done: "只写了 done",
+      left: "",
+      where: "",
+      gotchas: "",
+      next: "",
+    });
+  }, 20_000);
+
+  it("rejects a task_complete handoff containing credentials without completing", async () => {
+    const h = await makeHarness();
+    const content = Buffer.from("handoff target bytes");
+    h.remoteFs.set("/workspace/out.txt", content);
+    const evidence = [{ type: "file", path: "/workspace/out.txt", sizeBytes: content.length }];
+    for (const handoff of [
+      { done: "password=hunter2" },
+      { done: "已完成", gotchas: "secret=hunter2" },
+    ]) {
+      await expect(
+        h.service.complete(h.token, { summary: "完成", evidence, handoff }),
+      ).rejects.toMatchObject({
+        code: "validation_failed",
+        message: "交接内容不得包含凭据信息",
+      });
+      expect((await h.tasks.get(h.taskId))?.status).toBe("running");
+    }
+    expect(await h.handoffs.latest(h.taskId)).toBeNull();
+  }, 20_000);
+
+  it("completes the task even when storing the handoff fails", async () => {
+    const failing = {
+      upsert: async () => {
+        throw new Error("handoff storage unavailable");
+      },
+    } as unknown as HandoffService;
+    const h = await makeHarness({ handoffs: failing });
+    const content = Buffer.from("handoff target bytes");
+    h.remoteFs.set("/workspace/out.txt", content);
+    const done = await h.service.complete(h.token, {
+      summary: "完成但交接存储失败",
+      evidence: [{ type: "file", path: "/workspace/out.txt", sizeBytes: content.length }],
+      handoff: { done: "完成了工作" },
+    });
+    expect(done.completed).toBe(true);
+    expect((await h.tasks.get(h.taskId))?.status).toBe("completed");
+  }, 20_000);
+
+  it("verifies offline completion evidence without landing the task or touching execution state", async () => {
+    const h = await makeHarness();
+    const content = Buffer.from("offline verified artifact bytes");
+    h.remoteFs.set("/workspace/out.txt", content);
+    h.processNames.add("nginx");
+    const executionBefore = await h.db
+      .selectFrom("task_execution_state")
+      .selectAll()
+      .where("task_id", "=", h.taskId)
+      .executeTakeFirstOrThrow();
+
+    const verified = await h.service.verifyOfflineCompletion(h.token, {
+      summary: "  离线部署完成  ",
+      requestId: "tool-offline-1",
+      evidence: [
+        {
+          type: "file",
+          path: "/workspace/out.txt",
+          sha256: sha256(content),
+          sizeBytes: content.length,
+        },
+        { type: "process", name: "nginx" },
+      ],
+      handoff: { done: "离线生成了 out.txt" },
+    });
+
+    expect(verified.summary).toBe("离线部署完成");
+    expect(verified.evidence).toHaveLength(2);
+    expect(verified.evidence[0]).toMatchObject({
+      type: "file",
+      verified: true,
+      path: "/workspace/out.txt",
+      sha256: sha256(content),
+      sizeBytes: content.length,
+    });
+    expect(verified.evidence[1]).toMatchObject({ type: "process", verified: true, pids: [4242] });
+    expect(verified.handoff).toEqual({
+      done: "离线生成了 out.txt",
+      left: "",
+      where: "",
+      gotchas: "",
+      next: "",
+    });
+
+    // Task, execution state, artifacts, handoff and events stay untouched.
+    const task = await h.tasks.get(h.taskId);
+    expect(task?.status).toBe("running");
+    expect(task?.result).toBeNull();
+    const executionAfter = await h.db
+      .selectFrom("task_execution_state")
+      .selectAll()
+      .where("task_id", "=", h.taskId)
+      .executeTakeFirstOrThrow();
+    expect(executionAfter.completion_attempts).toBe(executionBefore.completion_attempts);
+    expect(executionAfter.step_count).toBe(executionBefore.step_count);
+    expect(executionAfter.ended_at).toBeNull();
+    expect(await h.handoffs.latest(h.taskId)).toBeNull();
+    const artifacts = await h.db
+      .selectFrom("task_artifacts")
+      .select("id")
+      .where("task_id", "=", h.taskId)
+      .execute();
+    expect(artifacts).toHaveLength(0);
+  }, 20_000);
+
+  it("verifies offline completion while the task is disconnected", async () => {
+    const h = await makeHarness();
+    const content = Buffer.from("disconnected artifact bytes");
+    h.remoteFs.set("/workspace/out.txt", content);
+    await h.tasks.markDisconnected(h.taskId, "宿主与目标失去联系");
+    expect((await h.tasks.get(h.taskId))?.status).toBe("disconnected");
+
+    const verified = await h.service.verifyOfflineCompletion(h.token, {
+      summary: "失联期间完成部署",
+      requestId: "tool-offline-disconnected",
+      evidence: [{ type: "file", path: "/workspace/out.txt", sizeBytes: content.length }],
+    });
+    expect(verified.evidence[0]).toMatchObject({ type: "file", verified: true });
+    expect(verified.handoff).toBeNull();
+    expect(verified.artifacts).toEqual([]);
+    expect(verified.artifactsPulled).toBe(false);
+    expect(verified.artifactError).toBeNull();
+    expect((await h.tasks.get(h.taskId))?.status).toBe("disconnected");
+  }, 20_000);
+
+  it("verifies offline completion while the task stays awaiting_acceptance during evidence retry", async () => {
+    const h = await makeHarness();
+    const content = Buffer.from("retried offline evidence bytes");
+    h.remoteFs.set("/workspace/out.txt", content);
+    await h.tasks.markAwaitingAcceptance(h.taskId, "离线部署完成", {
+      offline: true,
+      unreachable: true,
+      verified: false,
+    });
+    expect((await h.tasks.get(h.taskId))?.status).toBe("awaiting_acceptance");
+
+    const verified = await h.service.verifyOfflineCompletion(h.token, {
+      summary: "离线部署完成",
+      requestId: "tool-offline-retry-awaiting",
+      evidence: [{ type: "file", path: "/workspace/out.txt", sizeBytes: content.length }],
+    });
+    expect(verified.evidence[0]).toMatchObject({ type: "file", verified: true });
+    // Verification itself never lands state: task stays awaiting_acceptance until Router review.
+    expect((await h.tasks.get(h.taskId))?.status).toBe("awaiting_acceptance");
+  }, 20_000);
+
+  it("verifies offline completion after tokens are revoked or expired and the Worker is idle", async () => {
+    const h = await makeHarness();
+    const content = Buffer.from("offline after host restart bytes");
+    h.remoteFs.set("/workspace/out.txt", content);
+    const input = {
+      summary: "离线完成",
+      requestId: "tool-offline-stale-token",
+      evidence: [{ type: "file", path: "/workspace/out.txt", sizeBytes: content.length }],
+    };
+
+    // A host restart revokes every token and the finished Worker turn is back to idle.
+    await h.db
+      .updateTable("cua_tokens")
+      .set({ revoked_at: new Date().toISOString(), revoke_reason: "control_plane_restart" })
+      .where("worker_id", "=", h.workerId)
+      .execute();
+    await h.db
+      .updateTable("workers")
+      .set({ status: "idle", current_task_id: null, current_execution_attempt: null })
+      .where("id", "=", h.workerId)
+      .execute();
+    await expect(h.service.authenticate(h.tokenString)).rejects.toThrow();
+
+    const revoked = await h.service.verifyOfflineCompletion(h.token, input);
+    expect(revoked.evidence[0]).toMatchObject({ type: "file", verified: true });
+    expect((await h.tasks.get(h.taskId))?.status).toBe("running");
+
+    // The host stayed up while offline: the token row is merely expired.
+    await h.db
+      .updateTable("cua_tokens")
+      .set({ revoked_at: null, revoke_reason: null, expires_at: "2000-01-01T00:00:00.000Z" })
+      .where("worker_id", "=", h.workerId)
+      .execute();
+    const expired = await h.service.verifyOfflineCompletion(h.token, input);
+    expect(expired.evidence[0]).toMatchObject({ type: "file", verified: true });
+  }, 20_000);
+
+  it("rejects offline completion when task, Worker, target binding or generation does not match", async () => {
+    const h = await makeHarness();
+    h.remoteFs.set("/workspace/out.txt", Buffer.from("bytes"));
+    const input = {
+      summary: "离线完成",
+      evidence: [{ type: "file", path: "/workspace/out.txt", sizeBytes: 5 }],
+    };
+
+    await expect(
+      h.service.verifyOfflineCompletion({ ...h.token, taskId: "missing-task" }, input),
+    ).rejects.toMatchObject({ code: "not_found" });
+
+    await h.db.updateTable("tasks").set({ status: "blocked" }).where("id", "=", h.taskId).execute();
+    await expect(h.service.verifyOfflineCompletion(h.token, input)).rejects.toMatchObject({
+      code: "conflict",
+    });
+    await h.db.updateTable("tasks").set({ status: "running" }).where("id", "=", h.taskId).execute();
+
+    await expect(
+      h.service.verifyOfflineCompletion(
+        { ...h.token, executionAttempt: (h.token.executionAttempt ?? 0) + 1 },
+        input,
+      ),
+    ).rejects.toMatchObject({ code: "conflict" });
+
+    const workers = new WorkerRepository(h.db);
+    const otherWorker = await workers.createWorker({
+      projectId: h.projectId,
+      vmId: h.vmId,
+      conversationId: h.ctx.conversationId,
+      engineType: "pi-rpc",
+      engineVersion: "1.5.1",
+      capabilitySet: ["remote_workspace"],
+    });
+    await expect(
+      h.service.verifyOfflineCompletion({ ...h.token, workerId: otherWorker.id }, input),
+    ).rejects.toMatchObject({ code: "conflict" });
+
+    const catalog = new CatalogRepository(h.db);
+    const image = await catalog.createImage({
+      name: "Other image",
+      osFamily: "linux",
+      osVersion: "24.04",
+      architecture: "amd64",
+      version: "test-2",
+      sizeBytes: 1_000_000,
+      checksum: "test-checksum-2",
+    });
+    const otherVm = await catalog.createVm({
+      name: "Other VM",
+      imageId: image.id,
+      osFamily: "linux",
+      cpuCount: 1,
+      memoryBytes: 1_000_000,
+      diskBytes: 1_000_000,
+      storageRoot: h.ctx.dir,
+    });
+    await h.db
+      .updateTable("workers")
+      .set({ vm_id: otherVm.id })
+      .where("id", "=", h.workerId)
+      .execute();
+    await expect(h.service.verifyOfflineCompletion(h.token, input)).rejects.toMatchObject({
+      code: "conflict",
+    });
+    await h.db.updateTable("workers").set({ vm_id: h.vmId }).where("id", "=", h.workerId).execute();
+
+    await h.db.deleteFrom("project_vm_bindings").where("vm_id", "=", h.vmId).execute();
+    await expect(h.service.verifyOfflineCompletion(h.token, input)).rejects.toMatchObject({
+      code: "conflict",
+    });
+    expect((await h.tasks.get(h.taskId))?.status).toBe("running");
+  }, 20_000);
+
+  it("pulls and records declared offline artifacts without changing task state", async () => {
+    const h = await makeHarness();
+    const content = Buffer.from("offline artifact bytes");
+    h.remoteFs.set("/workspace/out.txt", content);
+    const digest = sha256(content);
+
+    const verified = await h.service.verifyOfflineCompletion(h.token, {
+      summary: "离线生成产物",
+      evidence: [
+        { type: "file", path: "/workspace/out.txt", sha256: digest, sizeBytes: content.length },
+      ],
+      artifacts: [
+        {
+          path: "/workspace/out.txt",
+          sha256: digest.toUpperCase(),
+          sizeBytes: content.length,
+          name: "out.txt",
+          mediaType: "text/plain",
+        },
+      ],
+    });
+
+    expect(verified.evidence[0]).toMatchObject({ type: "file", verified: true });
+    expect(verified.artifacts).toEqual([
+      {
+        path: "/workspace/out.txt",
+        sha256: digest,
+        sizeBytes: content.length,
+        name: "out.txt",
+        mediaType: "text/plain",
+      },
+    ]);
+    expect(verified.artifactsPulled).toBe(true);
+    expect(verified.artifactError).toBeNull();
+    expect((await h.tasks.get(h.taskId))?.status).toBe("running");
+    const detail = await h.tasks.detail(h.taskId);
+    expect(detail.artifacts).toHaveLength(1);
+    expect(detail.artifacts[0]).toMatchObject({
+      name: "out.txt",
+      sizeBytes: content.length,
+      sha256: digest,
+      mediaType: "text/plain",
+    });
+    expect(detail.artifacts[0]!.verifiedAt).not.toBeNull();
+    expect(detail.events.map((event) => event.type)).toContain("task.artifacts_verified");
+    const stored = await readFile(path.join(h.layout.artifacts, detail.artifacts[0]!.relativePath));
+    expect(stored.equals(content)).toBe(true);
+    expect(await stagingEntries(h)).toEqual([]);
+    const outboxRows = await h.db
+      .selectFrom("outbox")
+      .select("topic")
+      .where("topic", "=", "task.artifacts_verified")
+      .execute();
+    expect(outboxRows).toHaveLength(1);
+  }, 20_000);
+
+  it("reports artifactError without failing evidence when offline artifacts are invalid or cannot be pulled", async () => {
+    const h = await makeHarness();
+    const content = Buffer.from("offline artifact bytes");
+    h.remoteFs.set("/workspace/out.txt", content);
+    const digest = sha256(content);
+    const evidence = [{ type: "file", path: "/workspace/out.txt", sizeBytes: content.length }];
+    const invalidArtifacts = [
+      { path: "/etc/passwd", sha256: digest, sizeBytes: content.length },
+      { path: "/workspace/out.txt", sha256: "not-a-sha", sizeBytes: content.length },
+      { path: "/workspace/out.txt", sha256: digest, sizeBytes: 256 * 1024 * 1024 + 1 },
+      { path: "/workspace/out.txt", sha256: digest, sizeBytes: -1 },
+    ];
+    for (const artifact of invalidArtifacts) {
+      const result = await h.service.verifyOfflineCompletion(h.token, {
+        summary: "离线完成",
+        evidence,
+        artifacts: [artifact],
+      });
+      expect(result.evidence[0]).toMatchObject({ type: "file", verified: true });
+      expect(result.artifacts).toEqual([]);
+      expect(result.artifactsPulled).toBe(false);
+      expect(result.artifactError).toBeTruthy();
+      expect((await h.tasks.get(h.taskId))?.status).toBe("running");
+      expect((await h.tasks.detail(h.taskId)).artifacts).toHaveLength(0);
+      expect(await stagingEntries(h)).toEqual([]);
+    }
+
+    // Missing remote file fails during download without leaving staging files.
+    const missing = await h.service.verifyOfflineCompletion(h.token, {
+      summary: "离线完成",
+      evidence,
+      artifacts: [{ path: "/workspace/missing.txt", sha256: digest, sizeBytes: content.length }],
+    });
+    expect(missing.evidence[0]).toMatchObject({ type: "file", verified: true });
+    expect(missing.artifactsPulled).toBe(false);
+    expect(missing.artifactError).toBeTruthy();
+    expect(await stagingEntries(h)).toEqual([]);
+
+    // Project policy can forbid file exchange entirely.
+    const policyJson = JSON.stringify({ fileExchange: { enabled: false } });
+    const now = new Date().toISOString();
+    await h.db
+      .insertInto("project_policies")
+      .values({ project_id: h.projectId, policy_json: policyJson, updated_at: now })
+      .onConflict((conflict) =>
+        conflict.column("project_id").doUpdateSet({ policy_json: policyJson, updated_at: now }),
+      )
+      .execute();
+    const disabled = await h.service.verifyOfflineCompletion(h.token, {
+      summary: "离线完成",
+      evidence,
+      artifacts: [{ path: "/workspace/out.txt", sha256: digest, sizeBytes: content.length }],
+    });
+    expect(disabled.evidence[0]).toMatchObject({ type: "file", verified: true });
+    expect(disabled.artifacts).toEqual([]);
+    expect(disabled.artifactsPulled).toBe(false);
+    expect(disabled.artifactError).toContain("禁止文件交换");
+    expect((await h.tasks.get(h.taskId))?.status).toBe("running");
+    const detail = await h.tasks.detail(h.taskId);
+    expect(detail.artifacts).toHaveLength(0);
+    expect(await stagingEntries(h)).toEqual([]);
+  }, 20_000);
+
+  it("pulls declared artifacts even when evidence verification did not pass", async () => {
+    const h = await makeHarness();
+    const content = Buffer.from("artifact bytes despite bad evidence");
+    h.remoteFs.set("/workspace/out.txt", content);
+    const digest = sha256(content);
+
+    const verified = await h.service.verifyOfflineCompletion(h.token, {
+      summary: "证据断言不符但产物可拉取",
+      evidence: [{ type: "file", path: "/workspace/out.txt", sha256: "b".repeat(64) }],
+      artifacts: [{ path: "/workspace/out.txt", sha256: digest, sizeBytes: content.length }],
+    });
+    expect(verified.evidence[0]).toMatchObject({ type: "file", verified: false });
+    expect(verified.artifactsPulled).toBe(true);
+    expect(verified.artifactError).toBeNull();
+    expect((await h.tasks.get(h.taskId))?.status).toBe("running");
+    const detail = await h.tasks.detail(h.taskId);
+    expect(detail.artifacts).toHaveLength(1);
+  }, 20_000);
+
+  it("rejects invalid offline completion input without changing task state", async () => {
+    const h = await makeHarness();
+    h.remoteFs.set("/workspace/out.txt", Buffer.from("bytes"));
+    const cases: Array<Record<string, unknown>> = [
+      { summary: "", evidence: [{ type: "file", path: "/workspace/out.txt", sizeBytes: 5 }] },
+      {
+        summary: "x".repeat(4001),
+        evidence: [{ type: "file", path: "/workspace/out.txt", sizeBytes: 5 }],
+      },
+      {
+        summary: "api_key=abc",
+        evidence: [{ type: "file", path: "/workspace/out.txt", sizeBytes: 5 }],
+      },
+      { summary: "完成", evidence: [] },
+      { summary: "完成", evidence: [{ type: "screenshot" }] },
+      {
+        summary: "完成",
+        evidence: Array.from({ length: 9 }, () => ({
+          type: "file",
+          path: "/workspace/out.txt",
+          sizeBytes: 5,
+        })),
+      },
+      { summary: "完成", evidence: [{ type: "file", path: "/etc/passwd", sizeBytes: 5 }] },
+      {
+        summary: "完成",
+        evidence: [{ type: "file", path: "/workspace/out.txt", sha256: "not-a-sha" }],
+      },
+      { summary: "完成", evidence: [{ type: "file", path: "/workspace/out.txt", sizeBytes: -1 }] },
+      {
+        summary: "完成",
+        evidence: [{ type: "file", path: "/workspace/out.txt", sizeBytes: 5 }],
+        handoff: { left: "缺少 done" },
+      },
+    ];
+    for (const body of cases) {
+      await expect(h.service.verifyOfflineCompletion(h.token, body)).rejects.toMatchObject({
+        code: "validation_failed",
+      });
+      expect((await h.tasks.get(h.taskId))?.status).toBe("running");
+    }
+  }, 20_000);
+
+  it("returns verified: false when remote evidence does not match assertions", async () => {
+    const h = await makeHarness();
+    h.remoteFs.set("/workspace/out.txt", Buffer.from("actual bytes"));
+
+    const verified = await h.service.verifyOfflineCompletion(h.token, {
+      summary: "离线完成",
+      evidence: [
+        { type: "file", path: "/workspace/out.txt", sha256: "b".repeat(64) },
+        { type: "file", path: "/workspace/missing.txt", sizeBytes: 1 },
+        { type: "process", name: "not-running" },
+      ],
+    });
+    expect(verified.evidence).toHaveLength(3);
+    expect(verified.evidence.every((item) => item.verified === false)).toBe(true);
+    expect(verified.evidence[0]).toMatchObject({ type: "file", path: "/workspace/out.txt" });
+    expect(verified.evidence[1]).toMatchObject({ type: "file", path: "/workspace/missing.txt" });
+    expect(verified.evidence[2]).toMatchObject({ type: "process", verified: false });
+    expect((await h.tasks.get(h.taskId))?.status).toBe("running");
+  }, 20_000);
+
   it("push_file restricts Inbox sources to the project and pull_file downloads to host without dumping base64", async () => {
     const h = await makeHarness({ commandApproval: "none" });
     const ownBytes = Buffer.from("own project binary");
@@ -833,6 +1359,10 @@ describe("WorkspaceExecutionService", () => {
 
 function layoutRootFor(h: Harness): string {
   return h.layout.artifacts;
+}
+
+async function stagingEntries(h: Harness): Promise<string[]> {
+  return readdir(path.join(h.layout.artifacts, ".staging")).catch(() => []);
 }
 
 describe("WorkspaceBrokerService HTTP", () => {

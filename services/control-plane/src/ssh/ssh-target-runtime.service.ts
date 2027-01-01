@@ -9,7 +9,7 @@ import {
   type OnModuleDestroy,
   type OnModuleInit,
 } from "@nestjs/common";
-import type { Kysely, Selectable } from "kysely";
+import { sql, type Kysely, type Selectable } from "kysely";
 import type { Client, SFTPWrapper } from "ssh2";
 import {
   PI_ENGINE_VERSION,
@@ -58,6 +58,42 @@ import { isSafeAbsoluteGuestPath } from "@agent-in-box/domain";
 
 type VmRow = Selectable<VmInstancesTable>;
 type TargetConfigRow = Selectable<SshTargetConfigsTable>;
+
+const OFFLINE_DISCONNECTED_MESSAGE = "宿主失联；远端 Worker 在离线预算内继续执行";
+
+// Non-interactive SSH exec channels skip ~/.profile and ~/.bashrc, so sshd's
+// default PATH usually omits ~/.local/bin (where Claude Code's native installer
+// and user-local browsers live). Never leave an empty trailing PATH segment.
+const SSH_WORKER_TOOL_PATH_EXPORT =
+  'export PATH="${HOME:+$HOME/.local/bin:}/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin${PATH:+:$PATH}"; ';
+
+const SSH_BROWSER_CANDIDATES = [
+  "chromium",
+  "chromium-browser",
+  "google-chrome",
+  "google-chrome-stable",
+  "microsoft-edge",
+  "microsoft-edge-stable",
+] as const;
+
+const WORKER_LAUNCH_ENV_FIELDS = [
+  "versionDir",
+  "nodePath",
+  "workerMainPath",
+  "piScriptPath",
+  "tokenFile",
+  "sessionRoot",
+  "piVersion",
+  "claudeBinary",
+  "claudeVersion",
+  "browserBinary",
+] as const;
+
+export interface RemoteWorkerToolPaths {
+  claudeBinary?: string;
+  claudeVersion?: string;
+  browserBinary?: string;
+}
 
 interface RuntimeMeta {
   profileId: string | null;
@@ -145,6 +181,26 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
   /** Structural bridge methods used by WorkerRuntimeService. */
   async ensureRunning(targetId: string): Promise<SshTargetInfo> {
     return this.start(targetId);
+  }
+
+  /** Fixed, short-timeout remote command execution used by Worker preflight. */
+  async exec(
+    targetId: string,
+    command: string,
+  ): Promise<{ code: number; stdout: string; stderr: string }> {
+    const result = await this.connections.exec(
+      targetId,
+      `${SSH_WORKER_TOOL_PATH_EXPORT}${command}`,
+      {
+        timeoutMs: 15_000,
+        maxOutputBytes: 16 * 1024,
+      },
+    );
+    return {
+      code: result.code ?? 1,
+      stdout: result.stdout,
+      stderr: result.stderr,
+    };
   }
 
   isTargetRunning(value: { power_state?: string; powerState?: string }): boolean {
@@ -470,6 +526,7 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
     modelBrokerBaseUrl: string;
     workspaceBrokerBaseUrl: string;
     shellPath: string | null;
+    offlineBudgetMs: number;
   }> {
     const { vm, cfg } = await this.requireTarget(targetId);
     if (vm.power_state !== "running") {
@@ -482,6 +539,14 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
     if (!localWorkerPort || !remoteModelPort || !remoteWorkspacePort) {
       throw new PersistenceError("unavailable", "SSH 隧道端口尚未就绪，请重新连接目标");
     }
+    const budgetRows = await sql<{ offline_budget_ms: number | null }>`
+      select offline_budget_ms from ssh_target_configs where vm_id = ${targetId}
+    `.execute(this.db);
+    const rawBudget = budgetRows.rows[0]?.offline_budget_ms;
+    const offlineBudgetMs =
+      typeof rawBudget === "number" && Number.isFinite(rawBudget) && rawBudget > 0
+        ? rawBudget
+        : 7_200_000;
     return {
       localWorkerPort,
       storageRoot: vm.storage_root,
@@ -490,6 +555,7 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
       workspaceBrokerBaseUrl:
         meta.workspaceBrokerBaseUrl ?? `http://127.0.0.1:${remoteWorkspacePort}`,
       shellPath: meta.shellPath,
+      offlineBudgetMs,
     };
   }
 
@@ -527,6 +593,36 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  /**
+   * Read-only snapshot of the remote host memory and supervised Worker RSS.
+   * Returns null when the target is not connected or has no readable status;
+   * reads the existing status.json through the live control connection only.
+   */
+  async targetResources(targetId: string): Promise<{
+    memoryTotalBytes: number | null;
+    memoryAvailableBytes: number | null;
+    workerRssBytes: number | null;
+    capturedAt: string | null;
+  } | null> {
+    const { cfg } = await this.requireTarget(targetId);
+    const stateRoot = cfg.remote_runtime_root;
+    if (!stateRoot || !isSafePosixPath(stateRoot)) return null;
+    const meta = this.ensureMeta(targetId);
+    const client = meta.controlClient;
+    if (!client) return null;
+    const status = await this.readRemoteStatus(
+      client,
+      path.posix.join(stateRoot, "status.json"),
+    ).catch(() => null);
+    if (!status) return null;
+    return {
+      memoryTotalBytes: status.memory?.totalBytes ?? null,
+      memoryAvailableBytes: status.memory?.availableBytes ?? null,
+      workerRssBytes: status.workerRssBytes,
+      capturedAt: new Date().toISOString(),
+    };
+  }
+
   /** Non-blocking start used by resource auto-start: marks starting and runs in background. */
   async requestAutoConnect(targetId: string): Promise<void> {
     const { vm } = await this.requireTarget(targetId);
@@ -556,6 +652,7 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
   private async performConnect(targetId: string, autoReconnect: boolean): Promise<SshTargetInfo> {
     const { vm: initialVm, cfg } = await this.requireTarget(targetId);
     if (this.destroyed) throw new PersistenceError("unavailable", "控制平面正在关闭");
+    const wasOfflineDisconnected = initialVm.provisioning_message === OFFLINE_DISCONNECTED_MESSAGE;
     const meta = this.ensureMeta(targetId);
     meta.lastError = null;
     await this.persistState(targetId, {
@@ -667,6 +764,7 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
       const remoteTokenFile = path.posix.join(stateRoot, "rpc-token");
       await this.atomicSftpWriteOnClient(controlConn.client, remoteTokenFile, token, 0o600);
 
+      const toolProbe = await this.probeRemoteWorkerTools(controlConn.client);
       const supervisorConfig = {
         versionDir: installed.versionDir,
         nodePath: installed.nodeBin,
@@ -678,8 +776,13 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
         bundleSha256: installed.bundleSha256,
         statusPath: path.posix.join(stateRoot, "status.json"),
         logPath: path.posix.join(stateRoot, "logs", "worker.log"),
+        ...toolProbe,
       };
       const configPath = path.posix.join(stateRoot, "supervisor.json");
+      const previousSupervisorConfig = await this.readRemoteJsonObject(
+        controlConn.client,
+        configPath,
+      ).catch(() => null);
       await this.atomicSftpWriteOnClient(
         controlConn.client,
         configPath,
@@ -707,7 +810,8 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
           matches &&
           status!.bundleSha256 === installed.bundleSha256 &&
           Number(status!.port) === remoteWorkerPort &&
-          status!.state === "running"
+          status!.state === "running" &&
+          hasSameWorkerLaunchEnvironment(previousSupervisorConfig, supervisorConfig)
         ) {
           reusable = true;
         } else if (matches) {
@@ -765,6 +869,9 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
         desired_state: "connected",
         clearError: true,
       });
+      if (wasOfflineDisconnected) {
+        await this.appendOutbox("ssh.offline_reconnected", { targetId });
+      }
       await this.tasks.reconcileVm(targetId).catch(() => undefined);
       this.ensureMonitorRunning();
       return this.getInfo(targetId);
@@ -890,6 +997,18 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
     const desired = cfg?.desired_state === "connected";
     meta.nextReconnectAt = desired ? Date.now() + 5_000 : 0;
     meta.lastError = "SSH 连接已断开";
+    if (await this.hasOfflineWorker(targetId)) {
+      await this.persistState(targetId, {
+        power_state: "running",
+        guest_health: "unreachable",
+        provisioning_state: "none",
+        provisioning_message: OFFLINE_DISCONNECTED_MESSAGE,
+        desired_state: desired ? "connected" : "disconnected",
+        clearError: false,
+      });
+      await this.appendOutbox("ssh.offline_disconnected", { targetId });
+      return;
+    }
     await this.persistState(targetId, {
       power_state: "stopped",
       guest_health: "unreachable",
@@ -962,6 +1081,18 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
     await this.connections.closeOpsForTarget(targetId).catch(() => undefined);
     meta.nextReconnectAt = Date.now() + 5_000;
     meta.lastError = "远端 Worker RPC 无响应，准备重连";
+    if (await this.hasOfflineWorker(targetId)) {
+      await this.persistState(targetId, {
+        power_state: "running",
+        guest_health: "unreachable",
+        provisioning_state: "none",
+        provisioning_message: OFFLINE_DISCONNECTED_MESSAGE,
+        desired_state: "connected",
+        clearError: false,
+      });
+      await this.appendOutbox("ssh.offline_disconnected", { targetId });
+      return;
+    }
     await this.persistState(targetId, {
       power_state: "stopped",
       guest_health: "unreachable",
@@ -971,6 +1102,38 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
       clearError: false,
     });
     await this.tasks.reconcileVm(targetId).catch(() => undefined);
+  }
+
+  private async hasOfflineWorker(targetId: string): Promise<boolean> {
+    const rows = await this.db
+      .selectFrom("workers")
+      .select(["capability_set"])
+      .where("vm_id", "=", targetId)
+      .where("archived_at", "is", null)
+      .execute();
+    return rows.some((row) => {
+      try {
+        const parsed: unknown = JSON.parse(row.capability_set);
+        return Array.isArray(parsed) && parsed.includes("offline");
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  private async appendOutbox(topic: string, payload: unknown): Promise<void> {
+    await this.db
+      .insertInto("outbox")
+      .values({
+        topic,
+        payload_json: JSON.stringify(payload),
+        created_at: nowIso(),
+        published_at: null,
+        attempts: 0,
+        last_error: null,
+      })
+      .execute();
+    notifyOutboxAppended();
   }
 
   private async probeLocalHealth(port: number | null): Promise<boolean> {
@@ -1075,15 +1238,46 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private async probeRemoteWorkerTools(client: Client): Promise<RemoteWorkerToolPaths> {
+    try {
+      const res = await execOnClient(client, buildSshWorkerToolProbeCommand(), {
+        timeoutMs: 15_000,
+        maxOutputBytes: 16 * 1024,
+      });
+      if (res.code !== 0) return {};
+      return parseSshWorkerToolProbe(res.stdout);
+    } catch {
+      // Claude Code and browsers are optional on SSH targets; a failed tool probe
+      // must never block connecting a Pi target.
+      return {};
+    }
+  }
+
+  private async readRemoteJsonObject(
+    client: Client,
+    filePath: string,
+  ): Promise<Record<string, unknown> | null> {
+    const sftp = await openSftpSession(client);
+    try {
+      const buf = await sftpReadFileBounded(sftp, filePath, 256 * 1024);
+      const parsed: unknown = JSON.parse(buf.toString("utf8"));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } finally {
+      sftp.end();
+    }
+  }
+
   private async readRemoteStatus(
     client: Client,
     statusPath: string,
-  ): Promise<Record<string, unknown> | null> {
+  ): Promise<RemoteSupervisorStatus | null> {
     const sftp = await openSftpSession(client);
     try {
       const buf = await sftpReadFileBounded(sftp, statusPath, 64 * 1024).catch(() => null);
       if (!buf) return null;
-      return JSON.parse(buf.toString("utf8")) as Record<string, unknown>;
+      return parseRemoteSupervisorStatus(JSON.parse(buf.toString("utf8")) as unknown);
     } finally {
       sftp.end();
     }
@@ -1343,6 +1537,100 @@ export class SshTargetRuntimeService implements OnModuleInit, OnModuleDestroy {
       await handle.close();
     }
   }
+}
+
+type RemoteSupervisorStatus = Record<string, unknown> & {
+  memory: { totalBytes: number | null; availableBytes: number | null } | null;
+  workerRssBytes: number | null;
+};
+
+function normalizeByteCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.trunc(value)
+    : null;
+}
+
+// Normalizes the nullable memory telemetry added by the remote supervisor.
+// Older remote runtimes omit both fields, which parse as null.
+function parseRemoteSupervisorStatus(raw: unknown): RemoteSupervisorStatus | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  let memory: RemoteSupervisorStatus["memory"] = null;
+  const rawMemory = record.memory;
+  if (rawMemory && typeof rawMemory === "object" && !Array.isArray(rawMemory)) {
+    const memoryRecord = rawMemory as Record<string, unknown>;
+    const totalBytes = normalizeByteCount(memoryRecord.totalBytes);
+    const availableBytes = normalizeByteCount(memoryRecord.availableBytes);
+    if (totalBytes !== null || availableBytes !== null) {
+      memory = { totalBytes, availableBytes };
+    }
+  }
+  return {
+    ...record,
+    memory,
+    workerRssBytes: normalizeByteCount(record.workerRssBytes),
+  };
+}
+
+/**
+ * Fixed read-only probe for optional remote Worker tools. Uses a PATH that puts
+ * `$HOME/.local/bin` first (non-interactive SSH shells do not source `.profile`)
+ * and exits 0 when Claude Code or browsers are absent.
+ */
+export function buildSshWorkerToolProbeCommand(): string {
+  const statements = [
+    'aib_claude_bin="$(command -v claude 2>/dev/null || true)"',
+    'case "$aib_claude_bin" in /*) ;; *) aib_claude_bin="" ;; esac',
+    'if [ -z "$aib_claude_bin" ] && [ -n "${HOME:-}" ] && [ -f "$HOME/.local/bin/claude" ] && [ -x "$HOME/.local/bin/claude" ]; then aib_claude_bin="$HOME/.local/bin/claude"; fi',
+    'if [ -n "$aib_claude_bin" ] && [ -f "$aib_claude_bin" ] && [ -x "$aib_claude_bin" ]; then printf \'__AIB_CLAUDE_BIN__=%s\\n\' "$aib_claude_bin"; aib_claude_ver="$("$aib_claude_bin" --version 2>/dev/null | head -n 1 || true)"; printf \'__AIB_CLAUDE_VERSION__=%s\\n\' "$aib_claude_ver"; fi',
+    `for aib_browser in ${SSH_BROWSER_CANDIDATES.join(" ")}; do aib_browser_bin="$(command -v "$aib_browser" 2>/dev/null || true)"; case "$aib_browser_bin" in /*) ;; *) continue ;; esac; if [ -f "$aib_browser_bin" ] && [ -x "$aib_browser_bin" ]; then printf '__AIB_BROWSER_BIN__=%s\\n' "$aib_browser_bin"; break; fi; done`,
+    "exit 0",
+  ];
+  return `${SSH_WORKER_TOOL_PATH_EXPORT}${statements.join("; ")}`;
+}
+
+export function parseSshWorkerToolProbe(stdout: string): RemoteWorkerToolPaths {
+  const fields = new Map<string, string>();
+  for (const line of String(stdout ?? "").split("\n")) {
+    const clean = line.replace(/\r$/, "");
+    const match = /^__AIB_(CLAUDE_BIN|CLAUDE_VERSION|BROWSER_BIN)__=(.*)$/.exec(clean);
+    if (match && !fields.has(match[1]!)) fields.set(match[1]!, match[2]!);
+  }
+  const claudeBinary = safeRemoteToolBinaryPath(fields.get("CLAUDE_BIN"));
+  const browserBinary = safeRemoteToolBinaryPath(fields.get("BROWSER_BIN"));
+  const rawVersion = (fields.get("CLAUDE_VERSION") ?? "").replace(/\x1b\[[0-9;]*m/g, "").trim();
+  const candidateVersion =
+    /\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b/.exec(rawVersion)?.[1] ?? undefined;
+  const claudeVersion =
+    candidateVersion &&
+    candidateVersion.length <= 64 &&
+    /^[0-9A-Za-z][0-9A-Za-z._+-]*$/.test(candidateVersion)
+      ? candidateVersion
+      : undefined;
+  return {
+    ...(claudeBinary ? { claudeBinary } : {}),
+    ...(claudeBinary && claudeVersion ? { claudeVersion } : {}),
+    ...(browserBinary ? { browserBinary } : {}),
+  };
+}
+
+/** Reused supervisors keep their in-memory config, so changed launch env requires restart. */
+export function hasSameWorkerLaunchEnvironment(
+  previous: unknown,
+  next: Record<string, unknown>,
+): boolean {
+  if (!previous || typeof previous !== "object" || Array.isArray(previous)) return false;
+  const record = previous as Record<string, unknown>;
+  return WORKER_LAUNCH_ENV_FIELDS.every(
+    (field) => (record[field] ?? null) === (next[field] ?? null),
+  );
+}
+
+function safeRemoteToolBinaryPath(value: string | undefined): string | undefined {
+  if (!value || value !== value.trim()) return undefined;
+  if (/[\0\r\n\\]/.test(value)) return undefined;
+  if (!isSafePosixPath(value, 1024) || !path.posix.isAbsolute(value)) return undefined;
+  return value;
 }
 
 function posixUnderBundles(p: string, stateRoot: string): boolean {

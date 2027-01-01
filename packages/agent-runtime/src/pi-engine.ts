@@ -30,6 +30,10 @@ export interface PiWorkerEngineOptions {
   developmentExtensionPath?: string;
   /** Brokered workspace tools, loaded only when the session has a workspaceBroker. */
   workspaceExtensionPath?: string;
+  /** Local completion/decision sinks, loaded only when the session has a localSink. */
+  offlineExtensionPath?: string;
+  /** Browser tools over CDP, loaded only when the session declares browser capability. */
+  browserExtensionPath?: string;
   /** Additional extensions, loaded before the legacy extensionPath. */
   extensionPaths?: readonly string[];
   extensionPath?: string;
@@ -96,9 +100,9 @@ const IMAGE_MIME_TYPES: Record<string, string> = {
  */
 export class PiWorkerEngine implements WorkerEngine {
   readonly type = "pi-rpc";
+  readonly engineVersion: string;
+  readonly sessionVersion: string;
   private readonly sessions = new Map<string, PiSession>();
-  private readonly engineVersion: string;
-  private readonly sessionVersion: string;
 
   constructor(private readonly options: PiWorkerEngineOptions) {
     this.engineVersion = options.engineVersion ?? PI_ENGINE_VERSION;
@@ -195,12 +199,23 @@ export class PiWorkerEngine implements WorkerEngine {
       ...(effectiveSpec?.pluginDevelopment && this.options.developmentExtensionPath
         ? [this.options.developmentExtensionPath]
         : []),
+      // The offline sinks belong to this Worker session only; subagents never
+      // receive them through AGENT_IN_BOX_SUBAGENT_CHILD_ARGS.
+      ...(effectiveSpec?.localSink && this.options.offlineExtensionPath
+        ? [this.options.offlineExtensionPath]
+        : []),
+      ...(effectiveSpec?.capabilities.includes("browser") && this.options.browserExtensionPath
+        ? [this.options.browserExtensionPath]
+        : []),
       ...extensionPaths,
     ]) {
       args.push("--extension", extensionPath);
     }
     const noBuiltinTools = Boolean(
       effectiveSpec &&
+      // An offline session has no host-brokered tools, so it always keeps Pi's
+      // native tools and reports progress through the local sink extension.
+      !effectiveSpec.localSink &&
       !effectiveSpec.capabilities.includes("shell") &&
       !effectiveSpec.capabilities.includes("filesystem"),
     );
@@ -227,12 +242,24 @@ export class PiWorkerEngine implements WorkerEngine {
               ),
             }
           : {}),
+        // Enforced locally by subagent-extension.js even when the host is
+        // offline. Empty string explicitly clears any ambient policy when the
+        // session spec omits memoryAdmission (legacy hosts).
+        AGENT_IN_BOX_MEMORY_ADMISSION: effectiveSpec?.memoryAdmission
+          ? JSON.stringify({
+              estimateBytes: effectiveSpec.memoryAdmission.estimateBytes,
+              reserveBytes: effectiveSpec.memoryAdmission.reserveBytes,
+            })
+          : "",
         ...(spec?.computerUse
           ? {
               AGENT_IN_BOX_CUA_URL: spec.computerUse.baseUrl,
               AGENT_IN_BOX_CUA_TOKEN: spec.computerUse.token,
             }
           : {}),
+        // Always set explicitly so an ambient value on the host can never strip
+        // desktop tools from a desktop VM or enable them on a headless Worker.
+        AGENT_IN_BOX_CUA_COMPLETION_ONLY: spec?.computerUse?.completionOnly ? "1" : "0",
         ...(effectiveSpec?.workspaceBroker
           ? {
               AGENT_IN_BOX_WORKSPACE_URL: effectiveSpec.workspaceBroker.baseUrl,
@@ -248,6 +275,13 @@ export class PiWorkerEngine implements WorkerEngine {
           ? {
               AGENT_IN_BOX_PLUGIN_DEV_URL: spec.pluginDevelopment.baseUrl,
               AGENT_IN_BOX_PLUGIN_DEV_TOKEN: spec.pluginDevelopment.token,
+            }
+          : {}),
+        ...(effectiveSpec?.localSink
+          ? {
+              AGENT_IN_BOX_LOCAL_SINK_URL: effectiveSpec.localSink.baseUrl,
+              AGENT_IN_BOX_LOCAL_SINK_TOKEN: effectiveSpec.localSink.token,
+              AGENT_IN_BOX_WORKER_ID: workerId,
             }
           : {}),
       },

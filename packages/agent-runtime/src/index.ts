@@ -8,7 +8,14 @@ export const PI_ENGINE_VERSION = "1.5.1" as const;
 export const PI_SESSION_FORMAT_VERSION = "1" as const;
 
 export type WorkerCapability =
-  "filesystem" | "shell" | "computer_use" | "browser" | "read_only" | "remote_workspace";
+  | "filesystem"
+  | "shell"
+  | "computer_use"
+  | "browser"
+  | "read_only"
+  | "remote_workspace"
+  /** Cloud-offline session: direct model access and native tools; no host-brokered tools. */
+  | "offline";
 export type WorkerModelApi = "openai-completions" | "anthropic-messages";
 
 /** Short-lived, host-issued broker access. The upstream credential never enters this object. */
@@ -24,12 +31,95 @@ export interface WorkerModelBrokerSpec {
 }
 
 /**
+ * Cloud-offline model gateway access. The credential is held only in this
+ * process's memory and is never written to the remote disk or handed to the
+ * engine directly; the runtime starts a loopback proxy that injects it.
+ */
+export interface WorkerModelDirectSpec {
+  /** Gateway base URL. Must be HTTPS and not a loopback address. */
+  baseUrl: string;
+  api: WorkerModelApi;
+  provider: string;
+  model: string;
+  /** Gateway credential (main key or scoped sub-key). Held in this process's memory only. */
+  credential: string;
+  reasoning?: boolean;
+  input?: readonly ("text" | "image")[];
+}
+
+/** Abort a session that has no host subscriber for longer than budgetMs. */
+export interface WorkerOfflineSpec {
+  budgetMs: number;
+}
+
+/**
+ * Loopback completion/decision sinks for an offline session. The runtime hands
+ * these coordinates to the engine only; they are never journaled, emitted or
+ * logged.
+ */
+export interface WorkerLocalSinkSpec {
+  baseUrl: string;
+  token: string;
+}
+
+export interface WorkerCompletionEvidenceFile {
+  type: "file";
+  path: string;
+  sha256?: string;
+  sizeBytes?: number;
+}
+
+export interface WorkerCompletionEvidenceProcess {
+  type: "process";
+  name: string;
+}
+
+export interface WorkerCompletionArtifact {
+  path: string;
+  sha256: string;
+  sizeBytes: number;
+  name?: string;
+}
+
+export interface WorkerCompletionHandoff {
+  done: string;
+  left: string;
+  where: string;
+  gotchas: string;
+  next: string;
+}
+
+/** A local completion sink request; recording it never marks the session completed. */
+export interface WorkerCompletionRequest {
+  requestId: string;
+  summary: string;
+  evidence: readonly (WorkerCompletionEvidenceFile | WorkerCompletionEvidenceProcess)[];
+  artifacts?: readonly WorkerCompletionArtifact[];
+  handoff?: WorkerCompletionHandoff;
+}
+
+/** A local decision sink request; the runtime records it for later host reconciliation. */
+export interface WorkerDecisionRequest {
+  requestId: string;
+  what: string;
+  why: string;
+  impact: string;
+}
+
+/**
  * Short-lived, task-scoped access to the host Computer Use broker. Like the
  * Model Broker token, this is not an upstream credential and is never archived.
  */
 export interface WorkerComputerUseSpec {
   baseUrl: string;
   token: string;
+  /**
+   * Server-edition (headless) VMs set this to true: the Guest extension
+   * registers only the task completion tool (no screenshot, desktop action or
+   * human verification tools) and the host CUA broker only accepts /v1/complete
+   * for that VM's tokens. Local filesystem/shell tools stay native to the VM.
+   */
+  completionOnly?: boolean;
 }
 
 /**
@@ -75,6 +165,19 @@ export interface WorkerSessionSpec {
   provider?: string;
   model?: string;
   modelBroker?: WorkerModelBrokerSpec;
+  /** Offline gateway access; mutually exclusive with modelBroker. */
+  modelDirect?: WorkerModelDirectSpec;
+  /** Abort the session after this long without a host event subscriber. */
+  offline?: WorkerOfflineSpec;
+  /** Runtime-injected sink coordinates; present only on an offline engine spec. */
+  localSink?: WorkerLocalSinkSpec;
+  /**
+   * Target-local memory admission policy. When present, the target requires its
+   * own available memory minus reserveBytes to cover estimateBytes before
+   * starting/resuming a session and before spawning Pi subagents. Omitted by
+   * legacy hosts; 0 estimateBytes means "not measured" and skips the check.
+   */
+  memoryAdmission?: { estimateBytes: number; reserveBytes: number };
   computerUse?: WorkerComputerUseSpec;
   workspaceBroker?: WorkerWorkspaceBrokerSpec;
   /** Immutable, host-validated plugin package set for this Worker session. */
@@ -115,6 +218,8 @@ export type WorkerEngineEvent = (
   | { type: "stream_gap"; oldestEventId: number; latestEventId: number }
   | { type: "session_failed"; message: string }
   | { type: "session_ended"; reason: "completed" | "cancelled" | "failed" }
+  | { type: "completion_requested"; request: WorkerCompletionRequest }
+  | { type: "decision_requested"; request: WorkerDecisionRequest }
 ) & {
   /** Task events always carry their immutable execution identity. */
   turn?: WorkerTurnContext;
@@ -130,6 +235,10 @@ export interface WorkerSessionHandle {
 
 export interface WorkerEngine {
   readonly type: string;
+  /** Adapter-declared engine version; falls back to PI_ENGINE_VERSION when absent. */
+  readonly engineVersion?: string;
+  /** Adapter-declared session format version; falls back to PI_SESSION_FORMAT_VERSION when absent. */
+  readonly sessionVersion?: string;
   startSession(spec: WorkerSessionSpec): Promise<WorkerSessionHandle>;
   prompt(sessionId: string, input: WorkerInput): Promise<void>;
   steer(sessionId: string, input: WorkerInput): Promise<"queued" | "handled">;
@@ -172,11 +281,35 @@ export function createWorkerEngineRegistry(): WorkerEngineRegistry {
 
 export { PiRpcProcess } from "./pi-rpc-process";
 export { PiWorkerEngine, type PiWorkerEngineOptions } from "./pi-engine";
+export {
+  ClaudeCodeEngine,
+  CLAUDE_CODE_ENGINE_VERSION,
+  CLAUDE_CODE_SESSION_FORMAT_VERSION,
+  resolveClaudeBinary,
+  type ClaudeCodeEngineOptions,
+} from "./claude-code-engine";
 export { assertPiLaunchSupported, resolvePiLaunch, type PiLaunchCommand } from "./pi-launch";
 export {
   WorkerRpcClient,
   WorkerRpcError,
+  type WorkerEventSubscriptionOptions,
   type WorkerRpcClientOptions,
+  type WorkerRpcMetrics,
   type WorkerSessionView,
 } from "./worker-rpc-client";
 export { WorkerRpcServer, type WorkerRpcServerOptions } from "./worker-rpc-server";
+export {
+  startModelProxy,
+  validateModelProxyConfig,
+  type ModelProxy,
+  type ModelProxyConfigInput,
+  type ModelProxyInput,
+} from "./model-proxy";
+export {
+  SessionJournal,
+  type SessionJournalInput,
+  type SessionJournalKind,
+  type SessionJournalOptions,
+  type SessionJournalPage,
+  type SessionJournalRecord,
+} from "./session-journal";

@@ -125,6 +125,46 @@ describe("ModelValidationService", () => {
     expect(JSON.stringify(result)).not.toContain(SECRET);
   });
 
+  it("validates none-capability providers without reading or sending credentials", async () => {
+    await providers.upsert("none-openai", {
+      baseUrl: OPENAI_URL,
+      api: "openai-completions",
+      credentialProviderId: "none-openai",
+      credentialCapability: "none",
+      models: [{ id: "local-openai" }],
+    });
+    await providers.upsert("none-anthropic", {
+      baseUrl: "https://1.1.1.1",
+      api: "anthropic-messages",
+      credentialProviderId: "none-anthropic",
+      credentialCapability: "none",
+      models: [{ id: "local-anthropic" }],
+    });
+    const { fetchImpl, calls } = mockFetch(async (_url, init) => {
+      const headers = init.headers as Record<string, string>;
+      expect(headers.authorization).toBeUndefined();
+      expect(headers["x-api-key"]).toBeUndefined();
+      expect(JSON.stringify(headers)).not.toContain(SECRET);
+      return jsonResponse({ choices: [], content: [] });
+    });
+    const service = makeService(fetchImpl);
+
+    await expect(service.validate({ providerId: "none-openai" })).resolves.toMatchObject({
+      ok: true,
+      error: null,
+    });
+    await expect(service.validate({ providerId: "none-anthropic" })).resolves.toMatchObject({
+      ok: true,
+      error: null,
+    });
+    expect(getSecret).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(2);
+    expect((calls[0]?.init.headers as Record<string, string>)["anthropic-version"]).toBeUndefined();
+    expect((calls[1]?.init.headers as Record<string, string>)["anthropic-version"]).toBe(
+      "2023-06-01",
+    );
+  });
+
   it("uses the Anthropic Messages wire format and defaults undeclared models to image support", async () => {
     const { fetchImpl, calls } = mockFetch(async () => jsonResponse({ content: [] }));
     const service = makeService(fetchImpl);

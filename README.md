@@ -22,7 +22,7 @@
 
 它不把聊天记录搬到桌面，也不是一次性远程桌面。项目、Worker、会话、任务、虚拟机、快照和归档都长期保存、停止、恢复和追溯；AI 与人工共用同一套执行锁，谁在操作桌面始终是确定的。
 
-它也没有产品方服务器：长期 API Key、机器人凭据、数据库和虚拟机都在本机；模型请求经宿主 Model Broker 转发，VM 内拿不到长期密钥；飞书和 QQ 由本地客户端通过官方长连接直接接入，不经过中转。
+它也没有产品方服务器：长期 API Key、机器人凭据、数据库和虚拟机都在本机；模型请求经宿主 Model Broker 转发，VM 内拿不到长期密钥（SSH 远程目标上显式开启的"直连"档案是例外，见下文）；飞书和 QQ 由本地客户端通过官方长连接直接接入，不经过中转。
 
 ---
 
@@ -45,7 +45,7 @@
 
 - 🖥️ **Agent 要真的动手**：Worker 通过 Computer Use 观察屏幕、点击、输入、滚动和拖拽；任务不是一段回答，而是一串可回放的桌面动作和证据。
 - 📦 **盒子是隔离边界**：Worker 和文件工具天然活在 Guest 里；Router 与控制平面没有宿主 Shell，也不向模型开放任意 Hypervisor 指令。
-- 🔐 **长期秘密留在盒子外**：Provider Key 只经 Electron `safeStorage` 解密；Guest 只拿绑定 Worker / VM / 任务的短期 Broker 令牌；机器人 Secret 不进入 VM。
+- 🔐 **长期秘密留在盒子外**：Provider Key 只经 Electron `safeStorage` 解密；Guest 只拿绑定 Worker / VM / 任务的短期 Broker 令牌；机器人 Secret 不进入 VM。显式开启的"直连"（云端离线）档案是例外：远端进程内存里会持有档案子密钥或 Provider 主密钥，不落盘，详见 `docs/07-privacy.md`。
 - 🧾 **完成要有证据**：模型说「做完了」不算完成；需要 Guest 文件 / 进程校验或人工验证，单张截图只作辅助证据，不能单独证明完成。
 - 🕹️ **人始终能接管**：AI 与人工共用 Per-VM Execution Lease；只读观察不抢锁，人工接管显式抢占，旧 AI 动作会被拒绝。
 - 🏠 **本地优先**：数据库、镜像、VM、产物和备份全在数据根目录；没有产品方服务器，远程 Relay 不是本地核心依赖。
@@ -110,7 +110,7 @@ Electron + NestJS + React + Go + QEMU，没有隐藏云服务。数据目录、�
 
 - **Worker 直接运行在远端 Linux 主机**：远端用户态 Supervisor（自带 Node，不依赖 systemd、不需要 root/sudo 安装）托管 `WorkerRpcServer` 与 Pi，仅绑远端 `127.0.0.1`。首版支持 **Linux x86_64 (amd64) + glibc**；musl/Alpine 与非 x86_64 在预检时明确拒绝，不留半装目录。
 - **工具不直连绕过审批**：远端 Pi 以 `capabilities=["remote_workspace"]` 启动（`--no-builtin-tools`），内建 `bash`/`read`/`write`/`edit`/`grep`/`find`/`ls` 由 `workspace-extension.js` 同名覆盖为 Broker 客户端，另提供 `task_complete`、`push_file`、`pull_file`。命令与文件操作经 SSH 反向隧道回到宿主 **Workspace Broker**（仅绑宿主回环，默认端口 `6724`）完成令牌受众（`audience='workspace'`）、任务代际、Lease、预算、路径根与审批检查后，再由宿主持有的 `ssh2` 连接池通过 SSH/SFTP 回到目标远端执行。
-- **凭据与模型 Key 分离**：SSH 密码/私钥/口令用 AES-256-GCM 加密存 SQLite，主密钥是独立本地文件 `<config-dir>/ssh-credentials.key`（POSIX 0600，默认在数据根之外）；这与 Electron `safeStorage`（保护模型/机器人 Key）是两套独立机制，浏览器开发模式也可用。长期 SSH 秘密绝不写入远端文件、环境变量或命令行，也不做 `agentForward`。Provider Key 仍只在宿主 Model Broker。
+- **凭据与模型 Key 分离**：SSH 密码/私钥/口令用 AES-256-GCM 加密存 SQLite，主密钥是独立本地文件 `<config-dir>/ssh-credentials.key`（POSIX 0600，默认在数据根之外）；这与 Electron `safeStorage`（保护模型/机器人 Key）是两套独立机制，浏览器开发模式也可用。长期 SSH 秘密绝不写入远端文件、环境变量或命令行，也不做 `agentForward`。Provider Key 仍只在宿主 Model Broker；只有显式开启的"直连"档案会把子密钥或主密钥放进远端进程内存（不落盘）。
 - **主机指纹与地址安全**：兼容读取 `~/.ssh/known_hosts`（含 `|1|` 哈希条目）+ TOFU 首次确认；已钉住指纹变化时拒绝且不提供一键信任，必须在主机密钥管理中显式删除旧记录。连接直连解析校验后的数字 IP（允许公网/内网/CGNAT/回环，拒绝链路本地 `169.254/16`/`fe80::` 与保留段），防 DNS rebinding。
 - **生命周期只是连接映射**：启动 = 建立 SSH、按需上传并校验自包含运行时包、建立隧道并确认远端 Worker RPC 健康；停止 = 停止调度、停止托管 Worker 进程并断开托管连接。**绝不关闭远端机器电源**；快照、休眠、镜像重装、项目目录整机备份与图形桌面 Computer Use 在 UI 隐藏并在服务端拒绝。
 - **审批与人工独占**：档案默认 `non_readonly`（保守白名单只读命令与只读文件工具自动，其余审批），可切 `all`（所有 bash 与写操作审批）或 `none`（免审批，UI 强风险提示），或开启 `readOnly` 硬禁变更。打开交互式 SSH 终端即获取 human Lease 独占接管：中止同目标正在执行的 AI 远程命令，将在跑任务置为 `Blocked`（`human_control_active`）；关闭终端释放 Lease 后在任务看板“重新排队”即可恢复。
@@ -122,7 +122,7 @@ Electron + NestJS + React + Go + QEMU，没有隐藏云服务。数据目录、�
 
 | 边界                | 做法                                                                                                                                  |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| 🔑 **长期秘密**     | Provider Key 只经 Electron `safeStorage` 解密，由宿主 Model Broker 持有；机器人 Secret 只在宿主；Guest 拿不到长期凭据                 |
+| 🔑 **长期秘密**     | Provider Key 只经 Electron `safeStorage` 解密，由宿主 Model Broker 持有；机器人 Secret 只在宿主；Guest 拿不到长期凭据；直连档案的子密钥或主密钥只在远端进程内存                 |
 | 🎫 **短期令牌**     | Worker RPC、Model Broker、Computer Use Broker、noVNC 各自使用绑定 VM / Worker / 任务 / 会话的短期令牌，可轮换、可撤销                 |
 | 🕹️ **执行锁**       | Per-VM Execution Lease 让 AI 与人工互斥；只读观察不取锁、不转发输入；人工接管显式抢占                                                 |
 | ✅ **审批与保护**   | 项目级审批动作、步数 / 时长上限、无进展与重复动作检测、最新截图 / 分辨率校验；等待审批时占用该 VM 执行位                              |
@@ -142,6 +142,9 @@ Electron + NestJS + React + Go + QEMU，没有隐藏云服务。数据目录、�
 | 🧷 **共享与快照**    | 多项目共享 VM 时明确展示桌面 / 软件 / 系统状态；整机快照只允许 stopped VM，恢复前列出受影响项目并二次确认；项目目录备份独立校验                           |
 | 💾 **存储与迁移**    | 应用配置与数据根分离；迁移在存储锁下复制、校验哈希、在线备份 SQLite；失败保留旧目录；旧目录不自动删除                                                     |
 | 🌐 **SSH 远程主机**  | 把 SSH Linux 服务器当作与本地 VM 并列的执行目标：Worker 运行在远端，命令与文件工具经宿主 Broker 审批后回传远端执行；支持人工独占终端，不做电源 / 快照操作 |
+| 🖥️ **服务器版 VM**  | 创建 VM 时可选“服务器版（无桌面）”：无图形环境、不签 CUA 令牌，只有文件与命令行工具、可用纯文本模型；需要 `linux-server-worker` 镜像 |
+| 🌐 **浏览器工具**   | 档案能力标签加 `browser` 后，Worker 用目标内已装的 Chrome / Chromium / Edge 无头 + CDP 操作网页（11 个 `browser_*` 工具），不回调宿主、不新增依赖 |
+| 🤖 **Claude Code 适配器** | 第一个非 Pi 引擎（首版只支持直连/离线：SSH 目标 + `direct` + `native` 档案），真实 CLI 2.1.358 已通过集成测试 |
 
 ## 🧠 模型与入口
 
@@ -180,7 +183,7 @@ Electron + NestJS + React + Go + QEMU，没有隐藏云服务。数据目录、�
 ```
 
 1. **后端才是权限边界。** 认证、授权、VM 绑定、Lease 和可见性判断都在服务端执行；前端隐藏按钮只是体验，不是安全措施。
-2. **长期秘密不出宿主。** API Key 只经 `safeStorage` 解密，Guest 只拿短期令牌；机器人 Secret 和数据库不进入 VM。
+2. **长期秘密不出宿主。** API Key 只经 `safeStorage` 解密，Guest 只拿短期令牌；机器人 Secret 和数据库不进入 VM。唯一例外是用户显式开启的"直连"档案：子密钥或主密钥只在远端进程内存、不落盘。
 3. **同一 VM 同时只有一个执行者。** AI 与人工共用 Per-VM Execution Lease；人工接管抢占 AI，旧动作和失效控制台输入一律拒绝。
 4. **数据库是任务事实源。** 任务、Worker、Lease、Outbox 和事件去重都持久化；控制平面重启后对账，不重复执行，也不重放旧动作。
 5. **完成必须由 Guest 证据校验。** 模型的自我总结不能直接把任务置为完成；文件 / 进程证据和重新截图才是闭环。
@@ -365,11 +368,13 @@ agent-in-box/
 | [`05-bot-guide.md`](docs/05-bot-guide.md)                                           | 飞书与 QQ 应用创建、凭据、白名单和绑定流程                    |
 | [`06-storage-guide.md`](docs/06-storage-guide.md)                                   | 数据根、迁移、备份、恢复与磁盘空间                            |
 | [`07-privacy.md`](docs/07-privacy.md)                                               | 本地数据、模型请求、机器人消息与诊断信息边界                  |
+| [`11-next-iteration-requirements.md`](docs/11-next-iteration-requirements.md)       | 下一阶段需求对齐：已确认的决定与现状依据                      |
 | [`08-onboarding-and-plugin-platform.md`](docs/08-onboarding-and-plugin-platform.md) | 零门槛初始化、默认工作区、内置/用户/AI 插件生命周期与安全边界 |
 | [`tests/phase0/`](tests/phase0/README.md)                                           | 高风险技术验证：WHPX、QEMU、Pi、真实模型 CUA                  |
 | [`tests/phase2` ～ `phase14`](tests)                                                | 各阶段验收记录、任务集、安全矩阵与未关闭门槛                  |
 | [`images/linux/`](images/linux/README.md)                                           | Guest Worker Runtime 安装、systemd 与 cloud-init 资产         |
 | [`images/windows/`](images/windows/README.md)                                       | Windows Golden Image 构建、Manifest 与 token 注入             |
+| [`images/linux-server/`](images/linux-server/README.md)                             | 服务器版（无桌面）镜像配方、cloud-init 与注册方式             |
 
 阶段 13 的真实 Windows 宿主 + Linux Guest 验收记录见 [`tests/phase13/real-verification-2026-11-12.md`](tests/phase13/real-verification-2026-11-12.md)。
 
@@ -385,6 +390,8 @@ agent-in-box/
 - 真实更新源与 Windows 替换 / 回滚实测；回滚替换 `app.asar` 可能受文件锁影响。
 - 远程 Relay / 远程 Web / 设备授权 / 端到端加密未实现；只支持本机回环，非回环监听会拒绝启动（出站 SSH 远程执行目标不受影响，也不提供入站 Web 访问）。
 - SSH 远程主机目标首版仅支持 Linux x86_64 + glibc，不支持图形桌面 Computer Use、整机电源开关 / 休眠 / 快照 / 镜像操作或项目目录备份，也不支持 AI 插件开发模式（Development Worker）；用户手动启用的普通插件扩展仍在远端 Worker 进程内运行，属于模型可调用代码之外的信任面，需自行审查。
+- 服务器版（无桌面）本地 VM 与浏览器工具集只做了单元测试验证：仓库不含服务器版镜像，本机没有 QEMU 与真实 Linux 镜像，真实无显示 QEMU 启动、首启 provisioning 与真实网页操作需在验收环境确认。
+- Claude Code 适配器只支持直连/离线（SSH 目标 + 直连档案），不支持隧道模式与恢复；强杀进程后对话上下文丢失；真实 CLI 验证只在 Windows 上做了（2.1.358），POSIX 的进程组终止分支未在 Linux 实跑。
 - 真实浏览器与打包 Electron 的人工可访问性 / 响应式验收；前端未做路由级代码分割。
 - 存储迁移不重写 qcow2 backing file 路径；迁移进度不流式；下载文件锁只覆盖单控制平面进程。
 - 共享 VM 不是强安全隔离；同一 VM 上多个项目共享桌面 / 软件 / 系统状态。

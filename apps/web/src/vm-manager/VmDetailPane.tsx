@@ -334,6 +334,7 @@ export function VmDetailPane({
             view={selectedView}
             supervisorAvailable={list.supervisorAvailable}
             resources={resources}
+            onMemoryReserveSaved={list.replaceVm}
           />
         )}
         {activeTab === "console" && (

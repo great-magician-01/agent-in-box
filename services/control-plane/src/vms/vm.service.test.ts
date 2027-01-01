@@ -10,7 +10,9 @@ import { AppDatabase } from "../persistence/database";
 import type { DatabaseService } from "../persistence/database.service";
 import { CatalogRepository } from "../persistence/repositories/catalog-repository";
 import { nowIso } from "../persistence/time";
+import type { SnapshotService } from "./snapshot.service";
 import type { SupervisorClient, SupervisorCreateSpec } from "./supervisor.client";
+import { VmController } from "./vm.controller";
 import { VmService } from "./vm.service";
 import type { ProvisioningService } from "../provisioning/provisioning.service";
 
@@ -284,13 +286,14 @@ describe("VmService", () => {
       .where("id", "=", "linux-v1")
       .execute();
     const markStarting = vi.fn(async () => undefined);
+    const contextFor = vi.fn((vmId: string, profile?: string) => ({
+      url: `http://10.0.2.2:6722/v1/${vmId}/token/`,
+      profile: profile ?? "linux-desktop-worker",
+    }));
     const provisioning = {
       availableFor: (profile: string) => profile === "linux-desktop-worker",
       unavailableMessage: () => "unavailable",
-      contextFor: (vmId: string) => ({
-        url: `http://10.0.2.2:6722/v1/${vmId}/token/`,
-        profile: "linux-desktop-worker",
-      }),
+      contextFor,
       markStarting,
     } as unknown as ProvisioningService;
     const database = {
@@ -332,7 +335,152 @@ describe("VmService", () => {
     expect(guestToken.length).toBeGreaterThan(20);
     expect(workerToken.length).toBeGreaterThan(20);
     expect(guestToken).not.toBe(workerToken);
+    expect(contextFor).toHaveBeenCalledWith(created.vm.id, "linux-desktop-worker");
     expect(markStarting).toHaveBeenCalledWith(created.vm.id);
+  });
+
+  it("creates a server-edition VM without a desktop and provisions from linux-server-worker", async () => {
+    await app.db
+      .updateTable("images")
+      .set({
+        provisioning_profile: "linux-server-worker",
+        manifest_json: JSON.stringify({ provisioning: "linux-server-worker" }),
+      })
+      .where("id", "=", "linux-v1")
+      .execute();
+    const markStarting = vi.fn(async () => undefined);
+    const contextFor = vi.fn((vmId: string, profile?: string) => ({
+      url: `http://10.0.2.2:6722/v1/${vmId}/token/`,
+      profile: profile ?? "linux-desktop-worker",
+    }));
+    const provisioning = {
+      availableFor: (profile: string) => profile === "linux-server-worker",
+      unavailableMessage: () => "unavailable",
+      contextFor,
+      markStarting,
+    } as unknown as ProvisioningService;
+    const database = {
+      layout: storageLayout(directory),
+      dataRoot: directory,
+    } as DatabaseService;
+    const images = new ImageService(database, app.db, { autoResume: false });
+    const provisioned = new VmService(
+      database,
+      app.db,
+      images,
+      supervisor,
+      {
+        guestFetchImpl: async () => new Response('{"status":"ok"}', { status: 200 }),
+        guestTimeoutMs: 50,
+      },
+      undefined,
+      undefined,
+      provisioning,
+    );
+    const created = await provisioned.create({
+      name: "Provisioned server",
+      imageId: "linux-v1",
+      cpuCount: 2,
+      memoryGb: 2,
+      diskGb: 20,
+      provisioning: "auto",
+      edition: "server",
+    });
+    expect(createSpec).toMatchObject({ desktop: false, osFamily: "linux" });
+    expect(createSpec?.provisioningUrl).toMatch(/^http:\/\/10\.0\.2\.2:6722\/v1\/.+\/token\/$/);
+    expect(created.vm.edition).toBe("server");
+    expect(created.vm.provisioning.state).toBe("waiting");
+    expect(created.vm.provisioning.message).toContain("无桌面");
+    expect(contextFor).toHaveBeenCalledWith(created.vm.id, "linux-server-worker");
+    expect(markStarting).toHaveBeenCalledWith(created.vm.id);
+  });
+
+  it("rejects a server-edition VM whose image is not linux-server-worker instead of falling back", async () => {
+    await app.db
+      .updateTable("images")
+      .set({
+        provisioning_profile: "linux-desktop-worker",
+        manifest_json: JSON.stringify({ provisioning: "linux-desktop-worker" }),
+      })
+      .where("id", "=", "linux-v1")
+      .execute();
+    await expect(
+      service.create({
+        name: "Server on desktop image",
+        imageId: "linux-v1",
+        cpuCount: 2,
+        memoryGb: 2,
+        diskGb: 20,
+        edition: "server",
+      }),
+    ).rejects.toMatchObject({
+      code: "validation_failed",
+      message: "未找到服务器版镜像 linux-server-worker；请先导入",
+    });
+    expect(supervisor.create).not.toHaveBeenCalled();
+  });
+
+  it("rejects a desktop-edition VM whose image is a server image instead of skipping provisioning", async () => {
+    await app.db
+      .updateTable("images")
+      .set({
+        provisioning_profile: "linux-server-worker",
+        manifest_json: JSON.stringify({ provisioning: "linux-server-worker" }),
+      })
+      .where("id", "=", "linux-v1")
+      .execute();
+    await expect(
+      service.create({
+        name: "Desktop on server image",
+        imageId: "linux-v1",
+        cpuCount: 2,
+        memoryGb: 2,
+        diskGb: 20,
+      }),
+    ).rejects.toMatchObject({
+      code: "validation_failed",
+      message: "未找到桌面版镜像 linux-desktop-worker；请先导入",
+    });
+    expect(supervisor.create).not.toHaveBeenCalled();
+  });
+
+  it("leaves plain images without a provisioning profile unprovisioned", async () => {
+    const created = await createVm();
+    expect(created.vm.provisioning.state).toBe("none");
+    expect(createSpec?.provisioningUrl).toBeUndefined();
+  });
+
+  it("refuses the graphical console for server-edition VMs", async () => {
+    const created = await service.create({
+      name: "Headless server",
+      imageId: "linux-v1",
+      cpuCount: 2,
+      memoryGb: 2,
+      diskGb: 20,
+      provisioning: "none",
+      edition: "server",
+    });
+    await expect(service.console(created.vm.id)).rejects.toMatchObject({
+      code: "validation_failed",
+      message: "服务器版 VM 没有桌面，没有图形控制台；请使用 SSH 访问该 VM",
+    });
+    expect(supervisor.console).not.toHaveBeenCalled();
+  });
+
+  it("records the desktop edition by default and rejects unknown editions", async () => {
+    const created = await createVm();
+    expect(createSpec).toMatchObject({ desktop: true });
+    expect(created.vm.edition).toBe("desktop");
+    await expect(
+      service.create({
+        name: "Unknown edition",
+        imageId: "linux-v1",
+        cpuCount: 2,
+        memoryGb: 2,
+        diskGb: 20,
+        edition: "workstation" as never,
+      }),
+    ).rejects.toMatchObject({ code: "validation_failed" });
   });
 
   it("creates a Windows VM with the Windows provider profile", async () => {
@@ -469,5 +617,80 @@ describe("VmService", () => {
       .execute();
     expect(events.some((event) => event.payload_json.includes('"to":"stopped"'))).toBe(true);
     await expect(service.console(created.vm.id)).rejects.toMatchObject({ code: "conflict" });
+  });
+
+  it("persists memory reserve for VMs and SSH targets", async () => {
+    const created = await createVm();
+    const reserve = 512 * 1024 * 1024;
+    const updated = await service.setMemoryReserve(created.vm.id, reserve);
+    expect(updated.vm.memoryReserveBytes).toBe(reserve);
+    expect((await service.get(created.vm.id)).vm.memoryReserveBytes).toBe(reserve);
+    const row = await app.db
+      .selectFrom("vm_instances")
+      .select(["memory_reserve_bytes"])
+      .where("id", "=", created.vm.id)
+      .executeTakeFirst();
+    expect(row?.memory_reserve_bytes).toBe(reserve);
+
+    const now = nowIso();
+    await app.db
+      .insertInto("vm_instances")
+      .values({
+        id: "ssh-target-1",
+        name: "SSH 主机",
+        target_kind: "ssh",
+        image_id: null,
+        os_family: "linux",
+        cpu_count: 4,
+        memory_bytes: 8 * 1024 ** 3,
+        disk_bytes: 0,
+        storage_root: path.join(directory, "vms", "ssh-target-1"),
+        power_state: "stopped",
+        guest_health: "unknown",
+        created_at: now,
+        last_started_at: null,
+        provisioning_state: "none",
+        provisioning_message: null,
+        provisioning_started_at: null,
+      })
+      .execute();
+    const sshUpdated = await service.setMemoryReserve("ssh-target-1", 1024 ** 4);
+    expect(sshUpdated.vm.memoryReserveBytes).toBe(1024 ** 4);
+    expect((await service.setMemoryReserve("ssh-target-1", 0)).vm.memoryReserveBytes).toBe(0);
+  });
+
+  it("rejects non-integer, negative and oversized memory reserves", async () => {
+    const created = await createVm();
+    for (const invalid of [1.5, -1, 1024 ** 4 + 1, Number.NaN]) {
+      await expect(service.setMemoryReserve(created.vm.id, invalid)).rejects.toMatchObject({
+        code: "validation_failed",
+      });
+    }
+    const row = await app.db
+      .selectFrom("vm_instances")
+      .select(["memory_reserve_bytes"])
+      .where("id", "=", created.vm.id)
+      .executeTakeFirst();
+    expect(row?.memory_reserve_bytes).toBe(0);
+  });
+
+  it("reports an unknown VM id as not found when setting the memory reserve", async () => {
+    await expect(service.setMemoryReserve("missing-vm", 1024)).rejects.toMatchObject({
+      code: "not_found",
+    });
+  });
+
+  it("updates and returns the VM view through the memory-reserve route", async () => {
+    const created = await createVm();
+    const controller = new VmController(service, {} as SnapshotService);
+    const reserve = 256 * 1024 * 1024;
+    const view = await controller.setMemoryReserve(created.vm.id, {
+      memoryReserveBytes: reserve,
+    });
+    expect(view.vm.id).toBe(created.vm.id);
+    expect(view.vm.memoryReserveBytes).toBe(reserve);
+    await expect(
+      controller.setMemoryReserve(created.vm.id, { memoryReserveBytes: -1 }),
+    ).rejects.toMatchObject({ code: "validation_failed" });
   });
 });

@@ -17,6 +17,8 @@ export interface WorkerCreateRequest {
   projectId: Id;
   vmId: Id;
   conversationId?: Id;
+  /** Agent profile that selects the engine, model source and memory estimate. */
+  agentProfileId?: string;
   providerId?: string;
   model?: string;
   /** Create a fresh Worker from a searchable archive summary instead of reusing a session. */
@@ -53,7 +55,7 @@ export interface WorkerPromptRequest {
 }
 
 export interface WorkerSteerResult {
-  disposition: "queued" | "handled";
+  disposition: "queued" | "handled" | "started";
   /** Null when a follow-up targets the idle conversation rather than a task. */
   taskId: Id | null;
 }

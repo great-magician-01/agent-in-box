@@ -332,6 +332,125 @@ describe("PiWorkerEngine", () => {
     await localEngine.dispose();
   });
 
+  it("loads the offline sink extension and env for an offline session with native tools enabled", async () => {
+    const baseEnv = { ...process.env };
+    delete baseEnv.AGENT_IN_BOX_LOCAL_SINK_URL;
+    delete baseEnv.AGENT_IN_BOX_LOCAL_SINK_TOKEN;
+    delete baseEnv.AGENT_IN_BOX_WORKER_ID;
+    const offlineExtensionPath = "/guest/offline-extension.js";
+    const makeEngine = () =>
+      new PiWorkerEngine({
+        sessionRoot: root,
+        piBinary: process.execPath,
+        argsPrefix: [fakePi],
+        subagentExtensionPath: "/guest/subagent-extension.js",
+        offlineExtensionPath,
+        env: { ...baseEnv, FAKE_PI_ARGS_LOG: argsLog, FAKE_PI_ENV_LOG: envLog },
+      });
+
+    const offlineEngine = makeEngine();
+    const sinkToken = "local-sink-secret-token-456";
+    const offlineSpec = {
+      workerId: "worker-offline",
+      projectId: "project-offline",
+      vmId: "vm-offline",
+      workspacePath: root,
+      engineType: "pi-rpc",
+      systemPrompt: "Work offline",
+      capabilities: ["shell" as const, "filesystem" as const],
+      offline: { budgetMs: 60_000 },
+      localSink: { baseUrl: "http://127.0.0.1:17612", token: sinkToken },
+    };
+    const offlineSession = await offlineEngine.startSession(offlineSpec);
+
+    const offlineArgs = JSON.parse(await readFile(argsLog, "utf8")) as string[];
+    const extFlags = offlineArgs.flatMap((value, index) =>
+      value === "--extension" && offlineArgs[index + 1] ? [offlineArgs[index + 1]!] : [],
+    );
+    expect(extFlags.filter((p) => p === offlineExtensionPath)).toHaveLength(1);
+    expect(offlineArgs).not.toContain("--no-builtin-tools");
+
+    const offlineEnv = JSON.parse(await readFile(envLog, "utf8")) as Record<string, unknown>;
+    expect(offlineEnv.localSinkUrl).toBe("http://127.0.0.1:17612");
+    expect(offlineEnv.localSinkToken).toBe(sinkToken);
+    expect(offlineEnv.workerId).toBe("worker-offline");
+    expect(offlineEnv.hasLocalSinkEnv).toBe(true);
+    const childArgs = JSON.parse(String(offlineEnv.subagentChildArgs)) as string[];
+    expect(childArgs).not.toContain(offlineExtensionPath);
+    expect(childArgs).not.toContain("--no-builtin-tools");
+
+    const manifestRaw = await readFile(path.join(root, "worker-offline", "session.json"), "utf8");
+    expect(manifestRaw).not.toContain(sinkToken);
+    expect(manifestRaw).not.toContain("localSink");
+    await offlineEngine.close(offlineSession.sessionId);
+    await offlineEngine.dispose();
+
+    // Without a localSink the extension, its env and the sink token stay absent.
+    const plainEngine = makeEngine();
+    const plainSession = await plainEngine.startSession({
+      workerId: "worker-native",
+      projectId: "project-1",
+      vmId: "vm-1",
+      workspacePath: root,
+      engineType: "pi-rpc",
+      systemPrompt: "",
+      capabilities: ["shell", "filesystem"],
+    });
+    const plainArgs = JSON.parse(await readFile(argsLog, "utf8")) as string[];
+    expect(plainArgs).not.toContain(offlineExtensionPath);
+    expect(plainArgs).not.toContain("--no-builtin-tools");
+    const plainEnv = JSON.parse(await readFile(envLog, "utf8")) as Record<string, unknown>;
+    expect(plainEnv.localSinkUrl).toBe("");
+    expect(plainEnv.localSinkToken).toBe("");
+    expect(plainEnv.workerId).toBe("");
+    expect(plainEnv.hasLocalSinkEnv).toBe(false);
+    await plainEngine.close(plainSession.sessionId);
+    await plainEngine.dispose();
+  });
+
+  it("loads the browser extension only when the session declares browser capability", async () => {
+    const browserExtensionPath = "/guest/browser-extension.js";
+    const browserEngine = new PiWorkerEngine({
+      sessionRoot: root,
+      piBinary: process.execPath,
+      argsPrefix: [fakePi],
+      subagentExtensionPath: "/guest/subagent-extension.js",
+      browserExtensionPath,
+      env: { ...process.env, FAKE_PI_ARGS_LOG: argsLog, FAKE_PI_ENV_LOG: envLog },
+    });
+
+    const withBrowser = await browserEngine.startSession({
+      workerId: "worker-browser",
+      projectId: "project-1",
+      vmId: "vm-1",
+      workspacePath: root,
+      engineType: "pi-rpc",
+      systemPrompt: "",
+      capabilities: ["remote_workspace", "browser"],
+    });
+    const browserArgs = JSON.parse(await readFile(argsLog, "utf8")) as string[];
+    const browserExtensions = browserArgs.flatMap((value, index) =>
+      value === "--extension" && browserArgs[index + 1] ? [browserArgs[index + 1]!] : [],
+    );
+    expect(browserExtensions.filter((p) => p === browserExtensionPath)).toHaveLength(1);
+    await browserEngine.close(withBrowser.sessionId);
+    await browserEngine.dispose();
+
+    const plainSession = await browserEngine.startSession({
+      workerId: "worker-no-browser",
+      projectId: "project-1",
+      vmId: "vm-1",
+      workspacePath: root,
+      engineType: "pi-rpc",
+      systemPrompt: "",
+      capabilities: ["remote_workspace"],
+    });
+    const plainArgs = JSON.parse(await readFile(argsLog, "utf8")) as string[];
+    expect(plainArgs).not.toContain(browserExtensionPath);
+    await browserEngine.close(plainSession.sessionId);
+    await browserEngine.dispose();
+  });
+
   it("omits workspace extension when workspaceExtensionPath option is not configured", async () => {
     const session = await engine.startSession({
       workerId: "worker-no-ws-path",

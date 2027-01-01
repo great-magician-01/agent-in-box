@@ -177,14 +177,16 @@ describe("Worker RPC", () => {
   it("advertises workspace_broker feature and accepts remote_workspace specs", async () => {
     await expect(client.handshake()).resolves.toMatchObject({
       compatible: true,
-      features: ["workspace_broker"],
+      features: ["workspace_broker", "model_proxy", "journal", "local_sink"],
     });
     const raw = await fetch(
       `${baseUrl}/v1/version?protocolVersion=${encodeURIComponent("0.2.0")}`,
       { headers: { authorization: "Bearer rpc-token-one" } },
     );
     expect(raw.status).toBe(200);
-    await expect(raw.json()).resolves.toMatchObject({ features: ["workspace_broker"] });
+    await expect(raw.json()).resolves.toMatchObject({
+      features: ["workspace_broker", "model_proxy", "journal", "local_sink"],
+    });
 
     for (const brokerBaseUrl of [
       "http://127.0.0.1:17612",
@@ -286,6 +288,51 @@ describe("Worker RPC archive generations", () => {
     stop();
     expect(seen).toEqual([{ type: "text_delta", delta: "new-generation" }]);
   });
+
+  it("delivers envelope ids and resumes after an explicit cursor", async () => {
+    await client.startSession(spec(root));
+    engine.emit({ type: "text_delta", delta: "one" });
+    engine.emit({ type: "text_delta", delta: "two" });
+    engine.emit({ type: "text_delta", delta: "three" });
+
+    const seen: Array<{ id: number | null; event: WorkerEngineEvent }> = [];
+    const stop = client.subscribe("same-session", (event, id) => seen.push({ id, event }));
+    await waitForCondition(() => seen.length === 3);
+    stop();
+    expect(seen.map((item) => item.event)).toEqual([
+      { type: "text_delta", delta: "one" },
+      { type: "text_delta", delta: "two" },
+      { type: "text_delta", delta: "three" },
+    ]);
+    expect(envelopeId(seen[0]!)).toBeLessThan(envelopeId(seen[1]!));
+    expect(envelopeId(seen[1]!)).toBeLessThan(envelopeId(seen[2]!));
+
+    const tail: Array<{ id: number | null; event: WorkerEngineEvent }> = [];
+    const stopTail = client.subscribe("same-session", (event, id) => tail.push({ id, event }), {
+      after: envelopeId(seen[1]!),
+    });
+    await waitForCondition(() => tail.length === 1);
+    stopTail();
+    expect(tail).toEqual([
+      { id: envelopeId(seen[2]!), event: { type: "text_delta", delta: "three" } },
+    ]);
+  });
+
+  it("passes stream_gap through and keeps the stream open", async () => {
+    await client.startSession(spec(root));
+    for (let index = 0; index < 1100; index += 1) {
+      engine.emit({ type: "text_delta", delta: `d${index}` });
+    }
+    const seen: Array<{ id: number | null; event: WorkerEngineEvent }> = [];
+    const stop = client.subscribe("same-session", (event, id) => seen.push({ id, event }), {
+      after: 1,
+    });
+    await waitForCondition(() => seen.length >= 1001);
+    stop();
+    expect(seen[0]?.event).toMatchObject({ type: "stream_gap" });
+    expect(seen.some((item) => item.event.type === "session_failed")).toBe(false);
+    expect(seen.at(-1)?.event).toMatchObject({ type: "text_delta", delta: "d1099" });
+  });
 });
 
 class GenerationEngine {
@@ -340,6 +387,11 @@ class GenerationEngine {
       sessionVersion: PI_SESSION_FORMAT_VERSION,
     };
   }
+}
+
+function envelopeId(item: { id: number | null }): number {
+  if (item.id === null) throw new Error("Server event is missing its envelope id");
+  return item.id;
 }
 
 async function waitForCondition(predicate: () => boolean): Promise<void> {

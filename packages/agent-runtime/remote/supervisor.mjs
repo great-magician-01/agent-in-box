@@ -6,6 +6,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
   statSync,
@@ -22,6 +23,13 @@ import { fileURLToPath } from "node:url";
 export const MAX_LOG_BYTES = 10 * 1024 * 1024;
 export const RESTART_WINDOW_MS = 5 * 60 * 1000;
 export const MAX_RESTARTS_PER_WINDOW = 8;
+// /proc scans are bounded: at most this many direct children are summed and at
+// most MAX_PROC_SCAN_ENTRIES pid entries are inspected per status write.
+export const MAX_PROC_CHILDREN = 256;
+const MAX_PROC_SCAN_ENTRIES = 4096;
+// Telemetry is refreshed on every state transition and on this interval, so a
+// long-running Worker without transitions still reports current memory.
+const TELEMETRY_REFRESH_MS = 15 * 1000;
 
 const PATH_FIELDS = [
   "versionDir",
@@ -90,6 +98,30 @@ export function validateConfig(raw) {
     }
     config.piVersion = raw.piVersion.trim();
   }
+  for (const field of ["claudeBinary", "browserBinary"]) {
+    if (raw[field] === undefined) continue;
+    const value = raw[field];
+    if (
+      typeof value !== "string" ||
+      !value.trim() ||
+      value !== value.trim() ||
+      !path.isAbsolute(value) ||
+      value.length > 4096 ||
+      /[\0\r\n]/.test(value)
+    ) {
+      throw new Error(`${field} must be a non-empty absolute path when provided`);
+    }
+    config[field] = value;
+  }
+  if (raw.claudeVersion !== undefined) {
+    if (
+      typeof raw.claudeVersion !== "string" ||
+      !/^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/.test(raw.claudeVersion.trim())
+    ) {
+      throw new Error("claudeVersion must be a safe version string when provided");
+    }
+    config.claudeVersion = raw.claudeVersion.trim();
+  }
   config.bundleSha256 = raw.bundleSha256;
   config.port = raw.port;
   config.host = "127.0.0.1";
@@ -97,14 +129,24 @@ export function validateConfig(raw) {
 }
 
 export function buildWorkerEnv(config, baseEnv = process.env) {
+  const home = baseEnv.HOME || os.homedir();
+  const pathEntries = [path.dirname(config.nodePath)];
+  if (home) pathEntries.push(path.join(home, ".local", "bin"));
+  for (const entry of [
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/usr/bin",
+    "/sbin",
+    "/bin",
+  ]) {
+    if (!pathEntries.includes(entry)) pathEntries.push(entry);
+  }
   const env = {
-    HOME: baseEnv.HOME || os.homedir(),
+    HOME: home,
     ...(typeof baseEnv.USER === "string" && baseEnv.USER ? { USER: baseEnv.USER } : {}),
     ...(typeof baseEnv.LOGNAME === "string" && baseEnv.LOGNAME ? { LOGNAME: baseEnv.LOGNAME } : {}),
-    PATH:
-      path.dirname(config.nodePath) +
-      path.delimiter +
-      "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    PATH: pathEntries.join(path.delimiter),
     LANG: "C.UTF-8",
     AGENT_IN_BOX_WORKER_TOKEN_FILE: config.tokenFile,
     AGENT_IN_BOX_SESSION_ROOT: config.sessionRoot,
@@ -113,6 +155,9 @@ export function buildWorkerEnv(config, baseEnv = process.env) {
     AGENT_IN_BOX_WORKER_PORT: String(config.port),
   };
   if (config.piVersion) env.AGENT_IN_BOX_PI_VERSION = config.piVersion;
+  if (config.claudeBinary) env.AGENT_IN_BOX_CLAUDE_BINARY = config.claudeBinary;
+  if (config.claudeVersion) env.AGENT_IN_BOX_CLAUDE_VERSION = config.claudeVersion;
+  if (config.browserBinary) env.AGENT_IN_BOX_BROWSER_BINARY = config.browserBinary;
   return env;
 }
 
@@ -168,19 +213,154 @@ export function isDirectRun(metaUrl, argv1 = process.argv[1]) {
   return process.platform === "win32" ? entry.toLowerCase() === self.toLowerCase() : entry === self;
 }
 
-export function runSupervisor(config) {
-  const status = {
-    supervisorPid: process.pid,
+// Parses Linux /proc/meminfo content into host memory totals. Returns null
+// when MemTotal or MemAvailable is missing or malformed.
+export function parseHostMemInfo(content) {
+  let totalKiB = null;
+  let availableKiB = null;
+  for (const rawLine of String(content).split("\n")) {
+    const line = rawLine.trim();
+    if (!line.startsWith("MemTotal:") && !line.startsWith("MemAvailable:")) continue;
+    const match = /^(MemTotal|MemAvailable):\s+(\d+)\s+kB$/.exec(line);
+    if (!match) return null;
+    const value = Number(match[2]);
+    if (!Number.isSafeInteger(value) || value < 0) return null;
+    if (match[1] === "MemTotal") totalKiB = value;
+    else availableKiB = value;
+  }
+  if (totalKiB === null || availableKiB === null || totalKiB <= 0) return null;
+  const totalBytes = totalKiB * 1024;
+  const availableBytes = Math.min(availableKiB, totalKiB) * 1024;
+  if (!Number.isSafeInteger(totalBytes) || !Number.isSafeInteger(availableBytes)) return null;
+  return { totalBytes, availableBytes };
+}
+
+// Host memory is only reported on Linux; other platforms report null.
+export function readHostMemory(options = {}) {
+  if (options.meminfoPath === undefined && process.platform !== "linux") return null;
+  const meminfoPath = options.meminfoPath ?? "/proc/meminfo";
+  try {
+    return parseHostMemInfo(readFileSync(meminfoPath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function readProcRssBytes(procRoot, pid) {
+  try {
+    const status = readFileSync(path.join(procRoot, String(pid), "status"), "utf8");
+    const match = /^VmRSS:\s+(\d+)\s+kB$/m.exec(status);
+    if (!match) return null;
+    const rss = Number(match[1]) * 1024;
+    return Number.isSafeInteger(rss) && rss >= 0 ? rss : null;
+  } catch {
+    return null;
+  }
+}
+
+function readProcParentPid(procRoot, pidEntry) {
+  try {
+    const stat = readFileSync(path.join(procRoot, pidEntry, "stat"), "utf8");
+    const close = stat.lastIndexOf(")");
+    if (close < 0) return null;
+    // Fields after ") " start with state, then ppid.
+    const fields = stat
+      .slice(close + 1)
+      .trim()
+      .split(/\s+/);
+    const ppid = Number(fields[1]);
+    return Number.isSafeInteger(ppid) ? ppid : null;
+  } catch {
+    return null;
+  }
+}
+
+// Resident set size of pid plus its direct children, read from /proc. Returns
+// null on non-Linux platforms or when the process itself cannot be read.
+export function readWorkerRssBytes(pid, options = {}) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (options.procRoot === undefined && process.platform !== "linux") return null;
+  const procRoot = options.procRoot ?? "/proc";
+  const rootRss = readProcRssBytes(procRoot, pid);
+  if (rootRss === null) return null;
+
+  let entries;
+  try {
+    entries = readdirSync(procRoot);
+  } catch {
+    return rootRss;
+  }
+  let total = rootRss;
+  let inspected = 0;
+  let children = 0;
+  for (const entry of entries) {
+    if (children >= MAX_PROC_CHILDREN || inspected >= MAX_PROC_SCAN_ENTRIES) break;
+    if (!/^\d+$/.test(entry)) continue;
+    inspected += 1;
+    const childPid = Number(entry);
+    if (!Number.isSafeInteger(childPid) || childPid <= 0 || childPid === pid) continue;
+    if (readProcParentPid(procRoot, entry) !== pid) continue;
+    children += 1;
+    const childRss = readProcRssBytes(procRoot, entry);
+    if (childRss !== null) total += childRss;
+  }
+  return Number.isSafeInteger(total) ? total : null;
+}
+
+// Collects the nullable telemetry fields written to status.json. Readers are
+// injectable so tests can exercise every shape without depending on the host.
+export function collectResourceTelemetry(workerPid, options = {}) {
+  const readMemory = options.readMemory ?? readHostMemory;
+  const readRss = options.readWorkerRssBytes ?? readWorkerRssBytes;
+
+  let memory = null;
+  try {
+    const raw = readMemory();
+    if (
+      raw &&
+      typeof raw === "object" &&
+      Number.isSafeInteger(raw.totalBytes) &&
+      Number.isSafeInteger(raw.availableBytes) &&
+      raw.totalBytes >= 0 &&
+      raw.availableBytes >= 0
+    ) {
+      memory = { totalBytes: raw.totalBytes, availableBytes: raw.availableBytes };
+    }
+  } catch {
+    memory = null;
+  }
+
+  let workerRssBytes = null;
+  if (Number.isSafeInteger(workerPid) && workerPid > 0) {
+    try {
+      const rss = readRss(workerPid);
+      if (Number.isSafeInteger(rss) && rss >= 0) workerRssBytes = rss;
+    } catch {
+      workerRssBytes = null;
+    }
+  }
+  return { memory, workerRssBytes };
+}
+
+export function createSupervisorStatus(config, options = {}) {
+  return {
+    supervisorPid: options.supervisorPid ?? process.pid,
     workerPid: null,
     port: config.port,
     bundleSha256: config.bundleSha256,
     versionDir: config.versionDir,
     state: "starting",
-    startedAt: new Date().toISOString(),
+    startedAt: options.startedAt ?? new Date().toISOString(),
     restartCount: 0,
     lastExitCode: null,
     lastError: null,
+    memory: null,
+    workerRssBytes: null,
   };
+}
+
+export function runSupervisor(config) {
+  const status = createSupervisorStatus(config);
 
   let child = null;
   let logFd = null;
@@ -193,8 +373,21 @@ export function runSupervisor(config) {
   const writeStatus = (state, extra = {}) => {
     status.state = state;
     Object.assign(status, extra);
+    // Refresh nullable telemetry on every state transition; never throws.
+    Object.assign(status, collectResourceTelemetry(status.workerPid));
     writeStatusAtomic(config.statusPath, status);
   };
+
+  // The timer never keeps the process alive on its own.
+  const telemetryTimer = setInterval(() => {
+    if (stopping) return;
+    try {
+      writeStatus(status.state);
+    } catch {
+      // A failed status write is non-fatal; the next transition retries.
+    }
+  }, TELEMETRY_REFRESH_MS);
+  telemetryTimer.unref();
 
   const closeLogFd = () => {
     if (logFd !== null) {
@@ -326,6 +519,7 @@ export function runSupervisor(config) {
   const onStopSignal = () => {
     if (stopping) return;
     stopping = true;
+    clearInterval(telemetryTimer);
     try {
       writeStatus("stopping", {
         workerPid: child && child.exitCode === null && !child.signalCode ? child.pid : null,

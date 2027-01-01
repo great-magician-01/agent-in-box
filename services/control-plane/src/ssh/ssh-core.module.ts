@@ -16,6 +16,8 @@ import { SshFileTransferService } from "./ssh-file-transfer.service";
 import { SshRemoteRuntimeInstaller } from "./ssh-remote-runtime-installer";
 import { SshTunnelService } from "./ssh-tunnel.service";
 import { SshTargetRuntimeService } from "./ssh-target-runtime.service";
+import { OfflineCompletionVerifierService } from "./offline-completion-verifier.service";
+import { OFFLINE_COMPLETION_VERIFIER } from "../workers/worker-runtime/types";
 
 export function defaultWorkspaceBrokerServerOptions(): WorkspaceBrokerServerOptions {
   const rawPort = Number(process.env.AGENT_IN_BOX_WORKSPACE_BROKER_PORT);
@@ -41,6 +43,8 @@ export function defaultWorkspaceBrokerServerOptions(): WorkspaceBrokerServerOpti
     SshRemoteRuntimeInstaller,
     SshTunnelService,
     SshTargetRuntimeService,
+    OfflineCompletionVerifierService,
+    { provide: OFFLINE_COMPLETION_VERIFIER, useExisting: OfflineCompletionVerifierService },
   ],
   exports: [
     SSH_OPTIONS,
@@ -53,6 +57,8 @@ export function defaultWorkspaceBrokerServerOptions(): WorkspaceBrokerServerOpti
     SshRemoteRuntimeInstaller,
     SshTunnelService,
     SshTargetRuntimeService,
+    OfflineCompletionVerifierService,
+    OFFLINE_COMPLETION_VERIFIER,
   ],
 })
 export class SshCoreModule {}

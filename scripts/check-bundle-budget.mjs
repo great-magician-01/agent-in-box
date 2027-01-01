@@ -15,7 +15,10 @@ const assetsDirectory = path.resolve(
 const CHUNK_BUDGETS = {
   "index.js": 380_000,
   "index.css": 225_000,
-  "Dashboard.js": 235_000,
+  // Raised from 235 kB: the agent-profile, decision-principle and task-acceptance
+  // surfaces are lazy chunks, but the statically imported task board model gained
+  // two task statuses (disconnected, awaiting_acceptance) with filter scopes.
+  "Dashboard.js": 245_000,
   "VmConsole.js": 340_000,
   // Lazy xterm.js + FitAddon chunk measured at ~292.5 kB raw; ~19.7% headroom.
   // Loaded only when a user explicitly opens an interactive SSH terminal.

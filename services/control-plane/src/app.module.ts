@@ -24,6 +24,8 @@ import { InboxModule } from "./inbox/inbox.module";
 import { DiagnosticsModule } from "./diagnostics/diagnostics.module";
 import { BootstrapModule } from "./bootstrap/bootstrap.module";
 import { PluginModule } from "./plugins/plugin.module";
+import { AgentProfileModule } from "./agents/agent-profile.module";
+import { GovernanceModule } from "./governance/governance.module";
 import { TaskRuleModule } from "./rules/task-rule.module";
 import { ReplayModule } from "./replay/replay.module";
 import { SshModule } from "./ssh/ssh.module";
@@ -52,6 +54,8 @@ import { SshModule } from "./ssh/ssh.module";
     DiagnosticsModule,
     BootstrapModule,
     PluginModule,
+    AgentProfileModule,
+    GovernanceModule,
     TaskRuleModule,
     ReplayModule,
     SshModule,

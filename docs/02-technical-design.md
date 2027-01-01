@@ -340,7 +340,7 @@ Guest Worker RPC 使用 `packages/agent-runtime` 的 `WorkerRpcServer`，监听 
 
 Worker Runtime 在 Host 侧按 VM 周期对账：认领 `queued` 任务、获取统一 Lease、将任务目标发给 Pi、把 Pi 事件写成 TaskEvent 和会话消息；取消任务会调用 Pi `abort`、释放 Lease 并保持 `cancelled`。Pi 回合自然结束但尚无阶段 7 独立校验时，任务进入 `blocked`（`awaiting_verification`），不自动完成。RPC 断线使任务 `failed`、Worker `failed` 并保留 `agent_session_ref`。控制平面重启后将旧 Worker 标记 `failed`（`control_plane_restarted`），将仍在运行的任务标记 `failed`（`worker_runtime_restarted`），绑定保留；恢复必须是显式 `POST /api/v1/workers/:id/resume`，通过归档 manifest 校验后执行 Native Resume。
 
-模型 Broker 只接受宿主机配置的 Provider/模型，每次请求重新校验短期令牌、模型白名单、任务仍在该 Worker 上运行、并发与频率。上游请求体按原字节转发，SSE 字节流不改写；仅在收到上游响应前对连接错误与 429/502/503/504 做有限重试。撤销令牌会中断进行中的流。长期 Provider Key 由 Electron Main 通过 `safeStorage` 解密，控制平面通过 0600 `credential-bridge.json` 描述的文件和进程内 Bearer 桥按需获取，不用普通配置、数据库或日志保存。
+模型 Broker 只接受宿主机配置的 Provider/模型，每次请求重新校验短期令牌、模型白名单、任务仍在该 Worker 上运行、并发与频率。上游请求体按原字节转发，SSE 字节流不改写；仅在收到上游响应前对连接错误与 429/502/503/504 做有限重试。撤销令牌会中断进行中的流。长期 Provider Key 由 Electron Main 通过 `safeStorage` 解密，控制平面通过 0600 `credential-bridge.json` 描述的文件和进程内 Bearer 桥按需获取，不用普通配置、数据库或日志保存。凭据桥按 `kind` 区分模型密钥（`model`）、机器人 Secret（`bot`）与档案子密钥（`agent_profile`）。
 
 主要路由：
 
@@ -644,6 +644,8 @@ Agent S 等开源项目用于对照评测和专用引擎研究，不直接承担
 - 网络策略只允许 VM 访问必要的 Broker 地址（当前版本尚未实现 VM 级出网隔离；`network.mode=broker_only` 会被拒绝，Broker 依赖短期令牌保护）；
 - Broker 记录用量和错误，敏感内容默认不写普通日志；
 - 重启或撤销令牌后 VM 不能继续使用旧凭据。
+
+**直连（云端离线）例外**：SSH 远程目标上同时开启 `credentialMode=direct` 与 `toolPolicy=native` 的档案不经过 Model Broker，远端运行时用回环模型代理直连网关。代理进程内存里持有该档案的子密钥（`agent_profile:<credentialRef>`，宿主 OS 安全存储解密后经凭据桥按 kind 读取），档案未配置子密钥时持有 Provider 主密钥；凭据不写远端磁盘、会话文件、事件日志或引擎配置，引擎只看到回环代理地址与短期令牌。Provider 的 `credentialCapability` 标明网关能否签子密钥（`scoped` / `main_only` / `none`），界面据此提示档案交出的是子密钥还是主密钥。安全矩阵与隐私说明见 `docs/07-privacy.md` 第 3 节。
 
 技术验证必须覆盖 Provider 流式响应、工具调用、图片、Thinking 块、取消和重试。若 Pi 的 Proxy 协议与目标模型能力不兼容，应先做专用 Provider Adapter，不通过降低安全边界解决。
 
@@ -1007,7 +1009,35 @@ OpenSSH 默认 `MaxSessions=10` 限制单连接的通道数，若隧道、工具
 - 子代理共享父会话的工作区短期令牌与任务代际；审批和预算按实际动作统一计入父任务。
 - 出站 SSH 是宿主主动外连，与未实现的“远程 Web / Relay 入站访问”完全无关；`CONTROL_PLANE_HOST` 仍强制回环。
 
-## 21. 参考资料
+## 21. 执行面三项（2027-01-01）
+
+需求与决定见 `docs/11-next-iteration-requirements.md` 第 3.3、5 节；本节只记实现层面的落点。
+
+### 21.1 浏览器工具集（目标内已装浏览器 + CDP）
+
+- 位置：`packages/agent-runtime/extensions/browser-extension.js`，作为 Pi 扩展随 Worker 会话加载；只有会话能力含 `browser` 时才挂载（`pi-engine.ts` 按 `spec.capabilities` 决定，`worker-rpc-main.ts` 注入路径）。能力由 Agent 档案的 `capabilities` 声明（`worker-runtime/browser-capability.ts` 的 `withBrowserCapability`）；SSH 目标在建 Worker 时做只读探针 `probeTargetBrowser`，区分"没有浏览器"与"探针本身失败"，后者不在宿主侧拒绝，把错误留给运行时。
+- 驱动方式：发现目标内已安装的 Chrome / Chromium / Edge（`AGENT_IN_BOX_BROWSER_BINARY` 可指定），以 `--headless=new` 加独立 profile 目录启动，经 DevTools Protocol 的回环连接控制；不回调宿主、不携带凭据、不新增依赖。目标内没有浏览器时每个工具都返回明确错误，不影响会话。
+- 工具（11 个，串行执行）：`browser_open`、`browser_navigate`、`browser_snapshot`、`browser_click`、`browser_type`、`browser_press`、`browser_select`、`browser_wait`、`browser_screenshot`、`browser_evaluate`、`browser_close`。
+- 边界与防护：只接受 `http:`/`https:` 与精确的 `about:blank`（扩展层只校验 URL 入口，页面内 `file:` 的拦截依赖浏览器）；浏览器进程环境剔除 `AGENT_IN_BOX_*` 与 `NODE_OPTIONS`，`HOME` 指向 profile 内；快照先清除旧引用再编号；截图路径先做词法校验、复核最近存在祖先与父目录的 realpath、拒绝符号链接与硬链接目标，并以 0600 写入；每次工具调用更新 profile 活动标记，超过 6 小时无活动的 profile 目录在启动时回收。
+
+### 21.2 服务器版（无桌面）本地 VM
+
+- 数据与协议：`vm_instances.edition`（迁移 037），创建入参 `edition` 缺省为 `desktop`。
+- 创建与镜像：`vms/vm.service.ts` 按版本选 cloud-init profile（`linux-desktop-worker` / `linux-server-worker`），自动 provisioning 只接受同版本镜像，不匹配就明确报错，不静默换用另一版本；Supervisor 以 `desktop: false` 创建，QEMU 不挂显卡、指针设备与 `-vnc`，使用 `-display none`，控制台走串口。
+- Worker 能力与模型：`worker-runtime/vm-capabilities.ts` 的 `vmWorkerCapabilities` / `assertWorkerModelForVm`——服务器版 Worker 只有 `filesystem`、`shell`，不签 CUA 令牌（`cuaTokenId` 可空），可以用纯文本模型；创建、恢复、切换模型三条路径都按 VM edition 判定。Computer Use 请求返回 `desktop_unavailable`（HTTP 409），实时控制台请求被拒绝；提示词与恢复上下文走无桌面分支，不要求截图。
+- 前端：创建 VM 时选版本（`VmCreateForm` 懒加载），概览页显示"服务器版（无桌面）"。
+- 镜像配方与已知边界见 `images/linux-server/README.md`；仓库不含服务器版镜像，本机没有 QEMU 与真实 Linux 镜像，只做了单元测试验证。
+
+### 21.3 Claude Code 适配器（直连/离线）
+
+- 注册：远端 Worker Runtime 在 `resolveClaudeBinary()` 找到 Claude Code 可执行文件（或 `AGENT_IN_BOX_CLAUDE_BINARY` 指定）时注册 `claude-code` 引擎（`worker-rpc-main.ts`）；默认引擎仍是 `pi-rpc`。`create.ts` 要求使用 Claude Code 引擎的档案目标必须是 SSH 远程主机，且档案为 `credentialMode=direct`、`toolPolicy=native`（直连/云端离线会话），不满足时以 `validation_failed` 拒绝；隧道（宿主 Broker）模式不支持。
+- 进程与模型：以 `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --strict-mcp-config --mcp-config … --system-prompt … --model … --permission-mode bypassPermissions --permission-prompts none` 启动，每会话一个进程；模型请求经目标内回环模型代理转发（网关必须是 `anthropic-messages` 协议，代理地址与 sink 地址都必须是回环），CLI 只拿到代理 URL 与代理令牌（`ANTHROPIC_BASE_URL` / `ANTHROPIC_API_KEY`）；HOME、`CLAUDE_CONFIG_DIR`、临时目录都在 `<sessionRoot>/<workerId>` 下，临时文件不落到状态目录外。
+- 工具与离线出口：CLI 的内置工具以会话用户在目标工作区内原生执行；离线完成与决策经本地 stdio MCP 服务 `offline`（`extensions/offline-mcp-server.js`）暴露 `task_complete`、`request_decision`，复用 Pi 离线扩展的校验与 sink 请求逻辑；`init` 记录必须列出该 MCP 服务且 `status === "connected"`，否则会话失败。
+- 回合语义（与宿主 `lifecycle.ts` / `messages.ts` 对齐）：引擎在内存里持有 `steer` / `followUp`，CLI 回合进行中绝不向 stdin 写用户消息；当前 CLI 回合的 `result` 到达后，按到达顺序把持有的消息逐个作为后续 CLI 回合执行（事件都带同一个宿主 turn），全部结束且没有持有消息时才发一次带该 turn 的 `turn_finished`。这与 Pi 的排队语义一致（排队消息在 Pi 的一次 `agent_settled` 前消费完）；空闲时两者都明确拒绝（宿主在空闲时用 `prompt` 起新回合）。
+- 中止与重启：`abort` 丢弃全部持有消息，向 CLI 发 interrupt 并等该回合的 `result`（`abortTimeoutMs`，默认 5 秒）；超时或控制通道失败时杀掉整个进程树并解绑旧进程（迟到事件不再产生 `session_ended` / `session_failed`），只补发一次 `turn_finished`。被杀后下一次 `prompt` 用**新的** CLI 会话 id 启动新进程，不 `--resume` 被杀的会话（避免悬空 `tool_use`），因此硬杀后对话上下文丢失；引擎句柄 id 不变，`archiveRef` 为当前 CLI 会话 id。
+- 边界：宿主 `resume.ts` 拒绝恢复所有带 `offline` 能力的 Worker，失败的 Claude Code Worker 不能恢复，需新建；引擎级 `resume` 仅为接口完整保留。sink 令牌同时是该 Worker 会话的 RPC bearer，CLI 进程环境可读，与 Pi 离线同等暴露。真实 CLI 2.1.358 只在收到首条用户消息后才发 `init`，所以启动时先等 1.5 秒宽限再挂 init 看门狗（默认 10 秒）；POSIX 进程组终止分支未在 Linux 实跑。
+
+## 22. 参考资料
 
 - Pi 官方仓库：https://github.com/badlogic/pi-mono
 - Pi SDK：https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/sdk.md

@@ -1,5 +1,6 @@
 import type {
   ResourcePolicy,
+  RouterAutonomyPolicy,
   SecuritySettings,
   WorkerLifecyclePolicy,
 } from "@agent-in-box/protocol";
@@ -34,4 +35,18 @@ export const MAX_WORKER_IDLE_TIMEOUT_MS = 24 * 60 * 60_000;
 export const DEFAULT_WORKER_LIFECYCLE_POLICY: WorkerLifecyclePolicy = {
   autoArchiveEnabled: true,
   idleTimeoutMs: 30 * 60_000,
+};
+
+export const MIN_ROUTER_AUTONOMY_TURNS_PER_HOUR = 1;
+export const MAX_ROUTER_AUTONOMY_TURNS_PER_HOUR = 60;
+export const MIN_ROUTER_AUTONOMY_NO_OPS = 1;
+export const MAX_ROUTER_AUTONOMY_NO_OPS = 10;
+export const MIN_ROUTER_AUTONOMY_INTERVAL_MS = 5_000;
+export const MAX_ROUTER_AUTONOMY_INTERVAL_MS = 3_600_000;
+
+export const DEFAULT_ROUTER_AUTONOMY_POLICY: RouterAutonomyPolicy = {
+  enabled: false,
+  maxTurnsPerHour: 6,
+  maxConsecutiveNoOps: 2,
+  minIntervalMs: 30_000,
 };

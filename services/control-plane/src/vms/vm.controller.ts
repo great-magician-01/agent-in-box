@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Post } from "@nestjs/common";
+import { Body, Controller, Delete, Get, Param, Patch, Post } from "@nestjs/common";
 import type {
   CreateVmSnapshotRequest,
   RestoreVmSnapshotRequest,
@@ -55,6 +55,14 @@ export class VmController {
   @Post(":id/resume")
   resume(@Param("id") id: string): Promise<VmInstanceView> {
     return this.vms.resume(id);
+  }
+
+  @Patch(":id/memory-reserve")
+  setMemoryReserve(
+    @Param("id") id: string,
+    @Body() body: { memoryReserveBytes: number },
+  ): Promise<VmInstanceView> {
+    return this.vms.setMemoryReserve(id, body?.memoryReserveBytes);
   }
 
   @Get(":id/console")

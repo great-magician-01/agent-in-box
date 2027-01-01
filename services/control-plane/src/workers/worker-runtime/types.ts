@@ -1,19 +1,26 @@
 import type { Logger } from "@nestjs/common";
 import type { Kysely } from "kysely";
 import type {
+  SessionJournalPage,
   WorkerEngineEvent,
   WorkerInput,
+  WorkerRpcMetrics,
   WorkerSessionHandle,
   WorkerSessionSpec,
   WorkerTurnContext,
 } from "@agent-in-box/agent-runtime";
 import type {
+  CuaArtifactInput,
+  CuaEvidenceResult,
   WorkerLifecyclePolicy,
   WorkerRestoreMode,
   WorkerResumeContextRecord,
 } from "@agent-in-box/protocol";
 import type { DatabaseService } from "../../persistence/database.service";
-import type { OutboxRepository } from "../../persistence/repositories/outbox-repository";
+import type {
+  OutboxMessage,
+  OutboxRepository,
+} from "../../persistence/repositories/outbox-repository";
 import type { WorkerArchiveRepository } from "../../persistence/repositories/worker-archive-repository";
 import type { WorkerRepository } from "../../persistence/repositories/worker-repository";
 import type { ConversationRepository } from "../../persistence/repositories/conversation-repository";
@@ -23,6 +30,7 @@ import type { LeaseService } from "../../persistence/services/lease-service";
 import type { TaskService } from "../../persistence/services/task-service";
 import type { ModelBrokerService } from "../../models/model-broker.service";
 import type { ModelProviderService } from "../../models/model-provider.service";
+import type { ModelCredentialProvider } from "../../models/credential-provider";
 import type { ModelTokenService } from "../../models/model-token.service";
 import type { CuaBrokerService } from "../../computer-use/cua-broker.service";
 import type { CuaExecutionService } from "../../computer-use/cua-execution.service";
@@ -34,9 +42,50 @@ import type { PluginService } from "../../plugins/plugin.service";
 import type { PluginDevelopmentService } from "../../plugins/plugin-development.service";
 import type { PeriodicTask } from "../../runtime/periodic-task";
 import type { TaskFileService } from "../../tasks/task-file.service";
+import type { AgentProfileService } from "../../agents/agent-profile.service";
 import type { WorkerRegistryService } from "../worker-registry.service";
+import type { DecisionRequestService } from "../../governance/decision-request.service";
+import type { HandoffService } from "../../governance/handoff.service";
+import type { RouterEventService } from "../../governance/router-event.service";
 
 export const WORKER_RUNTIME_OPTIONS = Symbol("AGENT_IN_BOX_WORKER_RUNTIME_OPTIONS");
+
+/** Injection token for the host-side verifier of offline completion evidence. */
+export const OFFLINE_COMPLETION_VERIFIER = Symbol("AGENT_IN_BOX_OFFLINE_COMPLETION_VERIFIER");
+
+export interface OfflineCompletionVerification {
+  summary: string;
+  evidence: CuaEvidenceResult[];
+  /** Validated handoff content, or null when the Worker sent none. */
+  handoff: unknown;
+  /** Artifacts the Worker declared and the host validated. */
+  artifacts: CuaArtifactInput[];
+  /** True when the host pulled and verified those artifacts into the task's artifacts. */
+  artifactsPulled: boolean;
+  /** Why artifacts could not be pulled; null when they were, or none were declared. */
+  artifactError: string | null;
+}
+
+/**
+ * Verifies an offline Worker's completion evidence on its target without
+ * landing the task. Registered by the SSH module; absent in lightweight tests.
+ */
+export interface OfflineCompletionVerifier {
+  verify(input: {
+    workerId: string;
+    vmId: string;
+    sessionId: string;
+    taskId: string;
+    executionAttempt: number;
+    request: {
+      requestId: string;
+      summary: string;
+      evidence: readonly unknown[];
+      artifacts?: readonly unknown[];
+      handoff?: unknown;
+    };
+  }): Promise<OfflineCompletionVerification>;
+}
 
 export interface WorkerGuestTarget {
   workerId: string;
@@ -57,11 +106,26 @@ export interface WorkerSshBridgeInfo {
   modelBrokerBaseUrl: string;
   workspaceBrokerBaseUrl: string;
   shellPath: string | null;
+  offlineBudgetMs: number;
+}
+
+export interface WorkerSshTargetResources {
+  memoryTotalBytes: number | null;
+  memoryAvailableBytes: number | null;
+  workerRssBytes: number | null;
+  capturedAt: string | null;
 }
 
 export interface WorkerSshBridge {
   ensureRunning(targetId: string): Promise<unknown>;
   getWorkerBridgeInfo(targetId: string): Promise<WorkerSshBridgeInfo>;
+  /** Run a fixed preflight command on the target; absent in lightweight test bridges. */
+  exec?(
+    targetId: string,
+    command: string,
+  ): Promise<{ code: number; stdout: string; stderr: string }>;
+  /** Optional read-only resource snapshot; absent in lightweight test bridges. */
+  targetResources?(targetId: string): Promise<WorkerSshTargetResources | null>;
 }
 
 export interface WorkerGuestConnection {
@@ -72,6 +136,7 @@ export interface WorkerGuestConnection {
     sessionVersion: string;
     compatible: boolean;
     features?: string[];
+    engines?: Array<{ engineType: string; engineVersion: string; sessionVersion: string }>;
   }>;
   startSession(spec: WorkerSessionSpec): Promise<WorkerSessionHandle>;
   resume(
@@ -85,7 +150,14 @@ export interface WorkerGuestConnection {
   close(sessionId: string): Promise<void>;
   archive(sessionId: string): Promise<{ archiveRef: string; summary: string }>;
   session(sessionId: string): Promise<unknown>;
-  subscribe(sessionId: string, listener: (event: WorkerEngineEvent) => void): () => void;
+  subscribe(
+    sessionId: string,
+    listener: (event: WorkerEngineEvent, eventId: number | null) => void,
+    options?: { after?: number },
+  ): () => void;
+  journal(sessionId: string, after?: number, limit?: number): Promise<SessionJournalPage>;
+  /** Optional Worker RPC /v1/metrics snapshot (absent on lightweight test fakes). */
+  metrics?(): Promise<WorkerRpcMetrics>;
 }
 
 export interface WorkerRuntimeOptions {
@@ -100,11 +172,26 @@ export interface WorkerRuntimeOptions {
   workerLifecyclePolicy?: WorkerLifecyclePolicy;
   idleCheckIntervalMs?: number;
   resumeContextRoot?: string;
+  /** Interval of the durable Outbox watcher; defaults to 2s. */
+  offlineTickIntervalMs?: number;
+  /** How long a paused offline turn waits for a host decision; defaults to 30 minutes. */
+  decisionPauseTimeoutMs?: number;
+  /** Test hook overriding the injected offline completion verifier. */
+  offlineVerifier?: OfflineCompletionVerifier;
+  /** Base backoff delay (ms) for retrying offline completion evidence that was unreachable. */
+  offlineVerificationRetryMs?: number;
 }
 
 export interface WorkerExecutionExpectation {
   taskId: string;
   executionAttempt: number;
+}
+
+/** Which credential an offline (direct) session received. Never the secret itself. */
+export interface OfflineCredentialSource {
+  source: "profile_sub_key" | "provider_main_key";
+  credentialRef: string | null;
+  providerId: string;
 }
 
 export interface ActiveWorker {
@@ -114,7 +201,8 @@ export interface ActiveWorker {
   sessionVersion: string;
   unsubscribe: () => void;
   tokenId: string;
-  cuaTokenId: string;
+  /** Absent for server-edition Workers: they have no Computer Use surface. */
+  cuaTokenId: string | null;
   leaseId: string | null;
   taskId: string | null;
   executionAttempt: number | null;
@@ -134,12 +222,48 @@ export interface ActiveWorker {
   lastRenewAt: number;
   lastLeaseRenewAt: number;
   completedTaskAt: number | null;
+  /** True for a cloud-offline Worker whose task continues on the remote target. */
+  offline: boolean;
+  /** True while the host has lost contact with the remote target. */
+  disconnected: boolean;
+  /** When the host lost contact with the remote target, or null while connected. */
+  disconnectedAt: number | null;
+  /** Last applied journal/event id; events at or below it are ignored. */
+  lastEventId: number;
+  /**
+   * True while replaying missed events from the journal after a host restart
+   * (the host missed every event, including turn boundaries); skips timeline
+   * deltas. In-process reconnects keep this false so missed tool events land.
+   */
+  recovering: boolean;
+  /** True after an offline Worker requested a host decision for this task. */
+  decisionPending: boolean;
+  /** When the offline turn was paused waiting for a host decision. */
+  pausedAt: number | null;
+  /** Completion request id already verified for the current task generation. */
+  completionRequestId: string | null;
+  /** Which credential the offline session received; null for brokered sessions. */
+  offlineCredentialSource: OfflineCredentialSource | null;
+  /** Stream/journal event ids already persisted for tool/approval events (dedup across restart). */
+  recordedStreamEventIds?: Set<number>;
+  /** True once persisted stream event ids were loaded from task_events for this attachment. */
+  streamEventIdsLoaded?: boolean;
+  /** Turn ids already checked for an existing persisted summary message. */
+  checkedTextSummaryTurns?: Set<string>;
+  /** Per-turn result of whether the summary message is already persisted. */
+  persistedSummaryTurns?: Set<string>;
 }
 
 export interface CapturedResumeContext {
   record: WorkerResumeContextRecord;
   imageBase64: string | null;
   injected: boolean;
+}
+
+export interface OfflinePendingMessage {
+  message: OutboxMessage;
+  attempts: number;
+  firstSeenAt: number;
 }
 
 export interface WorkerRuntimeState {
@@ -151,6 +275,16 @@ export interface WorkerRuntimeState {
   ticking: boolean;
   stopped: boolean;
   lastIdleCheckAt: number;
+  /** Outbox id already read by the offline reconcile watcher. */
+  offlineOutboxCursor: number;
+  /** Outbox id at service start; older rows are handled by the startup scan. */
+  offlineStartupBoundaryId: number;
+  /** True after the first offline watcher pass scanned the Outbox from id 0. */
+  offlineOutboxBackfillDone: boolean;
+  /** Last sweep for offline Workers that have no attached session. */
+  lastOfflineSweepAt: number;
+  /** Relevant Outbox rows not yet delivered, keyed by Outbox id. */
+  offlinePending: Map<number, OfflinePendingMessage>;
 }
 
 export interface WorkerRuntimeContext {
@@ -179,6 +313,12 @@ export interface WorkerRuntimeContext {
   conversations?: ConversationRepository | undefined;
   taskFiles?: TaskFileService | undefined;
   sshTargets?: WorkerSshBridge | undefined;
+  profiles?: AgentProfileService | undefined;
+  credentials?: ModelCredentialProvider | undefined;
+  decisionRequests?: DecisionRequestService | undefined;
+  handoffs?: HandoffService | undefined;
+  routerEvents?: RouterEventService | undefined;
+  offlineVerifier?: OfflineCompletionVerifier | undefined;
   connectorFactory: (target: WorkerGuestTarget) => WorkerGuestConnection;
   /** Reconcile task; started lazily only while at least one Worker is attached. */
   tickTask: PeriodicTask;
@@ -192,4 +332,7 @@ export interface WorkerRuntimeContext {
   lifecyclePolicyOverride?: WorkerLifecyclePolicy | undefined;
   idleCheckIntervalMs: number;
   resumeContextRoot: string;
+  decisionPauseTimeoutMs: number;
+  /** Base backoff delay (ms) for unreachable offline evidence verification retries. */
+  offlineVerificationRetryMs?: number;
 }

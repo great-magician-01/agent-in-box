@@ -136,15 +136,17 @@ export class ModelValidationService {
     }
 
     const supportsImage = declaredImageSupport(resolved.model);
-    let secret: string;
-    try {
-      secret = await this.credentials.getSecret(resolved.provider.credentialProviderId);
-    } catch (error) {
-      const code: ModelValidationErrorCode =
-        error instanceof PersistenceError && error.code === "unavailable"
-          ? "credential_unavailable"
-          : "credential_missing";
-      return this.failure(resolved, supportsImage, code, null, null);
+    let secret: string | null = null;
+    if (resolved.provider.credentialCapability !== "none") {
+      try {
+        secret = await this.credentials.getSecret(resolved.provider.credentialProviderId);
+      } catch (error) {
+        const code: ModelValidationErrorCode =
+          error instanceof PersistenceError && error.code === "unavailable"
+            ? "credential_unavailable"
+            : "credential_missing";
+        return this.failure(resolved, supportsImage, code, null, null);
+      }
     }
 
     const startedAt = Date.now();
@@ -284,8 +286,13 @@ function endpointFor(api: WorkerModelApi): "chat/completions" | "messages" {
   return api === "openai-completions" ? "chat/completions" : "messages";
 }
 
-function requestHeaders(api: WorkerModelApi, secret: string): Record<string, string> {
+function requestHeaders(api: WorkerModelApi, secret: string | null): Record<string, string> {
   const common = { accept: "application/json", "content-type": "application/json" };
+  if (secret === null) {
+    return api === "openai-completions"
+      ? common
+      : { ...common, "anthropic-version": ANTHROPIC_VERSION };
+  }
   return api === "openai-completions"
     ? { ...common, authorization: `Bearer ${secret}` }
     : { ...common, "x-api-key": secret, "anthropic-version": ANTHROPIC_VERSION };

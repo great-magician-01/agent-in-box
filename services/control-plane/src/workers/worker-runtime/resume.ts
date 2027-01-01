@@ -6,6 +6,8 @@ import {
   type WorkerSessionSpec,
 } from "@agent-in-box/agent-runtime";
 import type {
+  AgentProfileRecord,
+  VmEdition,
   WorkerArchiveRecord,
   WorkerRecord,
   WorkerRestoreMode,
@@ -18,9 +20,9 @@ import { PersistenceError } from "../../persistence/errors";
 import { toProjectRecord } from "../../persistence/mappers";
 import { nowIso } from "../../persistence/time";
 import {
-  assertImageCapableWorkerModel,
   createWorkerResumeEnvironment,
   developmentSystemPrompt,
+  headlessSystemPrompt,
   modelInputs,
   normalizeResumeMode,
   remoteWorkspaceSystemPrompt,
@@ -29,8 +31,11 @@ import {
   systemPromptForOs,
 } from "../worker-runtime.policy";
 import { captureWorkerResumeScreenshot } from "../worker-resume-screenshot";
+import { admitWorkerTargetMemory, type WorkerMemoryAdmissionSpec } from "./admission";
+import { assertTargetBrowserAvailable } from "./browser-capability";
 import { scheduleTick } from "./claim";
 import { attach, detachActive } from "./lifecycle";
+import { assertWorkerModelForVm, workerSessionCapabilities } from "./vm-capabilities";
 import {
   brokerBaseUrl,
   cuaBrokerBaseUrl,
@@ -53,6 +58,7 @@ export async function resumeWorker(
   if (worker.status !== "archived" && worker.status !== "failed") {
     throw new PersistenceError("conflict", `Worker 状态 ${worker.status} 不能恢复`);
   }
+  const profile = await assertResumableProfile(ctx, worker);
   const mode = normalizeResumeMode(request.mode);
   const archive = await ctx.archives.latestForWorker(workerId, "available");
   const nativeRef = worker.agentSessionRef ?? archive?.archiveRef ?? null;
@@ -105,7 +111,12 @@ export async function resumeWorker(
   ]);
   if (!binding) throw new PersistenceError("conflict", "目标 VM 已解绑，不能恢复 Worker");
   const isSsh = vm.targetKind === "ssh";
-  if (!isSsh) assertImageCapableWorkerModel(model);
+  // Server-edition VMs have no desktop: the resumed Worker keeps native
+  // filesystem and shell tools plus the completion-only CUA channel, with no
+  // desktop tools, CUA screen surface or desktop prompt.
+  const vmEdition: VmEdition = isSsh ? "desktop" : vm.edition;
+  const headless = vmEdition === "server";
+  if (!isSsh) assertWorkerModelForVm(vm.edition, model);
   if (isSsh) {
     if (!ctx.sshTargets) throw new PersistenceError("unavailable", "SSH 目标运行桥接未配置");
     await ctx.sshTargets.ensureRunning(worker.vmId);
@@ -138,6 +149,17 @@ export async function resumeWorker(
       storageRoot: vm.storageRoot,
     };
   }
+  await assertTargetBrowserAvailable(ctx, {
+    vmId: worker.vmId,
+    isSsh,
+    profile,
+    persistedCapabilities: worker.capabilitySet,
+  });
+  const memoryAdmission = await admitWorkerTargetMemory(ctx, {
+    vmId: worker.vmId,
+    isSsh,
+    profile,
+  });
   signal?.throwIfAborted();
   await ctx.workers.updateRuntime(workerId, {
     status: worker.status === "failed" ? "starting" : "restoring",
@@ -167,23 +189,26 @@ export async function resumeWorker(
     }
     const basePrompt = isSsh
       ? remoteWorkspaceSystemPrompt(binding.guest_workspace_path, remoteBridge?.shellPath)
-      : systemPromptForOs(ctx.systemPrompt, vm.osFamily);
+      : headless
+        ? headlessSystemPrompt(ctx.systemPrompt, vm.osFamily)
+        : systemPromptForOs(ctx.systemPrompt, vm.osFamily);
     const baseSpec = await existingPluginSession(
       ctx,
       worker,
       sessionSpec(
         ctx,
         worker,
+        vmEdition,
         binding.guest_workspace_path,
         model.provider.id,
         model.model.id,
         token.token,
-        cuaToken.token,
+        cuaToken?.token ?? null,
         model.provider.api,
         model.model.reasoning === true,
         restoreMode === "summary" && summaryText
-          ? summarySystemPrompt(basePrompt, summaryText, isSsh)
-          : isSsh
+          ? summarySystemPrompt(basePrompt, summaryText, isSsh, headless)
+          : isSsh || headless
             ? basePrompt
             : undefined,
         toProjectRecord(project).agentConfig.mcpEnabled,
@@ -194,6 +219,7 @@ export async function resumeWorker(
               workspaceBaseUrl: remoteBridge.workspaceBrokerBaseUrl,
             }
           : null,
+        { profile, memoryAdmission },
       ),
     );
     if (development) {
@@ -213,7 +239,7 @@ export async function resumeWorker(
         connection = ctx.connectorFactory(target);
         handle = await connection.startSession({
           ...baseSpec,
-          systemPrompt: summarySystemPrompt(basePrompt, summaryText, isSsh),
+          systemPrompt: summarySystemPrompt(basePrompt, summaryText, isSsh, headless),
         });
       }
     } else {
@@ -221,7 +247,7 @@ export async function resumeWorker(
     }
     await Promise.all([
       ctx.tokens.bindSession(token.context.id, handle.sessionId),
-      ctx.cuaTokens.bindSession(cuaToken.context.id, handle.sessionId),
+      ...(cuaToken ? [ctx.cuaTokens.bindSession(cuaToken.context.id, handle.sessionId)] : []),
     ]);
     signal?.throwIfAborted();
     await ctx.workers.updateRuntime(workerId, {
@@ -239,7 +265,9 @@ export async function resumeWorker(
       .set({ archived_at: null })
       .where("id", "=", workerId)
       .execute();
-    attach(ctx, workerId, connection, handle, token.context.id, cuaToken.context.id);
+    attach(ctx, workerId, connection, handle, token.context.id, cuaToken?.context.id ?? null, {
+      offline: baseSpec.modelDirect !== undefined,
+    });
     const context = await restoreContext(
       ctx,
       worker,
@@ -251,7 +279,10 @@ export async function resumeWorker(
     signal?.throwIfAborted();
     if (archive) await ctx.archives.markRestored(archive.id);
     if (!context.injected) {
-      notice = `${notice ? `${notice}；` : ""}恢复环境注入失败，请在下一回合先调用 vm_screenshot 重新观察`;
+      const retryHint = headless
+        ? "恢复环境注入失败，请在下一回合先检查工作区与目标状态"
+        : "恢复环境注入失败，请在下一回合先调用 vm_screenshot 重新观察";
+      notice = `${notice ? `${notice}；` : ""}${retryHint}`;
       await ctx.workers.updateRuntime(workerId, { status: "idle", currentTaskId: null });
     }
     ctx.logger.log(
@@ -282,7 +313,7 @@ export async function resumeWorker(
     }
     await Promise.all([
       ctx.tokens.revoke(token.context.id, "worker_resume_failed"),
-      ctx.cuaTokens.revoke(cuaToken.context.id, "worker_resume_failed"),
+      ...(cuaToken ? [ctx.cuaTokens.revoke(cuaToken.context.id, "worker_resume_failed")] : []),
       ctx.development?.revokeWorker(workerId) ?? Promise.resolve(),
     ]);
     await ctx.workers.updateRuntime(workerId, {
@@ -295,6 +326,35 @@ export async function resumeWorker(
 }
 
 /**
+ * Direct (offline) sessions carry their model gateway and credential as a
+ * modelDirect session spec, which a resumed broker session cannot reproduce.
+ * Refuse explicitly instead of silently downgrading to the host Model Broker.
+ */
+async function assertResumableProfile(
+  ctx: WorkerRuntimeContext,
+  worker: WorkerRecord,
+): Promise<AgentProfileRecord | undefined> {
+  // The persisted capability set is the authoritative record of how the
+  // session was started, so it decides even without the profile service.
+  if (worker.capabilitySet.includes("offline")) {
+    throw new PersistenceError("unavailable", "云端离线 Worker 不支持恢复会话；请新建 Worker");
+  }
+  if (!worker.agentProfileId || !ctx.profiles) return undefined;
+  let profile: AgentProfileRecord;
+  try {
+    profile = await ctx.profiles.get(worker.agentProfileId);
+  } catch (error) {
+    // A profile removed since the session started cannot be direct.
+    if (error instanceof PersistenceError && error.code === "not_found") return undefined;
+    throw error;
+  }
+  if (profile.credentialMode === "direct" && profile.toolPolicy === "native") {
+    throw new PersistenceError("unavailable", "云端离线 Worker 不支持恢复会话；请新建 Worker");
+  }
+  return profile;
+}
+
+/**
  * Issues both tokens for resume. A CUA token failure used to leave the model
  * token valid and the Worker stuck in "restoring" until a control-plane
  * restart; now it revokes the issued token and marks the Worker failed.
@@ -304,7 +364,7 @@ async function issueResumeTokens(
   worker: WorkerRecord,
   providerId: string,
   modelId: string,
-  audience: "cua" | "workspace" = "cua",
+  audience: "cua" | "workspace" | null = "cua",
 ) {
   try {
     const token = await ctx.tokens.issue({
@@ -315,6 +375,10 @@ async function issueResumeTokens(
       model: modelId,
       taskId: null,
     });
+    // A server-edition Worker receives a CUA-audience token used only for
+    // task completion: requireBinding rejects every desktop CUA call on a
+    // server-edition VM and complete() rejects screen evidence.
+    if (audience === null) return { token, cuaToken: null };
     try {
       const cuaToken = await ctx.cuaTokens.issue({
         workerId: worker.id,
@@ -369,7 +433,10 @@ export async function restoreContext(
   let screenshot: WorkerResumeContextRecord["screenshot"] = null;
   let screenshotPath: string | null = null;
   const isRemote = worker.capabilitySet.includes("remote_workspace");
-  if (!isRemote) {
+  // A server-edition Worker has no computer_use capability, so there is no
+  // desktop to observe and no screenshot to attach to the resume brief.
+  const isHeadless = !isRemote && !worker.capabilitySet.includes("computer_use");
+  if (!isRemote && !isHeadless) {
     try {
       const observed = await ctx.guest.observe(worker.vmId);
       const captured = await captureWorkerResumeScreenshot({
@@ -430,7 +497,7 @@ export async function restoreContext(
       record.createdAt,
     );
     await active.connection.prompt(active.sessionId, {
-      text: resumeBrief(restoreMode, environment, notice, isRemote),
+      text: resumeBrief(restoreMode, environment, notice, isRemote, isHeadless),
       ...(imageBase64 ? { images: [{ mimeType: "image/png" as const, data: imageBase64 }] } : {}),
     });
     return { record, imageBase64, injected: true };
@@ -534,19 +601,31 @@ async function buildResumeEnvironment(
 function sessionSpec(
   ctx: WorkerRuntimeContext,
   worker: WorkerRecord,
+  vmEdition: VmEdition,
   workspacePath: string,
   providerId: string,
   modelId: string,
   brokerToken: string,
-  cuaToken: string,
+  cuaToken: string | null,
   providerApi: "openai-completions" | "anthropic-messages" = "openai-completions",
   reasoning = false,
   systemPrompt?: string,
   mcpEnabled = false,
   inputModalities: readonly ("text" | "image")[] = ["text", "image"],
   remoteBroker?: { modelBaseUrl: string; workspaceBaseUrl: string } | null,
+  shared?: {
+    profile?: AgentProfileRecord | undefined;
+    memoryAdmission: WorkerMemoryAdmissionSpec;
+  },
 ): WorkerSessionSpec {
   const isRemote = Boolean(remoteBroker) || worker.capabilitySet.includes("remote_workspace");
+  const capabilities = workerSessionCapabilities({
+    isRemote,
+    edition: vmEdition,
+    developmentMode: worker.developmentMode === true,
+    profile: shared?.profile,
+    persistedCapabilities: worker.capabilitySet,
+  });
   return {
     workerId: worker.id,
     projectId: worker.projectId,
@@ -558,11 +637,8 @@ function sessionSpec(
     systemPrompt: isRemote
       ? developmentSystemPrompt(systemPrompt ?? remoteWorkspaceSystemPrompt(workspacePath), false)
       : developmentSystemPrompt(systemPrompt ?? ctx.systemPrompt, worker.developmentMode === true),
-    capabilities: isRemote
-      ? ["remote_workspace"]
-      : worker.developmentMode === true
-        ? ["computer_use", "filesystem", "shell"]
-        : ["computer_use"],
+    capabilities,
+    ...(shared ? { memoryAdmission: shared.memoryAdmission } : {}),
     mcpEnabled,
     provider: providerId,
     model: modelId,
@@ -575,10 +651,16 @@ function sessionSpec(
       reasoning,
       input: [...inputModalities],
     },
-    ...(isRemote && remoteBroker
+    ...(isRemote && remoteBroker && cuaToken
       ? { workspaceBroker: { baseUrl: remoteBroker.workspaceBaseUrl, token: cuaToken } }
-      : isRemote
+      : isRemote || !cuaToken
         ? {}
-        : { computerUse: { baseUrl: cuaBrokerBaseUrl(ctx), token: cuaToken } }),
+        : {
+            computerUse: {
+              baseUrl: cuaBrokerBaseUrl(ctx),
+              token: cuaToken,
+              ...(vmEdition === "server" ? { completionOnly: true } : {}),
+            },
+          }),
   };
 }

@@ -57,7 +57,10 @@ export function ObserverSidebar({
   const [connectNonce, setConnectNonce] = useState(0);
   const [takeoverMode, setTakeoverMode] = useState(false);
   const [takeoverConfirm, setTakeoverConfirm] = useState(false);
-  const [sshConfirm, setSshConfirm] = useState(false);
+  // The SSH takeover confirmation is bound to the target it was requested for.
+  // Visibility is derived from the current selection, so switching targets
+  // hides it without an effect that could undo a later click.
+  const [sshConfirmVmId, setSshConfirmVmId] = useState<string | null>(null);
   const [sshBusy, setSshBusy] = useState(false);
   const [sshError, setSshError] = useState<string | null>(null);
   const [sshNotice, setSshNotice] = useState<string | null>(null);
@@ -149,7 +152,6 @@ export function ObserverSidebar({
 
   useEffect(() => {
     closeSshSession();
-    setSshConfirm(false);
     setSshError(null);
     setSshNotice(null);
   }, [open, tab, selectedVmId, closeSshSession]);
@@ -233,7 +235,7 @@ export function ObserverSidebar({
 
   async function confirmSshTakeover(): Promise<void> {
     if (!selectedVmId || sshBusy) return;
-    setSshConfirm(false);
+    setSshConfirmVmId(null);
     setSshBusy(true);
     setSshError(null);
     await openSshSession(selectedVmId, {
@@ -406,7 +408,13 @@ export function ObserverSidebar({
           )}
           <label className="field">
             <span>执行目标</span>
-            <Select value={selectedVmId} onChange={(event) => setSelectedVmId(event.target.value)}>
+            <Select
+              value={selectedVmId}
+              onChange={(event) => {
+                setSelectedVmId(event.target.value);
+                setSshConfirmVmId(null);
+              }}
+            >
               <option value="">未选择</option>
               {vms.map((item) => (
                 <option key={item.vm.id} value={item.vm.id}>
@@ -497,7 +505,7 @@ export function ObserverSidebar({
                     type="button"
                     className="primary"
                     disabled={sshBusy}
-                    onClick={() => setSshConfirm(true)}
+                    onClick={() => setSshConfirmVmId(selected?.vm.id ?? null)}
                   >
                     <TerminalIcon aria-hidden="true" />
                     接管远程终端
@@ -572,13 +580,13 @@ export function ObserverSidebar({
         onCancel={() => setTakeoverConfirm(false)}
       />
       <ConfirmDialog
-        open={sshConfirm}
+        open={sshConfirmVmId !== null && sshConfirmVmId === selectedVmId && tab === "vm"}
         title="接管远程终端？"
         description={`接管「${selected?.vm.name ?? ""}」将取得该远程主机的人工独占控制租约，正在此目标上执行的 AI 任务会暂停/阻塞，直到你点击「释放终端」。`}
         confirmLabel="确认接管并打开终端"
         danger
         onConfirm={() => void confirmSshTakeover()}
-        onCancel={() => setSshConfirm(false)}
+        onCancel={() => setSshConfirmVmId(null)}
       />
       {sshTrustDialogs}
     </aside>

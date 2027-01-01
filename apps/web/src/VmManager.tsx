@@ -3,7 +3,6 @@ import type { VmInstanceView } from "@agent-in-box/protocol";
 import { Image as ImageIcon, RefreshCw, Server, Sparkles, Wrench } from "lucide-react";
 import { buildVmMoreMenuItems, effectivePower } from "./vm-manager.policy";
 import { Page, PageBody, PageHead, LoadingState } from "./ui";
-import { VmCreateForm } from "./VmCreateForm";
 import { CreateMenu } from "./vm-manager/CreateMenu";
 import type { VmManagerProps } from "./vm-manager/types";
 import { useVmManagerConsole } from "./vm-manager/useVmManagerConsole";
@@ -25,6 +24,12 @@ export type { ConsoleRequest, VmManagerProps } from "./vm-manager/types";
 
 const SshTargetDialog = lazy(() =>
   import("./SshTargetDialog").then((module) => ({ default: module.SshTargetDialog })),
+);
+
+// The create dialog is only shown on demand; keeping it in its own chunk keeps
+// the VM manager bundle inside its budget.
+const VmCreateForm = lazy(() =>
+  import("./VmCreateForm").then((module) => ({ default: module.VmCreateForm })),
 );
 
 export function VmManager({
@@ -260,13 +265,15 @@ export function VmManager({
       </PageBody>
 
       {creation.createOpen && (
-        <VmCreateForm
-          form={creation.createForm}
-          images={creation.availableImages}
-          hostReserveBytes={hostReserveBytes}
-          dialogRef={creation.createDialogRef}
-          onClose={creation.closeCreate}
-        />
+        <Suspense fallback={<LoadingState label="正在加载创建对话框…" />}>
+          <VmCreateForm
+            form={creation.createForm}
+            images={creation.availableImages}
+            hostReserveBytes={hostReserveBytes}
+            dialogRef={creation.createDialogRef}
+            onClose={creation.closeCreate}
+          />
+        </Suspense>
       )}
 
       {sshDialogOpen && (

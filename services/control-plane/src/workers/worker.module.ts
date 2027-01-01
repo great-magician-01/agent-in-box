@@ -11,6 +11,8 @@ import { WorkerRegistryController } from "./worker-registry.controller";
 import { WorkerRegistryService } from "./worker-registry.service";
 import { WorkerRuntimeService } from "./worker-runtime.service";
 import { SshCoreModule } from "../ssh/ssh-core.module";
+import { AgentProfileModule } from "../agents/agent-profile.module";
+import { GovernanceModule } from "../governance/governance.module";
 
 @Module({
   imports: [
@@ -22,6 +24,8 @@ import { SshCoreModule } from "../ssh/ssh-core.module";
     SettingsModule,
     PluginModule,
     SshCoreModule,
+    AgentProfileModule,
+    GovernanceModule,
   ],
   controllers: [WorkerController, WorkerRegistryController],
   providers: [WorkerRuntimeService, WorkerRegistryService],

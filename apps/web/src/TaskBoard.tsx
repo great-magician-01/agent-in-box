@@ -49,6 +49,9 @@ import { useTaskBoardFilters } from "./task-board/useTaskBoardFilters";
 const TaskReplay = lazy(() =>
   import("./TaskReplay").then((module) => ({ default: module.TaskReplay })),
 );
+const AcceptanceTab = lazy(() =>
+  import("./task-board/AcceptanceTab").then((module) => ({ default: module.AcceptanceTab })),
+);
 
 export { mergeRecords, mergeTracePages } from "./task-board/taskBoardModel";
 
@@ -602,6 +605,23 @@ export function TaskBoard({
                     onShowScreenshots={showScreenshots}
                     onAction={run}
                   />
+                </ScrollArea>
+              ) : null}
+
+              {detailTab === "acceptance" ? (
+                <ScrollArea
+                  className="detail-body"
+                  role="tabpanel"
+                  aria-labelledby={tabsId + "-tab-acceptance"}
+                  tabIndex={0}
+                >
+                  <Suspense fallback={<LoadingState label="正在加载验收信息…" />}>
+                    <AcceptanceTab
+                      key={detail.task.id}
+                      taskId={detail.task.id}
+                      revision={revision}
+                    />
+                  </Suspense>
                 </ScrollArea>
               ) : null}
 

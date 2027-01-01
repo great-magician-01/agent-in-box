@@ -8,6 +8,7 @@ import type {
   IsoTimestamp,
   OsFamily,
   TaskStatus,
+  VmEdition,
   VmPowerState,
   WorkerStatus,
 } from "./common";
@@ -48,6 +49,12 @@ export interface VmInstanceRecord {
   name: string;
   /** Execution environment kind: local QEMU VM (default/omitted) or outbound SSH Linux host. */
   targetKind?: "vm" | "ssh";
+  /**
+   * VM edition: "desktop" (graphical desktop) or "server" (headless, no
+   * Computer Use). Optional so fixtures written before the column default
+   * still type-check; persisted rows always resolve to "desktop" or "server".
+   */
+  edition?: VmEdition;
   /** Null for SSH execution targets that are not created from a local VM image. */
   imageId: Id | null;
   osFamily: OsFamily;
@@ -60,6 +67,12 @@ export interface VmInstanceRecord {
   createdAt: IsoTimestamp;
   lastStartedAt: IsoTimestamp | null;
   provisioning: VmProvisioningRecord;
+  /**
+   * Bytes reserved for this target during Worker startup memory admission.
+   * Always populated by API responses; kept optional on the record type so
+   * persisted-row fixtures that predate the column still type-check.
+   */
+  memoryReserveBytes?: number;
 }
 
 export interface ProjectWorkspaceConfig {
@@ -149,6 +162,8 @@ export interface WorkerRecord {
   lastErrorMessage: string | null;
   providerId: string | null;
   modelId: string | null;
+  /** Agent profile the Worker was created from; absent on legacy rows. */
+  agentProfileId?: string | null;
 }
 
 export interface ConversationRecord {

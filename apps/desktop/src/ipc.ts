@@ -236,7 +236,7 @@ export function registerDesktopIpc(dependencies: DesktopIpcDependencies): Deskto
     IPC_CHANNELS.credentialsRemove,
     (event, kind: unknown, providerId: string): DesktopCredentialStatus => {
       assertTrustedSender(event, dependencies.isTrustedRendererUrl);
-      if (kind !== "model" && kind !== "bot") {
+      if (kind !== "model" && kind !== "bot" && kind !== "agent_profile") {
         throw new Error("凭据类型无效");
       }
       return dependencies.credentialStore.remove(kind, providerId);

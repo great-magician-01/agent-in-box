@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.6.0](https://github.com/great-magician-01/agent-in-box/compare/v0.5.0...v0.6.0) (2027-01-01)
+
+
+### Features
+
+* **ssh:** support remote hosts as first-class execution targets ([600a05a](https://github.com/great-magician-01/agent-in-box/commit/600a05ab82fbe1f77c6d82585e93fb150297ffd4))
+* **ssh:** support remote hosts as first-class execution targets ([556d0c1](https://github.com/great-magician-01/agent-in-box/commit/556d0c125c94be4f2d32786df7839d6e2dd73f83))
+* support agent profiles, offline workers and router acceptance ([cba9181](https://github.com/great-magician-01/agent-in-box/commit/cba918110e17d12e4933561b0a875da7460739fb))
+* support agent profiles, offline workers and router acceptance ([c7fb910](https://github.com/great-magician-01/agent-in-box/commit/c7fb910e21ea5208ce69fd1df8860ce89d20e0f2))
+
+
+### Bug Fixes
+
+* **agent-runtime:** align verify-evidence test realpath with native resolver ([799bc82](https://github.com/great-magician-01/agent-in-box/commit/799bc82a6289be362544afa533bb172be97cf6ac))
+* **control-plane:** make credential bridge and SSH tool probe tests pass on Linux ([d7abc50](https://github.com/great-magician-01/agent-in-box/commit/d7abc509301c8894b7982184bd69cebdb325e5d8))
+* **control-plane:** raise vitest timeouts for integration-style suites ([df851de](https://github.com/great-magician-01/agent-in-box/commit/df851defa5a3b72ffcd327da1bf1cbea60d993cd))
+* **packaging:** replace corepack symlink in remote Worker runtime ([ac2f2ab](https://github.com/great-magician-01/agent-in-box/commit/ac2f2abbbddab6ac7b2417c58b8416435a5d313f))
+
 ## [0.5.0](https://github.com/great-magician-01/agent-in-box/compare/v0.4.0...v0.5.0) (2026-12-30)
 
 

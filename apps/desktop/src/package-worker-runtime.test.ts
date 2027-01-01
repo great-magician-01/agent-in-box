@@ -1,4 +1,4 @@
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { existsSync, readdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -180,15 +180,20 @@ describe("verifyWorkerRuntimeStaging (independent of whitelist)", () => {
         stagingDirectory: realStaging,
       });
       for (const missing of ["model-proxy.js", "session-journal.js", "fetch-safe-port.js"]) {
-        const mutated = path.join(await temporaryDirectory(), "mutated-worker");
-        await cp(realStaging, mutated, { recursive: true });
-        await rm(path.join(mutated, "dist", missing));
-        await expect(verifyWorkerRuntimeStaging(mutated)).rejects.toThrow(
-          new RegExp(missing.replace(/\.js$/, "")),
-        );
+        // Hide one file in the temporary staging tree without duplicating node_modules.
+        const file = path.join(realStaging, "dist", missing);
+        const hidden = path.join(realStaging, missing);
+        await rename(file, hidden);
+        try {
+          await expect(verifyWorkerRuntimeStaging(realStaging)).rejects.toThrow(
+            new RegExp(missing.replace(/\.js$/, "")),
+          );
+        } finally {
+          await rename(hidden, file);
+        }
       }
     }
-  });
+  }, 20_000); // Real staging includes disk I/O and child-process verification.
 
   it("fails when a transitive relative module is missing even if never in the dist whitelist", async () => {
     expect(workerDistFiles).not.toContain("entry-only-helper.js");

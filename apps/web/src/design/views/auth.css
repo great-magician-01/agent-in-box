@@ -376,80 +376,6 @@ body .onb .state-error {
   padding: 12px 14px;
 }
 
-body .onb .providers {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-
-body .onb .provider {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  width: 100%;
-  height: auto;
-  min-height: 0;
-  padding: 12px 14px;
-  border: 1px solid var(--border-strong);
-  border-radius: 12px;
-  background: var(--surface);
-  box-shadow: none;
-  color: var(--text);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-
-body .onb .provider:hover {
-  background: var(--surface-2);
-}
-
-body .onb .provider[aria-pressed="true"] {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
-
-body .onb .provider .p-ic {
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: var(--surface-2);
-  color: var(--text-2);
-  flex: none;
-}
-
-body .onb .provider .p-ic svg {
-  width: 17px;
-  height: 17px;
-}
-
-body .onb .provider[aria-pressed="true"] .p-ic {
-  border-color: var(--accent-border);
-  background: var(--accent-soft);
-  color: var(--accent-text);
-}
-
-body .onb .provider .p-body {
-  display: grid;
-  gap: 1px;
-  min-width: 0;
-}
-
-body .onb .provider .p-body strong {
-  display: block;
-  font-size: 14px;
-  font-weight: 600;
-}
-
-body .onb .provider .p-body > span {
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1.4;
-}
-
 body .card.onb-side {
   display: grid;
   gap: 12px;
@@ -481,6 +407,88 @@ body .onb-side .side-note {
   line-height: 1.6;
 }
 
+body .card.onb-main.onb-main-model {
+  padding: 18px 20px;
+  gap: 14px;
+}
+
+body .onb .onb-model-step {
+  gap: 14px;
+}
+
+body .onb .onb-vm-fieldset {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+
+body .onb .onb-vm-fieldset legend {
+  padding: 0 6px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+body .onb .onb-vm-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+body .onb .onb-vm-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  cursor: pointer;
+}
+
+body .onb .onb-vm-option:has(input:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+body .onb .onb-vm-option input[type="radio"] {
+  width: 16px;
+  height: 16px;
+  margin: 3px 0 0;
+  flex: none;
+}
+
+body .onb .onb-vm-option-body {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+body .onb .onb-vm-option-body strong {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+body .onb .onb-vm-option-body strong svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+
+body .onb .onb-vm-option-body > span {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
 body .onb-foot {
   display: flex;
   align-items: center;
@@ -510,7 +518,7 @@ body .onb-foot .pos {
     padding: 18px;
   }
 
-  body .onb .providers {
+  body .onb .onb-vm-options {
     grid-template-columns: minmax(0, 1fr);
   }
 

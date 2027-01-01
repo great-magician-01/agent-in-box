@@ -1,3 +1,4 @@
+import { smokeFirstRun } from "./smoke-first-run";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
@@ -1398,6 +1399,16 @@ async function bootstrap(): Promise<void> {
                 text: document.body.innerText.slice(0, 600)
               }))()`,
             )) as Record<string, unknown>;
+            const fixturePort = Number(process.env.AGENT_IN_BOX_SMOKE_MODEL_PORT);
+            if (
+              fixturePort &&
+              process.env.AGENT_IN_BOX_SMOKE_REPORT &&
+              status.state === "running" &&
+              process.env.AGENT_IN_BOX_DATA_ROOT &&
+              process.env.AGENT_IN_BOX_CONFIG_DIR
+            ) {
+              renderer.firstRun = await smokeFirstRun(mainWindow.webContents, fixturePort);
+            }
           }
         } catch (error) {
           renderer = { error: String(error) };

@@ -1,0 +1,255 @@
+/* 共享模型连接表单：复用全局 .sp-form-grid / .sp-check / .sp-actions / .notice。 */
+.mcf {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+.mcf .field {
+  min-width: 0;
+}
+.mcf .field small {
+  font-weight: 400;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.mcf .mc-check.sp-check {
+  height: auto;
+  min-height: 28px;
+  padding: 0;
+  font-weight: 400;
+  white-space: normal;
+}
+.mcf .sp-actions {
+  margin-top: 0;
+}
+
+.mcf-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.mcf button.mcf-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-full);
+  background: var(--surface);
+  box-shadow: none;
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.mcf button.mcf-chip:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+.mcf button.mcf-chip[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.mcf-chip svg {
+  width: 14px;
+  height: 14px;
+}
+
+.mc-key-head,
+.mc-image-line,
+.mc-discovered-head,
+.mc-advanced-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.mc-key-head {
+  justify-content: space-between;
+}
+.mc-key-head strong {
+  font-size: 13px;
+}
+.mc-image-line,
+.mc-advanced-row {
+  justify-content: space-between;
+}
+.mc-image-line {
+  justify-content: flex-start;
+  gap: 4px 10px;
+  margin-top: 4px;
+}
+
+.mc-label {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 500;
+}
+.mc-model-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+.mcf .mc-discover-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.mc-discover-btn svg {
+  width: 15px;
+  height: 15px;
+}
+.mc-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.mc-discover-error {
+  margin: 0;
+  font-size: 12.5px;
+}
+
+.mc-discovered {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+.mc-discovered-head {
+  justify-content: space-between;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.mc-filter {
+  width: 220px;
+  max-width: 100%;
+  height: 32px;
+  min-height: 32px;
+}
+.mc-discovered-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 224px;
+  overflow-y: auto;
+}
+.mcf button.mc-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  height: auto;
+  min-height: 32px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: left;
+}
+.mcf button.mc-pick:hover:not(:disabled),
+.mcf button.mc-pick.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.mc-pick-id {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+.mc-pick-meta {
+  color: var(--muted);
+  font-size: 12px;
+}
+.mc-pick svg {
+  width: 14px;
+  height: 14px;
+  color: var(--accent-text);
+  flex: none;
+}
+
+.mc-advanced {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.mc-advanced > summary {
+  cursor: pointer;
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 500;
+}
+.mc-advanced-body {
+  display: grid;
+  gap: 14px;
+  margin-top: 12px;
+}
+.mc-advanced-row strong {
+  font-size: 13px;
+}
+
+.mc-feedback {
+  display: grid;
+  gap: 10px;
+}
+.mc-feedback:empty {
+  display: none;
+}
+.mcf .mc-result {
+  margin: 0;
+  color: var(--text);
+}
+.mc-result-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.mc-result-head > svg {
+  width: 16px;
+  height: 16px;
+  color: var(--ok);
+}
+.mc-result-head strong {
+  color: var(--ok);
+  font-size: 13.5px;
+}
+.mc-result-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.mc-warn {
+  margin: 0;
+  color: var(--warn);
+  font-size: 12.5px;
+}
+
+@media (max-width: 760px) {
+  .mcf-grid.sp-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mcf-grid .span-2 {
+    grid-column: auto;
+  }
+  .mcf button.mcf-chip,
+  .mcf button.mc-pick,
+  .mcf .mc-discover-btn {
+    min-height: 44px;
+  }
+  .mc-model-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mc-filter {
+    width: 100%;
+  }
+}

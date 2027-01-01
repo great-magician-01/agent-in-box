@@ -279,6 +279,19 @@ export interface TaskReviewCreateRequest {
   notes?: string | null;
 }
 
+/**
+ * Body for a human-submitted review over HTTP. The server always records the
+ * reviewer as `human` and settles the task atomically with the review.
+ */
+export interface TaskReviewSubmitRequest {
+  verdict: TaskReviewVerdict;
+  gaps?: unknown[];
+  notes?: string | null;
+  reworkInstruction?: string;
+  /** Optional criterion results applied in the same transaction before gates run. */
+  results?: TaskAcceptanceCriterionResultInput[];
+}
+
 export interface TaskHandoffUpsertRequest {
   content: TaskHandoffContent;
 }

@@ -170,9 +170,10 @@ export interface DataRetentionSettings {
 }
 
 /**
- * Opt-in autonomous-turn policy for the host Router. The Router tails task
- * status outbox events and reacts to them within this budget; disabled by
- * default so the Router only runs when the user or a bot sends a message.
+ * Router optional-autonomy policy. Open-ended proactive autonomy is opt-in and
+ * disabled by default; mandatory follow-up of dispatched tasks (completion,
+ * failure, blockage and acceptance) runs independently of `enabled` within
+ * the configured budget.
  */
 export interface RouterAutonomyPolicy {
   enabled: boolean;

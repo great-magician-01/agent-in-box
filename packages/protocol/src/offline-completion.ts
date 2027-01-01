@@ -23,10 +23,34 @@ export interface OfflineCompletionResult {
   workerId: string;
 }
 
+/**
+ * Stored in `task.result` when an online Worker (CUA or online SSH workspace)
+ * submitted independently verified evidence and the task entered
+ * `awaiting_acceptance` instead of completing directly. Fields mirror
+ * OfflineCompletionResult so reviewers and the UI render both identically.
+ */
+export interface OnlineCompletionResult {
+  requestId?: string;
+  offline: false;
+  verified: boolean;
+  verifiedAt: string;
+  detail: string | null;
+  evidence: CuaEvidenceResult[];
+  artifacts: CuaArtifactInput[];
+  artifactsPulled?: boolean;
+  artifactError?: string | null;
+  workerId: string;
+  executionAttempt?: number;
+  target?: string;
+  unreachable?: boolean;
+}
+
+export type TaskCompletionResult = OfflineCompletionResult | OnlineCompletionResult;
+
 /** Completion a task carries into acceptance, as shown to the Router and the UI. */
 export interface TaskAcceptanceCompletion {
   summary: string;
-  result: OfflineCompletionResult;
+  result: TaskCompletionResult;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -42,4 +66,20 @@ export function isOfflineCompletionResult(value: unknown): value is OfflineCompl
     typeof value.verified === "boolean" &&
     Array.isArray(value.evidence)
   );
+}
+
+/** Narrows a stored task result to an online completion awaiting acceptance. */
+export function isOnlineCompletionResult(value: unknown): value is OnlineCompletionResult {
+  return (
+    isRecord(value) &&
+    value.offline === false &&
+    typeof value.verified === "boolean" &&
+    typeof value.workerId === "string" &&
+    Array.isArray(value.evidence)
+  );
+}
+
+/** True for either online or offline completion evidence stored on a task. */
+export function isTaskCompletionResult(value: unknown): value is TaskCompletionResult {
+  return isOfflineCompletionResult(value) || isOnlineCompletionResult(value);
 }

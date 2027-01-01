@@ -494,7 +494,10 @@ describe("Worker RPC cloud-offline foundation", () => {
       offline: { budgetMs: 5000 },
     });
     const handed = engine.startedSpecs.at(-1)!;
-    expect(handed.localSink).toEqual({ baseUrl, token: TOKEN });
+    expect(handed.localSink?.baseUrl).toBe(baseUrl);
+    expect(typeof handed.localSink?.token).toBe("string");
+    expect(handed.localSink?.token).not.toBe(TOKEN);
+    const sinkToken = handed.localSink!.token;
 
     const posted = await post(`/v1/workers/worker-1/complete`, {
       requestId: "offline-complete-1",
@@ -506,12 +509,15 @@ describe("Worker RPC cloud-offline foundation", () => {
       current.records.some((record) => record.kind === "completion"),
     );
     expect(JSON.stringify(page)).not.toContain(TOKEN);
+    expect(JSON.stringify(page)).not.toContain(sinkToken);
     expect(JSON.stringify(await client.session(session.sessionId))).not.toContain(TOKEN);
+    expect(JSON.stringify(await client.session(session.sessionId))).not.toContain(sinkToken);
     const onDisk = await readFile(
       path.join(sessionRoot, "journals", session.sessionId, "journal.jsonl"),
       "utf8",
     );
     expect(onDisk).not.toContain(TOKEN);
+    expect(onDisk).not.toContain(sinkToken);
 
     // A non-offline session never receives a sink, even if a client sends one.
     await client.startSession({
@@ -641,7 +647,7 @@ describe("Worker RPC cloud-offline foundation", () => {
     stop();
   });
 
-  it("aborts a session after the offline budget expires without a subscriber", async () => {
+  it("stops an offline session at a safe point on budget expiry without killing the session or stream", async () => {
     const session = await client.startSession({ ...spec(root), offline: { budgetMs: 100 } });
     // Offline budget only guards an in-flight Worker turn, never an idle session.
     await client.prompt(session.sessionId, { text: "run" });
@@ -649,20 +655,197 @@ describe("Worker RPC cloud-offline foundation", () => {
     await waitFor(() => engine.aborts.includes(session.sessionId));
     const page = await waitForJournal(session.sessionId, (current) => {
       const marker = current.records.some((record) => record.kind === "marker");
-      const ended = current.records.some(
+      const budgetEvent = current.records.some(
         (record) =>
-          record.kind === "event" && (record.data as WorkerEngineEvent).type === "session_ended",
+          record.kind === "event" &&
+          (record.data as WorkerEngineEvent).type === "offline_budget_exhausted",
       );
-      return marker && ended;
+      const turnEnd = current.records.some(
+        (record) =>
+          record.kind === "event" && (record.data as WorkerEngineEvent).type === "turn_finished",
+      );
+      return marker && budgetEvent && turnEnd;
     });
     const marker = page.records.find((record) => record.kind === "marker");
     expect(marker?.data).toMatchObject({ marker: "offline_budget_exhausted" });
-    const ended = page.records.find(
-      (record) =>
-        record.kind === "event" && (record.data as WorkerEngineEvent).type === "session_ended",
-    );
-    expect(ended?.data).toMatchObject({ type: "session_ended", reason: "cancelled" });
+    // Session and event stream stay usable for host reconciliation and resume.
+    await expect(client.session(session.sessionId)).resolves.toMatchObject({
+      status: "active",
+      turnActive: false,
+    });
+    const seen: WorkerEngineEvent["type"][] = [];
+    const stop = client.subscribe(session.sessionId, (event) => seen.push(event.type));
+    await waitFor(async () => (await client.session(session.sessionId)).connected === true);
+    engine.emit(session.sessionId, { type: "text_delta", delta: "after-budget" });
+    await waitFor(() => seen.includes("text_delta"));
+    expect(seen).not.toContain("session_ended");
     expect(engine.aborts.filter((id) => id === session.sessionId)).toHaveLength(1);
+    stop();
+  });
+
+  it("force-stops task_complete and force-pauses request_decision on active offline turns", async () => {
+    const session = await client.startSession({
+      ...spec(root),
+      offline: { budgetMs: 60_000 },
+    });
+    const events: WorkerEngineEvent[] = [];
+    const stop = client.subscribe(session.sessionId, (event) => events.push(event));
+    await waitFor(async () => (await client.session(session.sessionId)).connected === true);
+
+    await client.prompt(session.sessionId, {
+      text: "work",
+      turn: { turnId: "turn-complete", taskId: "task-1", executionAttempt: 1 },
+    });
+    await waitFor(async () => (await client.session(session.sessionId)).turnActive === true);
+    const completed = await post(`/v1/workers/worker-1/complete`, {
+      requestId: "force-complete-1",
+      summary: "done",
+      evidence: [{ type: "process", name: "tests" }],
+    });
+    expect(completed.status).toBe(200);
+    await waitFor(() => engine.aborts.includes(session.sessionId));
+    await waitFor(async () => (await client.session(session.sessionId)).turnActive === false);
+    await waitFor(() => events.some((event) => event.type === "turn_finished"));
+    expect(events.findIndex((event) => event.type === "completion_requested")).toBeLessThan(
+      events.findIndex((event) => event.type === "turn_finished"),
+    );
+
+    engine.aborts.length = 0;
+    await client.prompt(session.sessionId, {
+      text: "next work",
+      turn: { turnId: "turn-decision", taskId: "task-1", executionAttempt: 1 },
+    });
+    await waitFor(async () => (await client.session(session.sessionId)).turnActive === true);
+    const decisionPosted = await post(`/v1/workers/worker-1/decision`, {
+      requestId: "force-pause-1",
+      what: "git push",
+      why: "release",
+      impact: "external publish",
+    });
+    expect(decisionPosted.status).toBe(200);
+    await waitFor(() => engine.aborts.includes(session.sessionId));
+    await waitFor(async () => (await client.session(session.sessionId)).turnActive === false);
+    await waitFor(() => events.some((event) => event.type === "decision_requested"));
+    await expect(client.session(session.sessionId)).resolves.toMatchObject({
+      status: "active",
+      turnActive: false,
+    });
+    stop();
+  });
+
+  it("scopes sink tokens to sink/permission routes and enforces risk permissions with one-shot grants", async () => {
+    const workspace = path.join(root, "workspace");
+    const session = await client.startSession({
+      ...spec(workspace),
+      offline: { budgetMs: 60_000 },
+    });
+    const sinkToken = engine.startedSpecs.at(-1)!.localSink!.token;
+    const withToken = (token: string, route: string, body: unknown) =>
+      fetch(`${baseUrl}${route}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+      });
+
+    // Sink token can post completion/decision and query permissions, but can
+    // never call host management or permission-grant endpoints.
+    const sinkComplete = await withToken(sinkToken, `/v1/workers/worker-1/complete`, {
+      requestId: "sink-token-complete",
+      summary: "done",
+      evidence: [{ type: "process", name: "node" }],
+    });
+    expect(sinkComplete.status).toBe(200);
+    for (const route of ["prompt", "abort", "grant-decision"]) {
+      const denied = await withToken(sinkToken, `/v1/sessions/${session.sessionId}/${route}`, {
+        text: "x",
+        requestId: "anything",
+      });
+      expect(denied.status, route).toBe(401);
+    }
+
+    // Non-hard risky action is blocked and auto-recorded as a decision request.
+    await client.prompt(session.sessionId, {
+      text: "work",
+      turn: { turnId: "t-perm", taskId: "task-9", executionAttempt: 1 },
+    });
+    const firstCheck = await withToken(sinkToken, `/v1/workers/worker-1/permission-check`, {
+      toolName: "Bash",
+      input: { command: "git push origin main" },
+    });
+    expect(firstCheck.status).toBe(200);
+    const firstBody = (await firstCheck.json()) as {
+      decision: string;
+      requestId?: string;
+      reason?: string;
+    };
+    expect(firstBody.decision).toBe("deny");
+    expect(firstBody.requestId).toMatch(/^risk-/);
+    expect(firstBody.reason).toContain("git");
+    await waitFor(() => engine.aborts.includes(session.sessionId));
+
+    // Sink token cannot self-grant; host RPC grant unlocks exactly one matching call.
+    expect(
+      (
+        await withToken(sinkToken, `/v1/sessions/${session.sessionId}/grant-decision`, {
+          requestId: firstBody.requestId,
+        })
+      ).status,
+    ).toBe(401);
+    await expect(client.grantDecision(session.sessionId, firstBody.requestId!)).resolves.toEqual({
+      granted: true,
+      mode: "action",
+    });
+
+    const grantedOnce = await withToken(sinkToken, `/v1/workers/worker-1/permission-check`, {
+      toolName: "Bash",
+      input: { command: "git push origin main" },
+    });
+    await expect(grantedOnce.json()).resolves.toMatchObject({
+      decision: "allow",
+      granted: true,
+    });
+    const afterConsume = await withToken(sinkToken, `/v1/workers/worker-1/permission-check`, {
+      toolName: "Bash",
+      input: { command: "git push origin main" },
+    });
+    await expect(afterConsume.json()).resolves.toMatchObject({ decision: "deny" });
+
+    // Continuation-turn grant only applies to a subsequent active turn and
+    // still never unlocks hard privilege escalation (sudo).
+    await client.grantDecision(session.sessionId, "free-text-decision", {
+      allowContinuation: true,
+    });
+    await client.prompt(session.sessionId, {
+      text: "approved continuation",
+      turn: { turnId: "t-cont", taskId: "task-9", executionAttempt: 1 },
+    });
+    const inApprovedTurn = await withToken(sinkToken, `/v1/workers/worker-1/permission-check`, {
+      toolName: "Bash",
+      input: { command: "git push origin main" },
+    });
+    await expect(inApprovedTurn.json()).resolves.toMatchObject({ decision: "allow" });
+    const sudoInApprovedTurn = await withToken(sinkToken, `/v1/workers/worker-1/permission-check`, {
+      toolName: "Bash",
+      input: { command: "sudo whoami" },
+    });
+    await expect(sudoInApprovedTurn.json()).resolves.toMatchObject({ decision: "deny" });
+    engine.emit(session.sessionId, { type: "turn_finished" });
+    await waitFor(async () => (await client.session(session.sessionId)).turnActive === false);
+    const afterTurnEnd = await withToken(sinkToken, `/v1/workers/worker-1/permission-check`, {
+      toolName: "Bash",
+      input: { command: "git push origin main" },
+    });
+    await expect(afterTurnEnd.json()).resolves.toMatchObject({ decision: "deny" });
+
+    // Workspace-safe command passes directly without a decision.
+    const safeRead = await withToken(sinkToken, `/v1/workers/worker-1/permission-check`, {
+      toolName: "Read",
+      input: { file_path: path.join(workspace, "a.txt") },
+    });
+    await expect(safeRead.json()).resolves.toMatchObject({ decision: "allow" });
   });
 
   it("cancels the offline budget while a subscriber is attached", async () => {
@@ -675,6 +858,47 @@ describe("Worker RPC cloud-offline foundation", () => {
     expect(engine.aborts).not.toContain(session.sessionId);
     stop();
     await waitFor(() => engine.aborts.includes(session.sessionId));
+  });
+
+  it("ignores a stale turn_finished from a finished turn and coalesces repeated sink stops", async () => {
+    const session = await client.startSession({
+      ...spec(root),
+      offline: { budgetMs: 60_000 },
+    });
+    const turnOld = { turnId: "old-turn", taskId: "task-1", executionAttempt: 1 };
+    await client.prompt(session.sessionId, { text: "turn one", turn: turnOld });
+    engine.emit(session.sessionId, { type: "turn_finished", turn: turnOld });
+    await waitFor(async () => (await client.session(session.sessionId)).turnActive === false);
+
+    const turnNew = { turnId: "new-turn", taskId: "task-1", executionAttempt: 1 };
+    await client.prompt(session.sessionId, { text: "turn two", turn: turnNew });
+    await waitFor(async () => (await client.session(session.sessionId)).turnActive === true);
+
+    // A late turn_finished from the previous turn must not end the new turn.
+    engine.emit(session.sessionId, { type: "turn_finished", turn: turnOld });
+    await delay(50);
+    await expect(client.session(session.sessionId)).resolves.toMatchObject({
+      turnActive: true,
+    });
+
+    // Two different decision requests arriving together coalesce into one
+    // engine abort of the active turn, while both requests are journaled once.
+    await Promise.all([
+      post(`/v1/workers/worker-1/decision`, {
+        requestId: "coalesce-d1",
+        what: "push",
+        why: "ship",
+        impact: "remote change",
+      }),
+      post(`/v1/workers/worker-1/decision`, {
+        requestId: "coalesce-d2",
+        what: "delete dir",
+        why: "cleanup",
+        impact: "removes files",
+      }),
+    ]);
+    await delay(100);
+    expect(engine.aborts.filter((id) => id === session.sessionId)).toHaveLength(1);
   });
 
   it("reports connected and turnActive in the session view", async () => {

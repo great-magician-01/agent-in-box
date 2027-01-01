@@ -18,11 +18,17 @@ import {
   type TaskHandoffContent,
   type TaskHandoffRecord,
   type TaskHandoffUpsertRequest,
-  type TaskReviewCreateRequest,
   type TaskReviewRecord,
+  type TaskReviewSubmitRequest,
+  type TaskReviewVerdict,
 } from "@agent-in-box/protocol";
 import { PersistenceError } from "../persistence/errors";
-import { AcceptanceService, type TaskAcceptanceView } from "./acceptance.service";
+import { TaskService } from "../persistence/services/task-service";
+import {
+  AcceptanceService,
+  type TaskAcceptanceView,
+  type TaskReviewSettlement,
+} from "./acceptance.service";
 import { DecisionRequestService } from "./decision-request.service";
 import { DecisionService } from "./decision.service";
 import { HandoffService } from "./handoff.service";
@@ -139,6 +145,7 @@ export class TaskGovernanceController {
   constructor(
     private readonly acceptance: AcceptanceService,
     private readonly handoffs: HandoffService,
+    private readonly tasks: TaskService,
   ) {}
 
   @Get(":id/acceptance")
@@ -149,10 +156,20 @@ export class TaskGovernanceController {
   @Put(":id/acceptance")
   setCriteria(
     @Param("id") id: string,
-    @Body() body: TaskAcceptanceCriterionInput[] | { criteria?: TaskAcceptanceCriterionInput[] },
+    @Body()
+    body:
+      | TaskAcceptanceCriterionInput[]
+      | {
+          criteria?: TaskAcceptanceCriterionInput[];
+          mode?: "replace" | "append";
+        },
   ): Promise<TaskAcceptanceCriterionRecord[]> {
     const criteria = Array.isArray(body) ? body : body?.criteria;
-    return this.acceptance.setCriteria(id, criteria ?? []);
+    const mode = Array.isArray(body) ? undefined : body?.mode;
+    return this.acceptance.setCriteria(id, criteria ?? [], {
+      actor: "human",
+      ...(mode !== undefined ? { mode } : {}),
+    });
   }
 
   @Post(":id/acceptance/results")
@@ -162,7 +179,9 @@ export class TaskGovernanceController {
     body: TaskAcceptanceCriterionResultInput[] | { results?: TaskAcceptanceCriterionResultInput[] },
   ): Promise<TaskAcceptanceCriterionRecord[]> {
     const results = Array.isArray(body) ? body : body?.results;
-    return this.acceptance.recordResults(id, results ?? []);
+    // Authenticated local HTTP user is the human reviewer; client-supplied
+    // reviewer/actor fields are never trusted.
+    return this.acceptance.recordResults(id, results ?? [], { actor: "human" });
   }
 
   @Get(":id/reviews")
@@ -173,9 +192,21 @@ export class TaskGovernanceController {
   @Post(":id/reviews")
   review(
     @Param("id") id: string,
-    @Body() body: TaskReviewCreateRequest,
-  ): Promise<TaskReviewRecord> {
-    return this.acceptance.review(id, body);
+    @Body() body: TaskReviewSubmitRequest,
+  ): Promise<TaskReviewSettlement> {
+    const payload = (
+      typeof body === "object" && body !== null ? body : {}
+    ) as Partial<TaskReviewSubmitRequest>;
+    return this.acceptance.reviewAndSettle(this.tasks, id, {
+      reviewer: "human",
+      verdict: payload.verdict as TaskReviewVerdict,
+      ...(payload.gaps !== undefined ? { gaps: payload.gaps } : {}),
+      ...(payload.notes !== undefined ? { notes: payload.notes } : {}),
+      ...(payload.reworkInstruction !== undefined
+        ? { reworkInstruction: payload.reworkInstruction }
+        : {}),
+      ...(payload.results !== undefined ? { results: payload.results } : {}),
+    });
   }
 
   @Get(":id/handoff")

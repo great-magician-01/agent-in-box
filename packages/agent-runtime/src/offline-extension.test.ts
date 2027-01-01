@@ -1,23 +1,37 @@
 import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+type ToolCallHandler = (
+  event: { toolName?: string; input?: Record<string, unknown> },
+  ctx?: { signal?: AbortSignal },
+) => Promise<{ block: boolean; reason?: string } | undefined>;
 
 interface RegisteredTool {
   name: string;
   label?: string;
+  executionMode?: string;
   description: string;
   parameters: Record<string, unknown>;
   execute(
     id: string,
     params: Record<string, unknown>,
     signal?: AbortSignal,
-  ): Promise<{ content: Array<{ type: string; text?: string }>; details?: unknown }>;
+    onUpdate?: unknown,
+    ctx?: { abort?: () => void },
+  ): Promise<{
+    content: Array<{ type: string; text?: string }>;
+    details?: unknown;
+    terminate?: boolean;
+  }>;
 }
 
 interface MockPi {
   tools: Map<string, RegisteredTool>;
+  toolCallHandlers: ToolCallHandler[];
   registerTool(tool: RegisteredTool): void;
+  on(event: string, handler: ToolCallHandler): void;
 }
 
 interface CapturedRequest {
@@ -56,6 +70,10 @@ let responder: SinkResponder = () => ({
 beforeEach(() => {
   savedEnv = Object.fromEntries(sinkEnvKeys.map((key) => [key, process.env[key]]));
   requests = [];
+  responder = () => ({
+    status: 200,
+    payload: { accepted: true, requestId: "unused", recordId: 1 },
+  });
 });
 
 afterEach(async () => {
@@ -76,8 +94,12 @@ afterEach(async () => {
 function createMockPi(): MockPi {
   const mock: MockPi = {
     tools: new Map(),
+    toolCallHandlers: [],
     registerTool(tool) {
       mock.tools.set(tool.name, tool);
+    },
+    on(event, handler) {
+      if (event === "tool_call") mock.toolCallHandlers.push(handler);
     },
   };
   return mock;
@@ -122,9 +144,11 @@ function respondJson(res: ServerResponse, result: { status: number; payload: unk
   res.end(JSON.stringify(result.payload));
 }
 
-async function loadExtension(): Promise<(pi: MockPi) => void> {
+async function loadExtension(): Promise<
+  (pi: Pick<MockPi, "registerTool"> & Partial<Pick<MockPi, "on">>) => void
+> {
   const module = (await import(pathToFileURL(extensionPath).href)) as {
-    default: (pi: MockPi) => void;
+    default: (pi: Pick<MockPi, "registerTool"> & Partial<Pick<MockPi, "on">>) => void;
   };
   return module.default;
 }
@@ -286,5 +310,104 @@ describe("registerOfflineExtension", () => {
         impact: "external side effect",
       }),
     ).rejects.toThrow(/invalid Worker RPC bearer token/);
+  });
+
+  it("marks sink tools sequential and terminate, and aborts the turn only after durable sink acceptance", async () => {
+    await startSinkServer();
+    responder = (body) => ({
+      status: 200,
+      payload: { accepted: true, requestId: body.requestId, recordId: 77 },
+    });
+    const register = await loadExtension();
+    const pi = createMockPi();
+    register(pi);
+
+    const complete = pi.tools.get("task_complete")!;
+    const decision = pi.tools.get("request_decision")!;
+    expect(complete.executionMode).toBe("sequential");
+    expect(decision.executionMode).toBe("sequential");
+
+    const abortComplete = vi.fn();
+    const completed = await complete.execute(
+      "c1",
+      { summary: "done", evidence: [{ type: "process", name: "node" }] },
+      undefined,
+      undefined,
+      { abort: abortComplete },
+    );
+    expect(completed.terminate).toBe(true);
+    expect(abortComplete).toHaveBeenCalledTimes(1);
+
+    const abortDecision = vi.fn();
+    const paused = await decision.execute(
+      "d1",
+      { what: "git push", why: "ship", impact: "publishes" },
+      undefined,
+      undefined,
+      { abort: abortDecision },
+    );
+    expect(paused.terminate).toBe(true);
+    expect(abortDecision).toHaveBeenCalledTimes(1);
+
+    responder = () => ({
+      status: 400,
+      payload: { error: { code: "validation_failed", message: "bad evidence" } },
+    });
+    const abortFailed = vi.fn();
+    await expect(
+      complete.execute("c2", { summary: "bad", evidence: [] }, undefined, undefined, {
+        abort: abortFailed,
+      }),
+    ).rejects.toThrow(/bad evidence/);
+    expect(abortFailed).not.toHaveBeenCalled();
+  });
+
+  it("gates every tool_call through the runtime permission endpoint and fails closed", async () => {
+    await startSinkServer();
+    responder = (body, url) => {
+      if (!url.endsWith("/permission-check")) {
+        return { status: 200, payload: { accepted: true, requestId: body.requestId, recordId: 1 } };
+      }
+      const command = String((body.input as { command?: string })?.command ?? "");
+      if (command.includes("git push")) {
+        return {
+          status: 200,
+          payload: { decision: "deny", category: "external_send", reason: "禁止未授权 git push" },
+        };
+      }
+      if (command === "boom") {
+        return { status: 500, payload: { error: { message: "internal" } } };
+      }
+      return { status: 200, payload: { decision: "allow", category: "workspace_command" } };
+    };
+    const register = await loadExtension();
+    const pi = createMockPi();
+    register(pi);
+    expect(pi.toolCallHandlers).toHaveLength(1);
+    const gate = pi.toolCallHandlers[0]!;
+
+    await expect(
+      gate({ toolName: "bash", input: { command: "npm test" } }),
+    ).resolves.toBeUndefined();
+    expect(requests.at(-1)).toMatchObject({
+      method: "POST",
+      url: "/v1/workers/worker-7/permission-check",
+      authorization: "Bearer sink-secret-token",
+      body: { toolName: "bash", input: { command: "npm test" } },
+    });
+
+    const denied = await gate({ toolName: "bash", input: { command: "git push origin main" } });
+    expect(denied).toEqual({ block: true, reason: "禁止未授权 git push" });
+
+    const failedClosed = await gate({ toolName: "bash", input: { command: "boom" } });
+    expect(failedClosed?.block).toBe(true);
+    expect(failedClosed?.reason).toMatch(/权限防线不可用/);
+
+    // Sink tools always remain callable without a permission roundtrip.
+    const before = requests.length;
+    await expect(
+      gate({ toolName: "request_decision", input: { what: "a", why: "b", impact: "c" } }),
+    ).resolves.toBeUndefined();
+    expect(requests).toHaveLength(before);
   });
 });

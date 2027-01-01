@@ -32,9 +32,10 @@ const TASK_TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
   // The host lost contact with the target while the Worker turn continues
   // offline within its budget; only reconnect or evidence completion leave it.
   disconnected: ["running", "awaiting_acceptance", "cancelled"],
-  // The Worker reported completion and evidence was verified; only acceptance
-  // or rejection leaves the acceptance gate.
-  awaiting_acceptance: ["completed", "blocked", "cancelled"],
+  // The Worker reported completion and entered the acceptance gate. Acceptance
+  // completes it; rejection requeues it directly for rework without parking it
+  // in blocked, or a human/system cancels or blocks it explicitly.
+  awaiting_acceptance: ["completed", "blocked", "cancelled", "created", "queued", "waiting_vm"],
   completed: [],
   failed: ["created", "waiting_vm", "queued"],
   cancelled: [],
@@ -221,3 +222,4 @@ export function guestPathEqualsOrWithin(candidate: string, root: string): boolea
 
 export * from "./schedule";
 export * from "./ssh";
+export * from "./acceptance";

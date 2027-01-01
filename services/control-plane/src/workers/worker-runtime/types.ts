@@ -147,6 +147,12 @@ export interface WorkerGuestConnection {
   steer(sessionId: string, input: WorkerInput): Promise<"queued" | "handled">;
   followUp(sessionId: string, input: WorkerInput): Promise<"queued" | "handled">;
   abort(sessionId: string, expectedTurn?: WorkerTurnContext): Promise<void>;
+  /** Optional host-only grant for the permission gate on offline runtimes. */
+  grantDecision?(
+    sessionId: string,
+    requestId: string,
+    options?: { allowContinuation?: boolean },
+  ): Promise<{ granted: boolean; mode?: string }>;
   close(sessionId: string): Promise<void>;
   archive(sessionId: string): Promise<{ archiveRef: string; summary: string }>;
   session(sessionId: string): Promise<unknown>;
@@ -252,6 +258,15 @@ export interface ActiveWorker {
   checkedTextSummaryTurns?: Set<string>;
   /** Per-turn result of whether the summary message is already persisted. */
   persistedSummaryTurns?: Set<string>;
+  /** True once the runtime's offline budget exhausted this turn. */
+  budgetExhausted?: boolean;
+  /** Completion request ids already processed for this task generation. */
+  completionRequestIds?: Set<string>;
+  /** Decision requestIds whose worker.decision_requested audit event was written. */
+  decisionAuditIds?: Set<string>;
+  decisionAuditIdsLoaded?: boolean;
+  /** Last forced-abort timestamp while restoring a pending-decision pause. */
+  decisionAbortAt?: number | null;
 }
 
 export interface CapturedResumeContext {
@@ -264,6 +279,7 @@ export interface OfflinePendingMessage {
   message: OutboxMessage;
   attempts: number;
   firstSeenAt: number;
+  nextAttemptAt?: number;
 }
 
 export interface WorkerRuntimeState {
@@ -285,6 +301,10 @@ export interface WorkerRuntimeState {
   lastOfflineSweepAt: number;
   /** Relevant Outbox rows not yet delivered, keyed by Outbox id. */
   offlinePending: Map<number, OfflinePendingMessage>;
+  /** Decision keys currently being delivered (serializes Outbox and sweep paths). */
+  decisionDeliveryInFlight?: Set<string>;
+  /** Decision keys delivered in this process (supplements DB delivery markers). */
+  decisionDeliveredKeys?: Set<string>;
 }
 
 export interface WorkerRuntimeContext {

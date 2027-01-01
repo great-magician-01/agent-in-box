@@ -29,7 +29,7 @@ import { isSafePosixPath, posixQuote } from "../../ssh/ssh-util";
 import { admitWorkerTargetMemory } from "./admission";
 import { assertTargetBrowserAvailable } from "./browser-capability";
 import { scheduleTick } from "./claim";
-import { attach, detachActive } from "./lifecycle";
+import { attach, detachActive, normalizeOfflineBudgetMs } from "./lifecycle";
 import { assertWorkerModelForVm, workerSessionCapabilities } from "./vm-capabilities";
 import { restoreContext } from "./resume";
 import {
@@ -304,7 +304,8 @@ export async function createWorker(
         : developmentSystemPrompt(basePrompt, !isSsh && input.developmentMode === true),
       capabilities,
       memoryAdmission,
-      mcpEnabled,
+      // Offline Workers must not load unvetted external MCP servers/tools.
+      mcpEnabled: offline ? false : mcpEnabled,
       provider: model.provider.id,
       model: model.model.id,
       ...(offline
@@ -319,7 +320,7 @@ export async function createWorker(
               input: [...modelInputs(model)],
               ...modelSpecMetadata(model.model),
             },
-            offline: { budgetMs: bridge!.offlineBudgetMs },
+            offline: { budgetMs: normalizeOfflineBudgetMs(bridge!.offlineBudgetMs) },
           }
         : {
             modelBroker: {
@@ -550,6 +551,10 @@ async function recordOfflineCredentialSource(
   }
 }
 
+/** Constant shell probe: prints any hard system paths writable by this user. */
+const OUTSIDE_WORKSPACE_WRITABLE_CHECK =
+  'for p in /etc /usr /usr/local /boot /root /var/lib; do if [ -e "$p" ] && [ -w "$p" ]; then printf \'%s \' "$p"; fi; done';
+
 async function runOfflinePreflight(
   bridge: WorkerSshBridge,
   targetId: string,
@@ -561,23 +566,37 @@ async function runOfflinePreflight(
       "SSH 目标运行桥接不支持远程命令执行，无法完成专用用户预检",
     );
   }
-  if (!isSafePosixPath(workspacePath)) {
+  if (!isSafePosixPath(workspacePath) || workspacePath === "/") {
     throw new PersistenceError(
       "unavailable",
-      `专用用户预检未通过：工作目录路径无效：${workspacePath}`,
+      `专用用户预检未通过：工作目录路径无效或不能为根目录：${workspacePath}`,
     );
   }
   const exec = bridge.exec.bind(bridge);
   const failures: string[] = [];
   try {
     const uid = await exec(targetId, "id -u");
-    if (uid.code !== 0) {
-      failures.push("无法确认当前用户（id -u 执行失败）");
-    } else if (uid.stdout.trim() === "0") {
+    const uidText = uid.stdout.trim();
+    if (uid.code !== 0 || !/^\d+$/.test(uidText)) {
+      failures.push("无法确认当前用户（id -u 执行失败或返回非数字 UID）");
+    } else if (uidText === "0") {
       failures.push("当前用户为 root（uid=0）");
+    } else if (uidText === "65534") {
+      failures.push("当前用户为共享 nobody 账户（uid=65534），必须使用专用系统用户");
     }
   } catch (error) {
     failures.push(`无法确认当前用户（${errorMessage(error)}）`);
+  }
+  try {
+    const groups = await exec(targetId, "id -nG");
+    const groupList = groups.stdout.trim().split(/\s+/).filter(Boolean);
+    if (groups.code !== 0) {
+      failures.push("无法检查用户所属组（id -nG 执行失败）");
+    } else if (groupList.includes("sudo") || groupList.includes("wheel")) {
+      failures.push("当前用户属于 sudo/wheel 特权组，不满足不能 sudo 的要求");
+    }
+  } catch (error) {
+    failures.push(`无法检查用户所属组（${errorMessage(error)}）`);
   }
   try {
     const sudo = await exec(targetId, "sudo -n true");
@@ -603,6 +622,16 @@ async function runOfflinePreflight(
     }
   } catch (error) {
     failures.push(`无法检查工作目录写权限（${errorMessage(error)}）`);
+  }
+  try {
+    const outside = await exec(targetId, OUTSIDE_WORKSPACE_WRITABLE_CHECK);
+    if (outside.code !== 0) {
+      failures.push("无法检查工作区外目录写权限");
+    } else if (outside.stdout.trim()) {
+      failures.push(`工作区外系统目录可写（${outside.stdout.trim()}），不满足专用用户边界`);
+    }
+  } catch (error) {
+    failures.push(`无法检查工作区外目录写权限（${errorMessage(error)}）`);
   }
   if (failures.length > 0) {
     throw new PersistenceError("unavailable", `专用用户预检未通过：${failures.join("；")}`);

@@ -758,8 +758,13 @@ describe("WorkspaceExecutionService", () => {
       ],
     };
     const done = await h.service.complete(h.token, completeBody);
-    expect(done.completed).toBe(true);
-    expect((await h.tasks.get(h.taskId))?.status).toBe("completed");
+    expect(done).toMatchObject({
+      ok: true,
+      completed: false,
+      awaitingAcceptance: true,
+      taskStatus: "awaiting_acceptance",
+    });
+    expect((await h.tasks.get(h.taskId))?.status).toBe("awaiting_acceptance");
     const artifactRows = await h.db
       .selectFrom("task_artifacts")
       .selectAll()
@@ -769,9 +774,20 @@ describe("WorkspaceExecutionService", () => {
     const stored = await readFile(path.join(layoutRootFor(h), artifactRows[0]!.relative_path));
     expect(stored.equals(content)).toBe(true);
 
-    // Same requestId replays idempotently even though task is already completed.
+    // Same requestId replays idempotently while still awaiting acceptance.
     const replay = await h.service.complete(h.token, completeBody);
-    expect(replay.completed).toBe(true);
+    expect(replay).toEqual(done);
+
+    // After acceptance completes the task, replay also stays idempotent.
+    await h.tasks.acceptTask(h.taskId);
+    const replayAfterAccept = await h.service.complete(h.token, completeBody);
+    expect(replayAfterAccept).toMatchObject({
+      ok: true,
+      completed: true,
+      awaitingAcceptance: false,
+      taskStatus: "completed",
+    });
+    expect((await h.tasks.get(h.taskId))?.status).toBe("completed");
   }, 20_000);
 
   it("stores an optional handoff attached to task_complete completion", async () => {
@@ -789,8 +805,8 @@ describe("WorkspaceExecutionService", () => {
         next: "运行部署脚本",
       },
     });
-    expect(done.completed).toBe(true);
-    expect((await h.tasks.get(h.taskId))?.status).toBe("completed");
+    expect(done).toMatchObject({ completed: false, awaitingAcceptance: true });
+    expect((await h.tasks.get(h.taskId))?.status).toBe("awaiting_acceptance");
     const saved = await h.handoffs.latest(h.taskId);
     expect(saved?.workerId).toBe(h.workerId);
     expect(saved?.content).toEqual({
@@ -825,7 +841,7 @@ describe("WorkspaceExecutionService", () => {
       evidence,
       handoff: { done: "只写了 done" },
     });
-    expect(done.completed).toBe(true);
+    expect(done).toMatchObject({ completed: false, awaitingAcceptance: true });
     expect((await h.handoffs.latest(h.taskId))?.content).toEqual({
       done: "只写了 done",
       left: "",
@@ -869,8 +885,8 @@ describe("WorkspaceExecutionService", () => {
       evidence: [{ type: "file", path: "/workspace/out.txt", sizeBytes: content.length }],
       handoff: { done: "完成了工作" },
     });
-    expect(done.completed).toBe(true);
-    expect((await h.tasks.get(h.taskId))?.status).toBe("completed");
+    expect(done).toMatchObject({ completed: false, awaitingAcceptance: true });
+    expect((await h.tasks.get(h.taskId))?.status).toBe("awaiting_acceptance");
   }, 20_000);
 
   it("verifies offline completion evidence without landing the task or touching execution state", async () => {

@@ -146,4 +146,30 @@ describe("buildRouterSystemPrompt", () => {
       basePrompt,
     );
   });
+
+  it("includes the trusted built-in skill catalog only when requested and guards unreachable acceptance", () => {
+    const withCatalog = buildRouterSystemPrompt({
+      base: "BASE",
+      principles: [],
+      includeSkillCatalog: true,
+    });
+    expect(withCatalog).toContain("## 内置技能（受信任、按事件/需求加载）");
+    expect(withCatalog).toContain("quality-review");
+    expect(withCatalog).toContain("offline-reconciliation");
+    expect(withCatalog).toContain("environment-management");
+    expect(withCatalog).toContain("偏好");
+    expect(withCatalog.length).toBeLessThan(20_000);
+
+    const withoutCatalog = buildRouterSystemPrompt({ base: "BASE", principles: [] });
+    expect(withoutCatalog).not.toContain("内置技能");
+
+    const acceptancePrompt = buildRouterSystemPrompt({
+      base: "BASE",
+      principles: [],
+      pendingAcceptance: [{ id: "t1", objective: "报表" }],
+    });
+    expect(acceptancePrompt).toContain("unreachable=true");
+    expect(acceptancePrompt).toContain("不得给出 rejected");
+    expect(acceptancePrompt).toContain("证据暂时不可达不等于工作未完成");
+  });
 });

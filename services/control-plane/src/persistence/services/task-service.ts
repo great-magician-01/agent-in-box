@@ -6,6 +6,7 @@ import type {
   HumanVerificationResolveResult,
   Page,
   PageRequest,
+  TaskAcceptanceCriterionInput,
   TaskArtifactInput,
   TaskArtifactRecord,
   TaskBoardItem,
@@ -16,7 +17,13 @@ import type {
   TaskRecord,
   TaskStatus,
 } from "@agent-in-box/protocol";
-import { normalizeQueuePriority } from "@agent-in-box/domain";
+import {
+  buildBaselineAcceptanceCriteria,
+  normalizeAcceptanceCriterionInputs,
+  normalizeQueuePriority,
+  taskResultUnreachable,
+  type NormalizedCriterionInput,
+} from "@agent-in-box/domain";
 import { guestAttachmentPath } from "../../tasks/task-file-paths";
 import { nowIso } from "../time";
 import {
@@ -79,6 +86,12 @@ export interface CreateTaskInput {
    * id is always the newly created task.
    */
   initialMessage?: AppendConversationMessageInput;
+  /**
+   * Optional concrete acceptance criteria written in the same transaction as
+   * task creation (before the task can ever be claimed). Omitted tasks receive
+   * baseline criteria at claim / acceptance submission instead.
+   */
+  criteria?: TaskAcceptanceCriterionInput[];
 }
 
 function normalizeAttachmentIds(value: string[] | undefined): string[] {
@@ -158,6 +171,12 @@ export class TaskService {
     }
     const dependsOn = normalizeDependencyIds(input.dependsOn);
     const attachmentIds = normalizeAttachmentIds(input.attachmentIds);
+    let criteria: NormalizedCriterionInput[] | undefined;
+    if (input.criteria !== undefined) {
+      const checked = normalizeAcceptanceCriterionInputs(input.criteria);
+      if (!checked.ok) throw new PersistenceError("validation_failed", checked.message);
+      criteria = checked.value;
+    }
     const normalized = {
       projectId: input.projectId,
       vmId: input.vmId,
@@ -169,6 +188,7 @@ export class TaskService {
       parentTaskId: input.parentTaskId ?? null,
       dependsOn,
       attachmentIds,
+      criteria: criteria ?? null,
     };
     const requestHash = createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
     // Idempotency is project-scoped; the model-supplied key must never collide
@@ -361,6 +381,9 @@ export class TaskService {
         }
       }
       await this.tasks.insertTask(task, trx);
+      if (criteria && criteria.length > 0) {
+        await this.insertCriterionRows(task.id, criteria, now, trx);
+      }
       for (const [position, inboxFileId] of attachmentIds.entries()) {
         await trx
           .insertInto("task_attachments")
@@ -481,6 +504,7 @@ export class TaskService {
         : vm.power_state === "running"
           ? "queued"
           : "waiting_vm";
+      await this.resetCriterionResultsInTransaction(taskId, trx);
       return this.transitionInTransaction(
         taskId,
         target,
@@ -512,7 +536,13 @@ export class TaskService {
    */
   async requeue(
     taskId: string,
-    options?: { reworkInstruction?: string } | string,
+    options?:
+      | {
+          reworkInstruction?: string;
+          fromStatuses?: readonly TaskStatus[];
+        }
+      | string,
+    executor?: DatabaseExecutor,
   ): Promise<TaskRecord> {
     const rawInstruction =
       typeof options === "string" ? options : (options?.reworkInstruction ?? "");
@@ -520,11 +550,25 @@ export class TaskService {
     if (reworkInstruction.length > 4000) {
       throw new PersistenceError("validation_failed", "返工说明不能超过 4000 个字符");
     }
-    return this.db.transaction().execute(async (trx) => {
+    const allowedFrom: readonly TaskStatus[] =
+      typeof options === "object" && options?.fromStatuses?.length
+        ? options.fromStatuses
+        : ["blocked"];
+    const run = async (trx: DatabaseExecutor): Promise<TaskRecord> => {
       const current = await this.tasks.getTask(taskId, trx);
       if (!current) throw new NotFoundError(`任务不存在：${taskId}`);
-      if (current.status !== "blocked") {
-        throw new InvalidTransitionError("只有 Blocked 任务可以重新排队");
+      if (!allowedFrom.includes(current.status)) {
+        throw new InvalidTransitionError(
+          allowedFrom.length === 1 && allowedFrom[0] === "blocked"
+            ? "只有 Blocked 任务可以重新排队"
+            : `任务当前状态 ${current.status} 不能重新排队`,
+        );
+      }
+      if (taskResultUnreachable(current.result)) {
+        throw new PersistenceError(
+          "conflict",
+          "完成证据暂不可达，宿主正在重试核验；不能重新排队返工，任务保持待验收",
+        );
       }
       await this.assertTaskAttachmentsAvailable(taskId, trx);
       const [project, binding, vm] = await Promise.all([
@@ -565,6 +609,7 @@ export class TaskService {
       const summary = reworkInstruction
         ? `已重新排队返工：${reworkInstruction.slice(0, 200)}（${baseSummary}）`
         : `已重新排队，${baseSummary}`;
+      await this.resetCriterionResultsInTransaction(taskId, trx);
       const updated = await this.transitionInTransaction(
         taskId,
         target,
@@ -599,7 +644,8 @@ export class TaskService {
         );
       }
       return updated;
-    });
+    };
+    return executor ? run(executor) : this.db.transaction().execute(run);
   }
 
   /**
@@ -640,41 +686,189 @@ export class TaskService {
     result?: unknown,
   ): Promise<TaskRecord> {
     const detail = typeof summary === "string" ? summary.trim() : "";
-    return this.transitionFromStatuses(
-      taskId,
-      ["running", "disconnected"],
-      "awaiting_acceptance",
-      { summary: detail },
-      { ...(result === undefined ? {} : { result }), errorCode: null, errorMessage: null },
-      (current) => `任务当前状态 ${current} 不能进入待验收`,
-    );
+    return this.db.transaction().execute(async (trx) => {
+      const current = await this.tasks.getTask(taskId, trx);
+      if (!current) throw new NotFoundError(`任务不存在：${taskId}`);
+      if (current.status !== "running" && current.status !== "disconnected") {
+        throw new InvalidTransitionError(`任务当前状态 ${current.status} 不能进入待验收`);
+      }
+      await this.ensureBaselineCriteriaInTransaction(current, trx);
+      return this.transitionInTransaction(
+        taskId,
+        "awaiting_acceptance",
+        { summary: detail },
+        { ...(result === undefined ? {} : { result }), errorCode: null, errorMessage: null },
+        trx,
+      );
+    });
+  }
+
+  /**
+   * Online Worker completion after host evidence verification: records
+   * artifacts and enters `awaiting_acceptance` atomically, without completing
+   * dependents. Only a later accepted review calls `acceptTask`.
+   */
+  async submitForAcceptance(
+    taskId: string,
+    input: TaskCompletionInput,
+    expected?: ExecutionIdentity,
+  ): Promise<TaskRecord> {
+    const summary = typeof input.summary === "string" ? input.summary.trim() : "";
+    if (!summary || summary.length > 4000) {
+      throw new PersistenceError("validation_failed", "完成结果摘要必须为 1～4000 个字符");
+    }
+    return this.db.transaction().execute(async (trx) => {
+      const current = await this.tasks.getTask(taskId, trx);
+      if (!current) throw new NotFoundError(`任务不存在：${taskId}`);
+      if (current.status !== "running") {
+        throw new InvalidTransitionError("只有运行中的任务可以提交完成结果");
+      }
+      await this.recordArtifacts(taskId, input.artifacts ?? [], expected, trx);
+      await this.ensureBaselineCriteriaInTransaction(current, trx);
+      const updated = await this.transitionInTransaction(
+        taskId,
+        "awaiting_acceptance",
+        {
+          summary,
+          ...(expected
+            ? {
+                expectedWorkerId: expected.workerId,
+                executionAttempt: expected.executionAttempt,
+              }
+            : {}),
+        },
+        { result: input.result ?? null, errorCode: null, errorMessage: null },
+        trx,
+      );
+      return (await this.tasks.getTask(taskId, trx)) ?? updated;
+    });
   }
 
   /** Router or user accepted the verified result; the task is completed. */
-  async acceptTask(taskId: string): Promise<TaskRecord> {
-    return this.db.transaction().execute(async (trx) => {
+  async acceptTask(taskId: string, executor?: DatabaseExecutor): Promise<TaskRecord> {
+    const run = async (trx: DatabaseExecutor): Promise<TaskRecord> => {
       const current = await this.tasks.getTask(taskId, trx);
       if (!current) throw new NotFoundError(`任务不存在：${taskId}`);
       if (current.status !== "awaiting_acceptance") {
         throw new InvalidTransitionError(`任务当前状态 ${current.status} 不能验收通过`);
       }
+      if (taskResultUnreachable(current.result)) {
+        throw new PersistenceError(
+          "conflict",
+          "完成证据暂不可达，宿主正在重试核验；不能验收通过，任务保持待验收",
+        );
+      }
       const updated = await this.transitionInTransaction(taskId, "completed", {}, {}, trx);
       await this.reconcileDependentsInTransaction(taskId, trx);
       return (await this.tasks.getTask(taskId, trx)) ?? updated;
-    });
+    };
+    return executor ? run(executor) : this.db.transaction().execute(run);
   }
 
   /** Router or user rejected the verified result; the task becomes blocked and retryable. */
-  async rejectTask(taskId: string, reason: string): Promise<TaskRecord> {
+  async rejectTask(
+    taskId: string,
+    reason: string,
+    executor?: DatabaseExecutor,
+  ): Promise<TaskRecord> {
     const detail = typeof reason === "string" && reason.trim() ? reason.trim() : "验收未通过";
-    return this.transitionFromStatuses(
-      taskId,
-      ["awaiting_acceptance"],
-      "blocked",
-      { summary: detail, errorCode: "acceptance_rejected", errorMessage: detail },
-      {},
-      (current) => `任务当前状态 ${current} 不能验收拒绝`,
+    const run = async (trx: DatabaseExecutor): Promise<TaskRecord> => {
+      const current = await this.tasks.getTask(taskId, trx);
+      if (!current) throw new NotFoundError(`任务不存在：${taskId}`);
+      if (current.status !== "awaiting_acceptance") {
+        throw new InvalidTransitionError(`任务当前状态 ${current.status} 不能验收拒绝`);
+      }
+      if (taskResultUnreachable(current.result)) {
+        throw new PersistenceError(
+          "conflict",
+          "完成证据暂不可达，宿主正在重试核验；不能验收拒绝，任务保持待验收",
+        );
+      }
+      return this.transitionInTransaction(
+        taskId,
+        "blocked",
+        { summary: detail, errorCode: "acceptance_rejected", errorMessage: detail },
+        {},
+        trx,
+      );
+    };
+    return executor ? run(executor) : this.db.transaction().execute(run);
+  }
+
+  /** Inserts baseline criteria for a task that has none, idempotently. */
+  async ensureBaselineCriteria(taskId: string): Promise<void> {
+    await this.db.transaction().execute(async (trx) => {
+      const current = await this.tasks.getTask(taskId, trx);
+      if (!current) throw new NotFoundError(`任务不存在：${taskId}`);
+      await this.ensureBaselineCriteriaInTransaction(current, trx);
+    });
+  }
+
+  private async ensureBaselineCriteriaInTransaction(
+    task: Pick<TaskRecord, "id" | "objective">,
+    trx: DatabaseExecutor,
+  ): Promise<void> {
+    const existing = await trx
+      .selectFrom("task_acceptance_criteria")
+      .select("id")
+      .where("task_id", "=", task.id)
+      .limit(1)
+      .executeTakeFirst();
+    if (existing) return;
+    const now = nowIso();
+    await this.insertCriterionRows(
+      task.id,
+      buildBaselineAcceptanceCriteria(task.objective),
+      now,
+      trx,
     );
+  }
+
+  private async resetCriterionResultsInTransaction(
+    taskId: string,
+    trx: DatabaseExecutor,
+  ): Promise<void> {
+    // Previous verification applied to the previous attempt's result. Reset
+    // criterion statuses (keeping definitions and review history) so stale
+    // `passed` rows can never satisfy acceptance of a reworked/retried result.
+    await trx
+      .updateTable("task_acceptance_criteria")
+      .set({
+        status: "pending",
+        evidence_json: "[]",
+        verified_at: null,
+        updated_at: nowIso(),
+      })
+      .where("task_id", "=", taskId)
+      .execute();
+  }
+
+  private async insertCriterionRows(
+    taskId: string,
+    criteria: readonly NormalizedCriterionInput[],
+    now: string,
+    trx: DatabaseExecutor,
+  ): Promise<void> {
+    if (criteria.length === 0) return;
+    await trx
+      .insertInto("task_acceptance_criteria")
+      .values(
+        criteria.map((criterion, index) => ({
+          id: randomUUID(),
+          task_id: taskId,
+          ordinal: index + 1,
+          statement: criterion.statement,
+          method: criterion.method,
+          spec_json: JSON.stringify(criterion.spec),
+          required: criterion.required ? 1 : 0,
+          status: "pending",
+          evidence_json: "[]",
+          verified_at: null,
+          created_at: now,
+          updated_at: now,
+        })),
+      )
+      .execute();
   }
 
   /**
@@ -1165,6 +1359,7 @@ export class TaskService {
             // The matching worker can claim it; this worker may retry after that task finishes.
             return null;
           }
+          await this.ensureBaselineCriteriaInTransaction(candidate, trx);
           return this.transitionInTransaction(
             candidate.id,
             "running",
@@ -1245,24 +1440,34 @@ export class TaskService {
    * does not mutate the task row; the event and Outbox notification commit
    * together so the board can observe Worker activity without polling Pi.
    */
-  async recordWorkerEvent(taskId: string, type: string, payload: unknown): Promise<void> {
+  async recordWorkerEvent(
+    taskId: string,
+    type: string,
+    payload: unknown,
+    executor?: DatabaseExecutor,
+  ): Promise<void> {
     if (typeof type !== "string" || !/^[a-z0-9][a-z0-9._-]{0,79}$/.test(type)) {
       throw new PersistenceError("validation_failed", "Worker 事件类型无效");
     }
-    const current = await this.tasks.getTask(taskId);
-    if (!current) throw new NotFoundError(`任务不存在：${taskId}`);
-    const now = nowIso();
-    const eventPayload = {
-      taskId,
-      ...(typeof payload === "object" && payload !== null
-        ? (payload as Record<string, unknown>)
-        : { value: payload }),
-    };
-    await this.db.transaction().execute(async (trx) => {
+    const run = async (trx: DatabaseExecutor): Promise<void> => {
+      const current = await this.tasks.getTask(taskId, trx);
+      if (!current) throw new NotFoundError(`任务不存在：${taskId}`);
+      const now = nowIso();
+      const eventPayload = {
+        taskId,
+        ...(typeof payload === "object" && payload !== null
+          ? (payload as Record<string, unknown>)
+          : { value: payload }),
+      };
       await this.tasks.appendEvent(taskId, type, eventPayload, now, trx);
       await this.outbox.append(type, eventPayload, now, trx);
       await this.appendActivity(current.projectId, type, eventPayload, now, trx);
-    });
+    };
+    if (executor) {
+      await run(executor);
+      return;
+    }
+    await this.db.transaction().execute(run);
   }
 
   /** Server-side Worker completion API. There is intentionally no browser route for this method. */
@@ -1477,8 +1682,8 @@ export class TaskService {
     };
   }
 
-  async get(taskId: string): Promise<TaskRecord | undefined> {
-    return this.tasks.getTask(taskId);
+  async get(taskId: string, executor?: DatabaseExecutor): Promise<TaskRecord | undefined> {
+    return this.tasks.getTask(taskId, executor ?? this.db);
   }
 
   async list(page: PageRequest, filters: TaskListFilters = {}): Promise<Page<TaskRecord>> {

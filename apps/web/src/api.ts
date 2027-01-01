@@ -66,6 +66,7 @@ import type {
   ConversationRecord,
   TaskAcceptanceCompletion,
   TaskAcceptanceCriterionRecord,
+  TaskAcceptanceCriterionResultInput,
   TaskArtifactRecord,
   TaskBoardSnapshot,
   TaskCreateRequest,
@@ -77,6 +78,7 @@ import type {
   TaskListFilters,
   TaskRecord,
   TaskReviewRecord,
+  TaskReviewSubmitRequest,
   TaskRuleCreateRequest,
   TaskRuleDetail,
   TaskRuleRecord,
@@ -581,10 +583,25 @@ function taskBoardQuery(filters: TaskListFilters): string {
   return encoded ? `?${encoded}` : "";
 }
 
-/** Acceptance page payload: recorded criteria plus an optional offline completion. */
+/** Acceptance page payload: criteria, task status and optional completion evidence. */
 export interface TaskAcceptanceView {
   criteria: TaskAcceptanceCriterionRecord[];
   completion: TaskAcceptanceCompletion | null;
+  /** Present on current hosts; absent when talking to an older host. */
+  taskStatus?: TaskRecord["status"];
+  latestReview?: TaskReviewRecord | null;
+}
+
+/** Result of a human review that settled (or left pending) the task atomically. */
+export interface TaskReviewSubmitResult {
+  review: TaskReviewRecord;
+  task: TaskRecord;
+  rework: {
+    disposition: string;
+    taskId?: string;
+    status?: TaskRecord["status"];
+  } | null;
+  reworkHint: string | null;
 }
 
 export const api = {
@@ -1510,6 +1527,19 @@ export const api = {
       `/api/v1/tasks/${encodeURIComponent(taskId)}/reviews`,
       input.signal ? { signal: input.signal } : {},
     ),
+  recordTaskAcceptanceResults: (
+    taskId: string,
+    body: TaskAcceptanceCriterionResultInput[] | { results: TaskAcceptanceCriterionResultInput[] },
+  ) =>
+    apiFetch<TaskAcceptanceCriterionRecord[]>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/acceptance/results`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  submitTaskReview: (taskId: string, body: TaskReviewSubmitRequest) =>
+    apiFetch<TaskReviewSubmitResult>(`/api/v1/tasks/${encodeURIComponent(taskId)}/reviews`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   taskHandoff: (taskId: string, input: { signal?: AbortSignal } = {}) =>
     apiFetch<TaskHandoffRecord | null>(
       `/api/v1/tasks/${encodeURIComponent(taskId)}/handoff`,

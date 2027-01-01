@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Ban, Bot, Check, ListChecks, Pencil, Plus, Trash2 } from "lucide-react";
+import { Ban, Bot, Check, ListChecks, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
 import type {
   RouterAutonomyPolicy,
   RouterPrincipleCreateRequest,
@@ -114,6 +114,28 @@ function buildPrinciplePayload(draft: PrincipleDraft): RouterPrincipleCreateRequ
   };
 }
 
+function humanDialogueEvidenceExcerpts(evidence: unknown[]): string[] {
+  const excerpts: string[] = [];
+  for (const entry of evidence) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const item = entry as { source?: unknown; excerpt?: unknown };
+    if (item.source !== "human_user" || typeof item.excerpt !== "string") continue;
+    const excerpt = item.excerpt.trim();
+    if (excerpt) excerpts.push(excerpt.length > 120 ? `${excerpt.slice(0, 119)}…` : excerpt);
+    if (excerpts.length >= 2) break;
+  }
+  return excerpts;
+}
+
+function hasHumanLearningEvidence(evidence: unknown[]): boolean {
+  return evidence.some(
+    (entry) =>
+      typeof entry === "object" &&
+      entry !== null &&
+      (entry as { source?: unknown }).source === "human_user",
+  );
+}
+
 function RouterAutonomyCard(): React.JSX.Element {
   const toast = useToast();
   const mountedRef = useMountedRef();
@@ -191,16 +213,18 @@ function RouterAutonomyCard(): React.JSX.Element {
       </div>
       <div className="card-b stack">
         <p className="muted small">
-          开启后，Router
-          会在任务完成、失败、受阻或等待人工处理时自动处理事件：核对验收标准、决定返工或通知你。它受下面的预算限制，连续空转会熔断
-          30 分钟。默认关闭。
+          已派发任务的完成、失败、受阻与待验收跟进属于 Router
+          的基本职责（默认开启）。下方开关只控制额外的主动探索与可选后台行为，默认关闭（未授权不做开放式探索）；连续空转只暂停可选自治
+          30 分钟，不影响基本任务跟进和待验收。
         </p>
         {loaded ? (
           <>
             <div className="row">
               <div className="row-main">
-                <strong>允许 Router 自主处理任务事件</strong>
-                <span>关闭时 Router 只在你或机器人发消息时运行</span>
+                <strong>允许 Router 主动自治与额外后台行为</strong>
+                <span>
+                  关闭后仍会跟进已派发任务的失败、受阻与待验收；开启后还会处理可选后台自治事项
+                </span>
               </div>
               <div className="row-ctl">
                 <button
@@ -208,7 +232,7 @@ function RouterAutonomyCard(): React.JSX.Element {
                   role="switch"
                   className="switch"
                   aria-checked={enabled}
-                  aria-label="允许 Router 自主处理任务事件"
+                  aria-label="允许 Router 主动自治与额外后台行为"
                   onClick={() => setEnabled(!enabled)}
                 />
               </div>
@@ -216,7 +240,7 @@ function RouterAutonomyCard(): React.JSX.Element {
             <div className="row">
               <div className="row-main">
                 <strong>每小时最多自主回合</strong>
-                <span>超出后事件留在队列里等待</span>
+                <span>超出后非验收事件留在队列里等待（待验收任务不受此预算限制）</span>
               </div>
               <div className="row-ctl">
                 <input
@@ -234,7 +258,7 @@ function RouterAutonomyCard(): React.JSX.Element {
             <div className="row">
               <div className="row-main">
                 <strong>连续空转上限</strong>
-                <span>连续这么多回合没有改变任何状态时熔断</span>
+                <span>连续这么多回合没有改变任何状态时暂停可选自治（基本跟进不受影响）</span>
               </div>
               <div className="row-ctl">
                 <input
@@ -298,6 +322,7 @@ export function DecisionPrinciples(): React.JSX.Element {
   const [principles, setPrinciples] = useState<RouterPrincipleRecord[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [editing, setEditing] = useState<RouterPrincipleRecord | null>(null);
@@ -351,6 +376,16 @@ export function DecisionPrinciples(): React.JSX.Element {
       if (mountedRef.current) setLoadError(apiErrorMessage(cause));
     }
   }, [applyPrinciples, mountedRef]);
+
+  async function refreshPrinciples(): Promise<void> {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await reload();
+    } finally {
+      if (mountedRef.current) setRefreshing(false);
+    }
+  }
 
   function patchDraft(patch: Partial<PrincipleDraft>): void {
     setDraft((current) => ({ ...current, ...patch }));
@@ -493,6 +528,15 @@ export function DecisionPrinciples(): React.JSX.Element {
           <h2>决策原则</h2>
           <span className="spacer" />
           <span className="muted small">{principleList.length} 条原则</span>
+          <button
+            type="button"
+            className="btn sm"
+            disabled={refreshing}
+            onClick={() => void refreshPrinciples()}
+          >
+            <RefreshCw aria-hidden="true" />
+            {refreshing ? "正在刷新…" : "刷新原则"}
+          </button>
           <button type="button" className="btn primary sm" onClick={openCreate}>
             <Plus aria-hidden="true" />
             新建原则
@@ -501,7 +545,9 @@ export function DecisionPrinciples(): React.JSX.Element {
         <div className="card-b stack">
           <p className="muted small">
             Router
-            在做决策与验收时会参考生效中的原则；待批准的原则需要批准后才会生效，内置原则可以编辑和废弃但不能删除。
+            在决策与验收时会参考生效中的原则；批准后或修改后的下一轮对话会自动刷新会话上下文，无需重启。
+            系统也会只从本人消息（不含系统事件、Worker
+            输出）提炼长期偏好候选放入「待批准」，经你批准后生效；一次性要求不会变成永久原则。内置原则可以编辑和废弃但不能删除。
           </p>
 
           {GROUPS.map((group) => {
@@ -519,6 +565,7 @@ export function DecisionPrinciples(): React.JSX.Element {
                     {items.map((principle) => {
                       const busy = rowBusy[principle.id];
                       const rowError = rowErrors[principle.id];
+                      const excerpts = humanDialogueEvidenceExcerpts(principle.evidence);
                       return (
                         <article className="principle-card" key={principle.id}>
                           <div className="principle-head">
@@ -579,6 +626,9 @@ export function DecisionPrinciples(): React.JSX.Element {
                             <span className="pill">{SCOPE_LABELS[principle.scope]}</span>
                             <span className="pill">优先级 {principle.priority}</span>
                             <span className="pill">来源：{SOURCE_LABELS[principle.source]}</span>
+                            {hasHumanLearningEvidence(principle.evidence) ? (
+                              <span className="pill">偏好学习：本人对话</span>
+                            ) : null}
                             <span className="pill">版本 v{principle.version}</span>
                             {principle.source === "builtin" ? (
                               <span className="muted xs">内置原则不能删除，可编辑或废弃。</span>
@@ -586,6 +636,14 @@ export function DecisionPrinciples(): React.JSX.Element {
                           </div>
                           {principle.rationale ? (
                             <p className="muted small">依据：{principle.rationale}</p>
+                          ) : null}
+                          {excerpts.length > 0 ? (
+                            <p
+                              className="muted small"
+                              data-testid={`principle-evidence-${principle.id}`}
+                            >
+                              对话依据：“{excerpts.join("；")}”
+                            </p>
                           ) : null}
                           {rowError ? (
                             <div className="notice" role="alert">

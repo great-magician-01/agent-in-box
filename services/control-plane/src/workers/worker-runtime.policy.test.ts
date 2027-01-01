@@ -109,6 +109,9 @@ describe("worker runtime policy", () => {
     expect(prompt).toContain("handoff");
     expect(prompt).toContain("time budget");
     expect(prompt).toContain("aborted");
+    expect(prompt).toContain("permission gate");
+    expect(prompt).toContain("subagents are never allowed");
+    expect(prompt).toContain("immediately stops your turn");
   });
 
   it("preserves legacy multimodal defaults and rejects text-only models", () => {

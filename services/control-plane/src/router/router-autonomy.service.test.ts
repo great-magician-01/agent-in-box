@@ -10,12 +10,18 @@ import { TaskRepository } from "../persistence/repositories/task-repository";
 import { TaskService } from "../persistence/services/task-service";
 import { createTestContext, type TestContext } from "../persistence/testing/fixtures";
 import { SettingsService } from "../settings/settings.service";
+import { DEFAULT_ROUTER_AUTONOMY_POLICY } from "../settings/defaults";
 import { RouterAutonomyService, type RouterAutonomyOptions } from "./router-autonomy.service";
-import type { RouterRuntimeService } from "./router-runtime.service";
+import type { RouterRuntimeService, RouterSendOptions } from "./router-runtime.service";
 
 class FakeRouterRuntime {
-  readonly prompts: Array<{ text: string; turnId: string | null }> = [];
+  readonly prompts: Array<{
+    text: string;
+    turnId: string | null;
+    options?: RouterSendOptions | undefined;
+  }> = [];
   busy = false;
+  busyOnSend = false;
   sendError: Error | null = null;
 
   constructor(private readonly conversationId: string) {}
@@ -28,12 +34,19 @@ class FakeRouterRuntime {
     return this.busy;
   }
 
-  async send(text: unknown, turnId?: string | null): Promise<void> {
+  async send(
+    text: unknown,
+    turnId?: string | null,
+    options?: RouterSendOptions,
+  ): Promise<{ conversationId: string }> {
     if (this.sendError) throw this.sendError;
     this.prompts.push({
       text: typeof text === "string" ? text : String(text),
       turnId: turnId ?? null,
+      options,
     });
+    if (this.busyOnSend) this.busy = true;
+    return { conversationId: this.conversationId };
   }
 }
 
@@ -113,8 +126,8 @@ async function enablePolicy(
     minIntervalMs: 5_000,
     ...patch,
   });
-  // The first enabled tick fast-forwards past the disabled-period backlog, so
-  // tests that append outbox rows after enabling must let it run first.
+  // Core follow-up and mandatory acceptance run regardless of the switch, so
+  // enabling optional autonomy does not need to skip backlog to protect them.
   await harness.service.tick();
 }
 
@@ -212,16 +225,56 @@ async function recordReviewToolConclusion(
 }
 
 describe("RouterAutonomyService", () => {
-  it("does nothing while the policy is disabled", async () => {
+  it("keeps optional autonomy off by default while following up dispatched task failures independently of the switch", async () => {
+    expect(DEFAULT_ROUTER_AUTONOMY_POLICY.enabled).toBe(false);
     const harness = await createHarness();
-    const taskId = await createTask(harness, "disabled");
-    await appendStatusOutbox(harness, taskId, "running", "completed");
+    await harness.settings.updateRouterAutonomyPolicy({
+      enabled: false,
+      maxTurnsPerHour: 10,
+      maxConsecutiveNoOps: 2,
+      minIntervalMs: 5_000,
+    });
+    // Optional autonomy was never opted in (stays false throughout this test).
+    expect((await harness.settings.routerAutonomyPolicy()).enabled).toBe(false);
+    const taskId = await createTask(harness, "disabled-core-failed");
+    await harness.ctx.app.db
+      .updateTable("tasks")
+      .set({ status: "failed", error_message: "构建失败" })
+      .where("id", "=", taskId)
+      .execute();
+    await appendStatusOutbox(harness, taskId, "running", "failed");
 
     await harness.service.tick();
 
-    expect(harness.router.prompts).toHaveLength(0);
-    expect(await harness.events.list()).toHaveLength(0);
-    expect(await harness.events.countPending()).toBe(0);
+    // Core responsibility follow-up runs even though enabled=false.
+    expect(harness.router.prompts).toHaveLength(1);
+    expect(harness.router.prompts[0]!.options).toMatchObject({
+      source: "system_event",
+      eventKind: "task_failed",
+    });
+    expect(harness.router.prompts[0]!.options?.skillIds).toContain("rework-recovery");
+    let listed = await harness.events.list();
+    expect(listed[0]?.kind).toBe("task_failed");
+    expect(listed[0]?.status).toBe("processing");
+
+    // Optional proactive worker_archived events stay pending while switch is off.
+    await harness.events.enqueue({
+      conversationId: harness.ctx.conversationId,
+      kind: "worker_archived",
+      payload: { taskId: "optional-archive", workerId: "w1" },
+    });
+
+    await harness.service.tick();
+    listed = (await harness.events.list()).filter((item) => item.kind === "task_failed");
+    expect(listed[0]?.status).toBe("done");
+    expect(harness.router.prompts).toHaveLength(1);
+
+    advance(harness, 6_000);
+    await harness.service.tick();
+    expect(harness.router.prompts).toHaveLength(1);
+    expect(
+      (await harness.events.list()).find((item) => item.kind === "worker_archived")?.status,
+    ).toBe("pending");
   });
 
   it("enqueues one event for a completed task status and never duplicates it", async () => {
@@ -296,10 +349,23 @@ describe("RouterAutonomyService", () => {
     expect(prompt.text).toContain("rejected");
     expect(prompt.text).toContain("缺少最终总结文件");
     expect(prompt.text).toContain("不要向用户提问");
+    expect(prompt.text).toContain("quality-review");
+    expect(prompt.options).toMatchObject({
+      source: "system_event",
+      eventKind: "task_completed",
+    });
+    expect(prompt.options?.skillIds).toContain("quality-review");
 
-    const listed = await harness.events.list();
+    // Reliable completion: send() only STARTS the turn; event stays processing
+    // and is marked done only after the turn settles cleanly.
+    let listed = await harness.events.list();
     expect(listed).toHaveLength(1);
-    expect(listed[0]).toMatchObject({ status: "done", turnId: prompt.turnId });
+    expect(listed[0]).toMatchObject({ status: "processing", turnId: prompt.turnId });
+
+    await harness.service.tick();
+    listed = await harness.events.list();
+    expect(listed[0]).toMatchObject({ status: "done", turnId: prompt.turnId, errorMessage: null });
+    expect(harness.router.prompts).toHaveLength(1);
   });
 
   it("maps awaiting_acceptance to a startup acceptance event reviewed against criteria and completes only on a conclusion", async () => {
@@ -333,6 +399,12 @@ describe("RouterAutonomyService", () => {
     expect(prompt.text).toContain("rejected");
     expect(prompt.text).toContain("gap");
     expect(prompt.text).toContain("验收标准");
+    expect(prompt.text).toContain("quality-review");
+    expect(prompt.text).toContain("offline-reconciliation");
+    expect(prompt.options?.skillIds).toEqual(
+      expect.arrayContaining(["quality-review", "offline-reconciliation"]),
+    );
+    expect(prompt.options?.source).toBe("system_event");
     expect(listed[0]?.turnId).toBe(prompt.turnId);
 
     // A review conclusion for this turn settles the event as done.
@@ -551,7 +623,7 @@ describe("RouterAutonomyService", () => {
     }
   });
 
-  it("stops a second turn when maxTurnsPerHour is exhausted", async () => {
+  it("stops a second turn when maxTurnsPerHour is exhausted and completes the first only after settle", async () => {
     const harness = await createHarness();
     await enablePolicy(harness, { maxTurnsPerHour: 1 });
     for (let index = 0; index < 2; index += 1) {
@@ -564,7 +636,8 @@ describe("RouterAutonomyService", () => {
 
     await harness.service.tick();
     expect(harness.router.prompts).toHaveLength(1);
-    expect(await harness.events.list({ status: "done" })).toHaveLength(1);
+    expect(await harness.events.list({ status: "done" })).toHaveLength(0);
+    expect(await harness.events.list({ status: "processing" })).toHaveLength(1);
     expect(await harness.events.countPending()).toBe(1);
 
     advance(harness, 10_000);
@@ -574,14 +647,14 @@ describe("RouterAutonomyService", () => {
     expect(await harness.events.countPending()).toBe(1);
   });
 
-  it("trips the breaker after two consecutive no-op turns and stops acting", async () => {
+  it("trips the breaker on optional no-op turns without blocking core follow-up of dispatched tasks", async () => {
     const harness = await createHarness();
     await enablePolicy(harness, { maxTurnsPerHour: 6, maxConsecutiveNoOps: 2 });
     for (let index = 0; index < 3; index += 1) {
       await harness.events.enqueue({
         conversationId: harness.ctx.conversationId,
-        kind: "task_completed",
-        payload: { taskId: `task-noop-${index}`, from: "running", to: "completed" },
+        kind: "worker_archived",
+        payload: { workerId: `w-noop-${index}`, taskId: `task-noop-${index}` },
       });
     }
 
@@ -609,9 +682,29 @@ describe("RouterAutonomyService", () => {
     await harness.service.tick();
     expect(harness.router.prompts).toHaveLength(2);
 
-    advance(harness, 31 * 60_000);
+    // Breaker cooldown does NOT stop mandatory follow-up of a failed task.
+    await harness.events.enqueue({
+      conversationId: harness.ctx.conversationId,
+      kind: "task_failed",
+      payload: { taskId: "task-core-during-breaker", from: "running", to: "failed" },
+    });
+    advance(harness, 6_000);
     await harness.service.tick();
     expect(harness.router.prompts).toHaveLength(3);
+    expect(harness.router.prompts.at(-1)!.text).toContain("task-core-during-breaker");
+    expect(harness.router.prompts.at(-1)!.options?.eventKind).toBe("task_failed");
+
+    // Core turn settles; remaining optional worker_archived is still breaker-blocked.
+    await harness.service.tick();
+    expect(harness.router.prompts).toHaveLength(3);
+    expect(
+      (await harness.events.list()).filter((item) => item.kind === "worker_archived"),
+    ).toHaveLength(3);
+    expect(
+      (await harness.events.list()).find(
+        (item) => item.kind === "worker_archived" && item.status === "pending",
+      ),
+    ).toBeDefined();
   });
 
   it("resets the no-op counter when a state-changing tool ran during the turn", async () => {
@@ -705,8 +798,18 @@ describe("RouterAutonomyService", () => {
 
     await harness.service.tick();
 
+    // Failed-only tool calls (and calls from another turn) never complete the
+    // event and never count as productive; event is requeued with backoff.
+    const listed = await harness.events.list();
+    expect(listed[0]?.status).toBe("pending");
+    expect(listed[0]?.processedAt).not.toBeNull();
+    expect(Date.parse(listed[0]!.processedAt!)).toBeGreaterThan(harness.clock.now);
+    expect(harness.router.prompts).toHaveLength(1);
     const outboxRows = await harness.outbox.listAfter(0, 100);
-    expect(outboxRows.some((row) => row.topic === "router.autonomy_tripped")).toBe(true);
+    expect(outboxRows.some((row) => row.topic === "router.autonomy_tripped")).toBe(false);
+
+    // Inside backoff window it does not hot-retry.
+    await harness.service.tick();
     expect(harness.router.prompts).toHaveLength(1);
   });
 
@@ -764,6 +867,11 @@ describe("RouterAutonomyService", () => {
 
     listed = await harness.events.list();
     expect(listed).toHaveLength(1);
+    expect(listed[0]).toMatchObject({ status: "processing" });
+    expect(harness.router.prompts).toHaveLength(1);
+
+    await harness.service.tick();
+    listed = await harness.events.list();
     expect(listed[0]).toMatchObject({
       status: "done",
       turnId: harness.router.prompts[0]?.turnId,
@@ -831,36 +939,350 @@ describe("RouterAutonomyService", () => {
     }
   });
 
-  it("does not enqueue outbox rows produced while the policy was disabled", async () => {
+  it("does not replay optional events while disabled and never drops core failure backlog across toggles", async () => {
     const harness = await createHarness();
-    const taskId = await createTask(harness, "backlog");
-    const disabledOutboxId = await appendStatusOutbox(harness, taskId, "running", "completed");
-
-    // The row produced while disabled is never enqueued.
-    await harness.service.tick();
-    expect(await harness.events.list()).toHaveLength(0);
-
     await harness.settings.updateRouterAutonomyPolicy({
-      enabled: true,
+      enabled: false,
       maxTurnsPerHour: 6,
       maxConsecutiveNoOps: 2,
       minIntervalMs: 5_000,
     });
+    const taskId = await createTask(harness, "backlog");
+    await appendStatusOutbox(harness, taskId, "running", "completed");
+
+    // Optional proactive events enqueued directly while disabled are not acted on.
+    await harness.events.enqueue({
+      conversationId: harness.ctx.conversationId,
+      kind: "worker_archived",
+      payload: { workerId: "w-off", taskId },
+    });
     harness.router.busy = true;
     await harness.service.tick();
-    expect(await harness.events.list()).toHaveLength(0);
+    expect(harness.router.prompts).toHaveLength(0);
 
-    // Only rows produced after the switch are processed.
-    const freshOutboxId = await appendStatusOutbox(harness, taskId, "running", "failed");
+    // Core failure produced while disabled IS durably enqueued (not dropped by fast-forward).
+    await appendStatusOutbox(harness, taskId, "running", "failed");
     await harness.service.tick();
+    const disabledList = await harness.events.list();
+    expect(disabledList.some((item) => item.kind === "task_failed")).toBe(true);
+    expect(disabledList.find((item) => item.kind === "worker_archived")?.status).toBe("pending");
 
+    await harness.settings.updateRouterAutonomyPolicy({ enabled: true });
+    harness.router.busy = false;
+    advance(harness, 6_000);
+    await harness.service.tick();
+    expect(harness.router.prompts.length).toBeGreaterThan(0);
+  });
+
+  it("keeps events processing while the turn is busy and completes only after it finishes", async () => {
+    const harness = await createHarness();
+    harness.router.busyOnSend = true;
+    await harness.events.enqueue({
+      conversationId: harness.ctx.conversationId,
+      kind: "task_completed",
+      payload: { taskId: "task-busy-turn", from: "running", to: "completed" },
+    });
+
+    await harness.service.tick();
+    expect(harness.router.prompts).toHaveLength(1);
+    expect((await harness.events.list())[0]?.status).toBe("processing");
+
+    await harness.service.tick();
+    expect((await harness.events.list())[0]?.status).toBe("processing");
+    expect(harness.router.prompts).toHaveLength(1);
+
+    harness.router.busy = false;
+    await harness.service.tick();
+    expect((await harness.events.list())[0]?.status).toBe("done");
+    expect(harness.router.prompts).toHaveLength(1);
+  });
+
+  it("requeues session-failed turns with durable backoff and completes after a healthy retry", async () => {
+    const harness = await createHarness();
+    await harness.settings.updateRouterAutonomyPolicy({
+      enabled: true,
+      maxTurnsPerHour: 10,
+      minIntervalMs: 5_000,
+    });
+    await harness.events.enqueue({
+      conversationId: harness.ctx.conversationId,
+      kind: "task_failed",
+      payload: { taskId: "task-session-fail", from: "running", to: "failed" },
+    });
+
+    await harness.service.tick();
+    expect(harness.router.prompts).toHaveLength(1);
+    const firstTurnId = harness.router.prompts[0]!.turnId!;
+    expect((await harness.events.list())[0]?.status).toBe("processing");
+
+    const now = new Date(harness.clock.now).toISOString();
+    await harness.ctx.app.db
+      .insertInto("router_sessions")
+      .values({
+        conversation_id: harness.ctx.conversationId,
+        status: "failed",
+        session_ref: null,
+        engine_type: "pi-rpc",
+        engine_version: "1.5.1",
+        session_version: "1",
+        provider_id: null,
+        model_id: null,
+        tool_token_hash: null,
+        tool_token_expires_at: null,
+        active_turn_id: null,
+        last_active_at: now,
+        last_error: "模型网关返回 500",
+        created_at: now,
+        updated_at: now,
+      })
+      .execute();
+
+    await harness.service.tick();
+    let listed = await harness.events.list();
+    expect(listed[0]?.status).toBe("pending");
+    expect(listed[0]?.errorMessage).toContain("500");
+    expect(listed[0]?.processedAt).toBe(new Date(harness.clock.now + 10_000).toISOString());
+    expect(listed[0]?.payload.attemptCount).toBe(1);
+    expect(await harness.events.list({ status: "done" })).toHaveLength(0);
+
+    await harness.ctx.app.db
+      .updateTable("router_sessions")
+      .set({ status: "idle", last_error: null })
+      .where("conversation_id", "=", harness.ctx.conversationId)
+      .execute();
+    advance(harness, 10_100);
+    await harness.service.tick();
+    expect(harness.router.prompts).toHaveLength(2);
+    const secondTurnId = harness.router.prompts[1]!.turnId!;
+    expect(secondTurnId).not.toBe(firstTurnId);
+    listed = await harness.events.list();
+    expect(listed[0]?.status).toBe("processing");
+
+    await harness.service.tick();
+    expect((await harness.events.list())[0]).toMatchObject({
+      status: "done",
+      turnId: secondTurnId,
+    });
+  });
+
+  it("retries failed completion persistence without re-running the model turn", async () => {
+    const harness = await createHarness();
+    await harness.events.enqueue({
+      conversationId: harness.ctx.conversationId,
+      kind: "task_completed",
+      payload: { taskId: "task-complete-persist-retry", from: "running", to: "completed" },
+    });
+    const completeSpy = vi
+      .spyOn(harness.events, "complete")
+      .mockRejectedValueOnce(new Error("database is busy"));
+
+    await harness.service.tick(); // starts turn
+    expect(harness.router.prompts).toHaveLength(1);
+    await harness.service.tick(); // turn settled, completion write fails once
+    expect((await harness.events.list())[0]?.status).toBe("processing");
+    expect(completeSpy).toHaveBeenCalledTimes(1);
+
+    await harness.service.tick(); // retries completion write from retained pending state
+    expect((await harness.events.list())[0]?.status).toBe("done");
+    expect(completeSpy).toHaveBeenCalledTimes(2);
+    expect(harness.router.prompts).toHaveLength(1);
+    completeSpy.mockRestore();
+  });
+
+  it("waits on unreachable offline completion evidence without starting turns or reworking, then reviews once verified", async () => {
+    const harness = await createHarness({
+      unreachableRecheckMs: 10_000,
+      acceptanceBackoffBaseMs: 10_000,
+    });
+    const taskId = await createTask(harness, "unreachable-evidence", {
+      objective: "云端生成报表并落盘",
+    });
+    await putAwaitingAcceptance(harness, taskId, "req-unreach-evidence");
+    const makeResult = (unreachable: boolean, verified: boolean) =>
+      JSON.stringify({
+        requestId: "req-unreach-evidence",
+        offline: true,
+        verified,
+        ...(unreachable ? { unreachable: true } : {}),
+        verifiedAt: new Date(harness.clock.now).toISOString(),
+        detail: unreachable ? "目标不可达，退避重试中" : null,
+        evidence: [{ type: "process", verified, detail: "evidence" }],
+        artifacts: [],
+        artifactsPulled: false,
+        artifactError: null,
+        workerId: "w-offline",
+      });
+    await harness.ctx.app.db
+      .updateTable("tasks")
+      .set({ result_json: makeResult(true, false), latest_summary: "证据暂不可达" })
+      .where("id", "=", taskId)
+      .execute();
+    await harness.acceptance.setCriteria(taskId, [
+      { statement: "报表文件已生成", method: "file", required: true },
+    ]);
+
+    await harness.service.tick();
+    expect(harness.router.prompts).toHaveLength(0);
+    let listed = await harness.events.list();
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.status).toBe("pending");
+    expect(listed[0]?.processedAt).toBe(new Date(harness.clock.now + 10_000).toISOString());
+    expect(listed[0]?.errorMessage).toContain("不可达");
+    expect((await harness.tasks.get(taskId))?.status).toBe("awaiting_acceptance");
+
+    // Not due yet: no hot loop.
+    await harness.service.tick();
+    expect(harness.router.prompts).toHaveLength(0);
+
+    // Many recheck windows while still unreachable: never fails, never starts a turn, one waiting notice.
+    for (let index = 0; index < 7; index += 1) {
+      advance(harness, 10_100);
+      await harness.service.tick();
+    }
+    listed = await harness.events.list();
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.status).toBe("pending");
+    expect(harness.router.prompts).toHaveLength(0);
+    expect((await harness.tasks.get(taskId))?.status).toBe("awaiting_acceptance");
+    const outboxRows = await harness.outbox.listAfter(0, 500);
+    const waitingRows = outboxRows.filter((row) => row.topic === "router.acceptance_waiting");
+    expect(waitingRows).toHaveLength(1);
+    expect(waitingRows[0]?.payload).toMatchObject({ action: "wait_no_rework", taskId });
+
+    // Evidence becomes reachable and verified -> normal review turn runs and concludes.
+    await harness.ctx.app.db
+      .updateTable("tasks")
+      .set({ result_json: makeResult(false, true) })
+      .where("id", "=", taskId)
+      .execute();
+    advance(harness, 10_100);
+    await harness.service.tick();
+    expect(harness.router.prompts).toHaveLength(1);
+    const turnId = harness.router.prompts[0]!.turnId!;
+    expect(harness.router.prompts[0]!.options?.skillIds).toEqual(
+      expect.arrayContaining(["quality-review", "offline-reconciliation"]),
+    );
+    await recordReviewToolConclusion(harness, turnId, taskId, "accepted");
+    await harness.service.tick();
+    expect(await harness.events.list({ status: "done" })).toHaveLength(1);
+  });
+
+  it("waits without rework when a failed task target is unreachable and resumes follow-up after recovery", async () => {
+    const harness = await createHarness({ unreachableRecheckMs: 10_000 });
+    const taskId = await createTask(harness, "failed-target-unreachable");
+    await harness.ctx.app.db
+      .updateTable("tasks")
+      .set({ status: "failed", error_message: "SSH 连接断开" })
+      .where("id", "=", taskId)
+      .execute();
+    await harness.ctx.app.db
+      .updateTable("vm_instances")
+      .set({ guest_health: "unreachable" })
+      .where("id", "=", harness.ctx.vmId)
+      .execute();
+    await harness.events.enqueue({
+      conversationId: harness.ctx.conversationId,
+      kind: "task_failed",
+      payload: { taskId, from: "running", to: "failed" },
+    });
+
+    await harness.service.tick();
+    expect(harness.router.prompts).toHaveLength(0);
+    let listed = await harness.events.list();
+    expect(listed[0]?.status).toBe("pending");
+    expect(listed[0]?.processedAt).toBe(new Date(harness.clock.now + 10_000).toISOString());
+    expect((await harness.tasks.get(taskId))?.status).toBe("failed");
+
+    await harness.ctx.app.db
+      .updateTable("vm_instances")
+      .set({ guest_health: "healthy" })
+      .where("id", "=", harness.ctx.vmId)
+      .execute();
+    advance(harness, 10_100);
+    await harness.service.tick();
+    expect(harness.router.prompts).toHaveLength(1);
+    expect(harness.router.prompts[0]!.options?.eventKind).toBe("task_failed");
+    await harness.service.tick();
+    listed = await harness.events.list();
+    expect(listed[0]?.status).toBe("done");
+  });
+
+  it("maps disconnected status to blocked follow-up and holds rework while disconnected", async () => {
+    const harness = await createHarness({ unreachableRecheckMs: 10_000 });
+    await harness.settings.updateRouterAutonomyPolicy({ enabled: false, minIntervalMs: 5_000 });
+    const taskId = await createTask(harness, "task-disconnected");
+    await harness.ctx.app.db
+      .updateTable("tasks")
+      .set({ status: "disconnected" })
+      .where("id", "=", taskId)
+      .execute();
+    await appendStatusOutbox(harness, taskId, "running", "disconnected");
+
+    await harness.service.tick();
+    expect(harness.router.prompts).toHaveLength(0);
     const listed = await harness.events.list();
     expect(listed).toHaveLength(1);
-    expect(listed[0]).toMatchObject({
-      kind: "task_failed",
-      status: "pending",
-      dedupeKey: `outbox:${freshOutboxId}`,
+    expect(listed[0]).toMatchObject({ kind: "task_blocked", status: "pending" });
+    expect(listed[0]?.payload.to).toBe("disconnected");
+    expect(listed[0]?.errorMessage).toContain("断开");
+    expect((await harness.tasks.get(taskId))?.status).toBe("disconnected");
+  });
+
+  it("does not repeat automatic review after a persisted needs_human verdict, but reviews a genuinely new submission", async () => {
+    const harness = await createHarness();
+    const taskId = await createTask(harness, "needs-human-hold", {
+      objective: "选择报表配色并导出",
     });
-    expect(listed[0]?.dedupeKey).not.toBe(`outbox:${disabledOutboxId}`);
+    await putAwaitingAcceptance(harness, taskId, "req-nh-1");
+    await harness.acceptance.setCriteria(taskId, [
+      { statement: "导出文件存在", method: "file", required: true },
+    ]);
+
+    await harness.service.tick();
+    expect(harness.router.prompts).toHaveLength(1);
+    const firstTurnId = harness.router.prompts[0]!.turnId!;
+
+    // Simulate review_task's committed transaction: review row + successful tool call.
+    await harness.acceptance.review(taskId, {
+      reviewer: "router",
+      verdict: "needs_human",
+      notes: "需要本人确认视觉风格",
+    });
+    await recordReviewToolConclusion(harness, firstTurnId, taskId, "needs_human");
+    await harness.service.tick();
+    expect(await harness.events.list({ status: "done" })).toHaveLength(1);
+    expect((await harness.tasks.get(taskId))?.status).toBe("awaiting_acceptance");
+
+    // Repeated ticks and restart scans never re-trigger auto review for this submission.
+    for (let index = 0; index < 3; index += 1) {
+      advance(harness, 120_000);
+      await harness.service.tick();
+    }
+    const restarted = new RouterAutonomyService(
+      harness.ctx.app.db,
+      harness.outbox,
+      harness.events,
+      harness.router as unknown as RouterRuntimeService,
+      harness.acceptance,
+      harness.settings,
+      { now: () => new Date(harness.clock.now), tickIntervalMs: 60 * 60_000 },
+    );
+    await restarted.onModuleInit();
+    try {
+      await restarted.tick();
+      await restarted.tick();
+      expect(harness.router.prompts).toHaveLength(1);
+      expect(await harness.events.list()).toHaveLength(1);
+      expect((await harness.tasks.get(taskId))?.status).toBe("awaiting_acceptance");
+    } finally {
+      restarted.onModuleDestroy();
+    }
+
+    // A genuinely new completion (new requestId and newer verifiedAt) is reviewed again.
+    advance(harness, 10_000);
+    await putAwaitingAcceptance(harness, taskId, "req-nh-2");
+    await harness.service.tick();
+    expect(harness.router.prompts).toHaveLength(2);
+    expect(harness.router.prompts[1]!.turnId).not.toBe(firstTurnId);
   });
 });

@@ -84,6 +84,15 @@ async function startControlPlane(): Promise<void> {
         AGENT_IN_BOX_SUPERVISOR_URL: `http://127.0.0.1:${supervisorPort}`,
         AGENT_IN_BOX_GUEST_LOOPBACK_HOST: "127.0.0.1",
         AGENT_IN_BOX_SUPERVISOR_TOKEN_FILE: path.join(temporary, "supervisor-acl.token"),
+        // Task events can wake Router independently of the Worker fixture.
+        AGENT_IN_BOX_ROUTER_PI_BINARY: process.execPath,
+        AGENT_IN_BOX_ROUTER_PI_ARGS: JSON.stringify([
+          path.join(repository, "packages/agent-runtime/src/testing/fake-pi.mjs"),
+        ]),
+        AGENT_IN_BOX_ROUTER_BROKER_PORT: String(await freePort()),
+        AGENT_IN_BOX_WORKSPACE_BROKER_PORT: String(await freePort()),
+        AGENT_IN_BOX_PLUGIN_DEV_PORT: String(await freePort()),
+        AGENT_IN_BOX_PROVISIONING_PORT: String(await freePort()),
         AGENT_IN_BOX_MODEL_BROKER_PORT: String(modelBrokerPort),
         AGENT_IN_BOX_CUA_BROKER_PORT: String(cuaBrokerPort),
         AGENT_IN_BOX_CUA_BROKER_GUEST_URL: `http://127.0.0.1:${cuaBrokerPort}`,
@@ -147,6 +156,27 @@ async function endTask(taskId: string): Promise<void> {
     // A blocked or completed task is already terminal.
   }
   await waitIdle();
+}
+
+async function acceptViaHumanReview(taskId: string): Promise<void> {
+  const view = await api<{ criteria: Array<{ id: string }> }>(`/api/v1/tasks/${taskId}/acceptance`);
+  assert.ok(view.criteria.length > 0, "awaiting_acceptance task has acceptance criteria");
+  await api(`/api/v1/tasks/${taskId}/acceptance/results`, {
+    method: "POST",
+    body: JSON.stringify({
+      results: view.criteria.map((criterion) => ({
+        id: criterion.id,
+        status: "passed",
+        evidence: ["smoke 人工核对独立证据通过"],
+      })),
+    }),
+  });
+  const settled = await api<{ task: { status: string } }>(`/api/v1/tasks/${taskId}/reviews`, {
+    method: "POST",
+    body: JSON.stringify({ verdict: "accepted", notes: "smoke 人工验收通过" }),
+  });
+  assert.equal(settled.task.status, "completed");
+  assert.equal((await task(taskId)).task.status, "completed");
 }
 
 async function waitingApproval(taskId: string): Promise<CuaApprovalRecord> {
@@ -568,7 +598,12 @@ try {
   });
   const completeTaskId = await newRunningTask();
   verifyOk = true;
-  const completed = await brokerJson<{ completed: boolean; evidence: unknown[] }>("/v1/complete", {
+  const completed = await brokerJson<{
+    completed: boolean;
+    awaitingAcceptance?: boolean;
+    taskStatus?: string;
+    evidence: unknown[];
+  }>("/v1/complete", {
     summary: "报告已保存到 Guest 工作区",
     evidence: [
       {
@@ -580,9 +615,10 @@ try {
       { type: "process", name: "mousepad" },
     ],
   });
-  assert.equal(completed.completed, true);
+  assert.equal(completed.completed, false);
+  assert.equal(completed.awaitingAcceptance, true);
   assert.equal(verifyCalls.length, 1);
-  assert.equal((await task(completeTaskId)).task.status, "completed");
+  assert.equal((await task(completeTaskId)).task.status, "awaiting_acceptance");
   const traceAfterComplete = await api<TaskTraceView>(`/api/v1/tasks/${completeTaskId}/trace`);
   assert.equal(traceAfterComplete.execution?.outcome, "completed");
   assert.ok(
@@ -592,7 +628,10 @@ try {
   );
   await api(`/api/v1/workers/${workerId}/abort`, { method: "POST", body: "{}" });
   await waitIdle();
-  passed("任务完成必须通过 Guest 文件/进程独立证据校验");
+  // Ending the Worker turn never auto-accepts an awaiting task.
+  assert.equal((await task(completeTaskId)).task.status, "awaiting_acceptance");
+  await acceptViaHumanReview(completeTaskId);
+  passed("任务完成必须经 Guest 独立证据校验进入待验收，人工验收通过后才 completed");
 
   const screenshotTaskId = await newRunningTask();
   const screenshotObservation = await brokerJson<{ screenshotId: string }>("/v1/observe", {});
@@ -614,12 +653,14 @@ try {
       { type: "screenshot", screenshotId: screenshotObservation.screenshotId },
     ],
   });
-  assert.equal(screenshotComplete.completed, true);
+  assert.equal(screenshotComplete.completed, false);
+  assert.equal((await task(screenshotTaskId)).task.status, "awaiting_acceptance");
   const screenshotTrace = await api<TaskTraceView>(`/api/v1/tasks/${screenshotTaskId}/trace`);
   assert.ok(screenshotTrace.screenshots.some((shot) => shot.kind === "completion"));
   await api(`/api/v1/workers/${workerId}/abort`, { method: "POST", body: "{}" });
   await waitIdle();
-  passed("截图不能单独证明完成；文件证据通过后仍记录 completion 截图");
+  await acceptViaHumanReview(screenshotTaskId);
+  passed("截图不能单独证明完成；文件证据通过后仍记录 completion 截图并进入待验收");
 
   const traceAudit = await api<TaskTraceView>(`/api/v1/tasks/${traceTaskId}/trace`);
   assert.equal(traceAudit.actions[0]?.workerId, workerId);

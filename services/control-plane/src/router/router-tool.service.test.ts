@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { isOfflineCompletionResult } from "@agent-in-box/protocol";
 import type {
   ModelAnalyticsMetrics,
   RouterDecisionCreateRequest,
@@ -14,12 +13,11 @@ import type {
   TaskAcceptanceCriterionResultInput,
   TaskHandoffRecord,
   TaskRecord,
-  TaskReviewRecord,
   WorkerPromptRequest,
 } from "@agent-in-box/protocol";
 import { AgentProfileService } from "../agents/agent-profile.service";
 import type { AgentRoutingService } from "../agents/agent-routing.service";
-import type { AcceptanceService, TaskReviewInput } from "../governance/acceptance.service";
+import { AcceptanceService, type TaskReviewSettleInput } from "../governance/acceptance.service";
 import { DecisionRequestService } from "../governance/decision-request.service";
 import type { DecisionService } from "../governance/decision.service";
 import type { HandoffService } from "../governance/handoff.service";
@@ -29,6 +27,7 @@ import { ModelProviderService } from "../models/model-provider.service";
 import { AgentProfileRepository } from "../persistence/repositories/agent-profile-repository";
 import { CatalogRepository } from "../persistence/repositories/catalog-repository";
 import { OutboxRepository } from "../persistence/repositories/outbox-repository";
+import { TaskAcceptanceRepository } from "../persistence/repositories/task-acceptance-repository";
 import { TaskDecisionRequestRepository } from "../persistence/repositories/task-decision-request-repository";
 import { TaskRepository } from "../persistence/repositories/task-repository";
 import { WorkerArchiveRepository } from "../persistence/repositories/worker-archive-repository";
@@ -61,7 +60,8 @@ interface Harness {
   decisionRecords: RouterDecisionCreateRequest[];
   criteriaSetCalls: Array<{ taskId: string; inputs: TaskAcceptanceCriterionInput[] }>;
   resultCalls: Array<{ taskId: string; results: TaskAcceptanceCriterionResultInput[] }>;
-  reviewCalls: Array<{ taskId: string; input: TaskReviewInput }>;
+  reviewCalls: Array<{ taskId: string; input: TaskReviewSettleInput }>;
+  acceptance: AcceptanceService;
   analyticsQueries: ModelAnalyticsQuery[];
   decisionRequests: DecisionRequestService;
 }
@@ -249,8 +249,10 @@ async function createHarness(): Promise<Harness> {
     },
   } as unknown as DecisionService;
 
-  const criteriaByTask = new Map<string, TaskAcceptanceCriterionRecord[]>();
-  let latestReviewRecord: TaskReviewRecord | null = null;
+  const realAcceptance = new AcceptanceService(
+    ctx.app.db,
+    new TaskAcceptanceRepository(ctx.app.db),
+  );
   const criteriaSetCalls: Harness["criteriaSetCalls"] = [];
   const resultCalls: Harness["resultCalls"] = [];
   const reviewCalls: Harness["reviewCalls"] = [];
@@ -258,90 +260,33 @@ async function createHarness(): Promise<Harness> {
     setCriteria: async (
       taskId: string,
       inputs: TaskAcceptanceCriterionInput[],
+      options?: { mode?: "replace" | "append"; actor?: "router" | "human" },
     ): Promise<TaskAcceptanceCriterionRecord[]> => {
       criteriaSetCalls.push({ taskId, inputs });
-      const records = inputs.map((input, index): TaskAcceptanceCriterionRecord => ({
-        id: `criterion-${index + 1}`,
-        taskId,
-        ordinal: index + 1,
-        statement: input.statement,
-        method: input.method,
-        spec: input.spec ?? {},
-        required: input.required ?? true,
-        status: "pending",
-        evidence: [],
-        verifiedAt: null,
-        createdAt: now,
-        updatedAt: now,
-      }));
-      criteriaByTask.set(taskId, records);
-      return records;
+      return realAcceptance.setCriteria(taskId, inputs, options);
     },
-    listCriteria: async (taskId: string) => criteriaByTask.get(taskId) ?? [],
+    listCriteria: (taskId: string) => realAcceptance.listCriteria(taskId),
     recordResults: async (
       taskId: string,
       results: TaskAcceptanceCriterionResultInput[],
+      options?: { actor?: "router" | "human" },
     ): Promise<TaskAcceptanceCriterionRecord[]> => {
       resultCalls.push({ taskId, results });
-      const existing = criteriaByTask.get(taskId) ?? [];
-      const updated = results.map((result) => {
-        const criterion = existing.find((item) => item.id === result.id);
-        if (!criterion) throw new Error(`missing criterion ${result.id}`);
-        return {
-          ...criterion,
-          status: result.status,
-          evidence: result.evidence ?? [],
-          verifiedAt: result.status === "passed" || result.status === "failed" ? now : null,
-          updatedAt: now,
-        } satisfies TaskAcceptanceCriterionRecord;
-      });
-      criteriaByTask.set(
-        taskId,
-        existing.map((item) => updated.find((entry) => entry.id === item.id) ?? item),
-      );
-      return updated;
+      return realAcceptance.recordResults(taskId, results, options);
     },
-    summary: async (taskId: string) => {
-      const criteria = criteriaByTask.get(taskId) ?? [];
-      const counts = {
-        total: criteria.length,
-        required: 0,
-        passed: 0,
-        failed: 0,
-        pending: 0,
-        waived: 0,
-        requiredFailed: 0,
-        completion: null as unknown,
-      };
-      for (const criterion of criteria) {
-        if (criterion.required) counts.required += 1;
-        if (criterion.status === "passed") counts.passed += 1;
-        else if (criterion.status === "failed") counts.failed += 1;
-        else if (criterion.status === "pending") counts.pending += 1;
-        else if (criterion.status === "waived") counts.waived += 1;
-        if (criterion.required && criterion.status === "failed") counts.requiredFailed += 1;
-      }
-      const task = await tasks.get(taskId).catch(() => null);
-      counts.completion = isOfflineCompletionResult(task?.result)
-        ? { summary: task?.latestSummary ?? "", result: task.result }
-        : null;
-      return counts;
-    },
-    review: async (taskId: string, input: TaskReviewInput): Promise<TaskReviewRecord> => {
+    summary: (taskId: string) => realAcceptance.summary(taskId),
+    review: (taskId: string, input: Parameters<AcceptanceService["review"]>[1]) =>
+      realAcceptance.review(taskId, input),
+    reviewAndSettle: async (
+      tasksArg: TaskService,
+      taskId: string,
+      input: TaskReviewSettleInput,
+    ) => {
+      const settled = await realAcceptance.reviewAndSettle(tasksArg, taskId, input);
       reviewCalls.push({ taskId, input });
-      const record: TaskReviewRecord = {
-        id: "review-1",
-        taskId,
-        reviewer: input.reviewer,
-        verdict: input.verdict,
-        gaps: input.gaps ?? [],
-        notes: input.notes ?? null,
-        createdAt: now,
-      };
-      latestReviewRecord = record;
-      return record;
+      return settled;
     },
-    latestReview: async () => latestReviewRecord,
+    latestReview: (taskId: string) => realAcceptance.latestReview(taskId),
   } as unknown as AcceptanceService;
 
   const handoffs = {
@@ -441,6 +386,7 @@ async function createHarness(): Promise<Harness> {
     criteriaSetCalls,
     resultCalls,
     reviewCalls,
+    acceptance: realAcceptance,
     analyticsQueries,
     decisionRequests,
   };
@@ -879,7 +825,8 @@ describe("RouterToolService", () => {
   it("sets acceptance criteria and records criterion results", async () => {
     const harness = await createHarness();
     const context = { conversationId: harness.routerConversationId };
-    const taskId = randomUUID();
+    const { task } = await insertTask(harness, { status: "running" });
+    const taskId = task.id;
     const set = (await harness.tools.execute(
       "set_acceptance_criteria",
       {
@@ -898,8 +845,10 @@ describe("RouterToolService", () => {
     )) as { taskId: string; criteria: Array<Record<string, unknown>> };
     expect(set.taskId).toBe(taskId);
     expect(set.criteria).toHaveLength(2);
+    const firstId = String(set.criteria[0]!.id);
+    const secondId = String(set.criteria[1]!.id);
     expect(set.criteria[0]).toMatchObject({
-      id: "criterion-1",
+      id: firstId,
       ordinal: 1,
       statement: "导出文件存在",
       method: "file",
@@ -907,7 +856,7 @@ describe("RouterToolService", () => {
       status: "pending",
     });
     expect(set.criteria[1]).toMatchObject({
-      id: "criterion-2",
+      id: secondId,
       required: true,
       status: "pending",
     });
@@ -931,24 +880,24 @@ describe("RouterToolService", () => {
       {
         taskId,
         results: [
-          { id: "criterion-1", status: "passed", evidence: [{ path: "/workspace/out.xlsx" }] },
-          { id: "criterion-2", status: "failed", evidence: ["no screenshot"] },
+          { id: firstId, status: "passed", evidence: [{ path: "/workspace/out.xlsx" }] },
+          { id: secondId, status: "failed", evidence: ["no screenshot"] },
         ],
       },
       context,
     )) as { taskId: string; criteria: Array<Record<string, unknown>> };
     expect(recorded.criteria[0]).toMatchObject({
-      id: "criterion-1",
+      id: firstId,
       status: "passed",
       evidence: JSON.stringify([{ path: "/workspace/out.xlsx" }]),
     });
-    expect(recorded.criteria[1]).toMatchObject({ id: "criterion-2", status: "failed" });
+    expect(recorded.criteria[1]).toMatchObject({ id: secondId, status: "failed" });
     expect(harness.resultCalls).toEqual([
       {
         taskId,
         results: [
-          { id: "criterion-1", status: "passed", evidence: [{ path: "/workspace/out.xlsx" }] },
-          { id: "criterion-2", status: "failed", evidence: ["no screenshot"] },
+          { id: firstId, status: "passed", evidence: [{ path: "/workspace/out.xlsx" }] },
+          { id: secondId, status: "failed", evidence: ["no screenshot"] },
         ],
       },
     ]);
@@ -998,9 +947,10 @@ describe("RouterToolService", () => {
 
   it("reads task acceptance criteria, summary, latest review and handoff", async () => {
     const harness = await createHarness();
-    const taskId = randomUUID();
+    const { task } = await insertTask(harness, { status: "awaiting_acceptance" });
+    const taskId = task.id;
     const context = { conversationId: harness.routerConversationId };
-    await harness.tools.execute(
+    const set = (await harness.tools.execute(
       "set_acceptance_criteria",
       {
         taskId,
@@ -1010,10 +960,11 @@ describe("RouterToolService", () => {
         ],
       },
       context,
-    );
+    )) as { criteria: Array<{ id: string }> };
+    const firstId = set.criteria[0]!.id;
     await harness.tools.execute(
       "record_acceptance_results",
-      { taskId, results: [{ id: "criterion-1", status: "passed", evidence: ["out.xlsx"] }] },
+      { taskId, results: [{ id: firstId, status: "passed", evidence: ["out.xlsx"] }] },
       context,
     );
     await harness.tools.execute(
@@ -1029,7 +980,7 @@ describe("RouterToolService", () => {
       handoff: Record<string, unknown> | null;
     };
     expect(view.criteria).toHaveLength(2);
-    expect(view.criteria[0]).toMatchObject({ id: "criterion-1", status: "passed" });
+    expect(view.criteria[0]).toMatchObject({ id: firstId, status: "passed" });
     expect(view.summary).toEqual({
       total: 2,
       required: 1,
@@ -1137,7 +1088,9 @@ describe("RouterToolService", () => {
       context,
     )) as { review: Record<string, unknown> };
     expect(rejected.review).toMatchObject({ taskId: task.id, verdict: "rejected" });
-    expect((await harness.tasks.get(task.id))?.status).toBe("blocked");
+    const rejectedAfter = await harness.tasks.get(task.id);
+    expect(rejectedAfter?.status).toBe("queued");
+    expect(rejectedAfter?.latestSummary).toContain("需要补充远端文件证据");
 
     const verifiedTask = await insertTask(harness, {
       status: "awaiting_acceptance",
@@ -1149,6 +1102,28 @@ describe("RouterToolService", () => {
         evidence: [{ type: "process", verified: true, detail: "tests passed" }],
       },
     });
+    const vCriteria = (await harness.tools.execute(
+      "set_acceptance_criteria",
+      {
+        taskId: verifiedTask.task.id,
+        criteria: [{ statement: "远端检查通过", method: "review", required: true }],
+      },
+      context,
+    )) as { criteria: Array<{ id: string }> };
+    await harness.tools.execute(
+      "record_acceptance_results",
+      {
+        taskId: verifiedTask.task.id,
+        results: [
+          {
+            id: vCriteria.criteria[0]!.id,
+            status: "passed",
+            evidence: ["host verified process check"],
+          },
+        ],
+      },
+      context,
+    );
     const accepted = (await harness.tools.execute(
       "review_task",
       { taskId: verifiedTask.task.id, verdict: "accepted", notes: "通过验收" },
@@ -1347,7 +1322,41 @@ describe("RouterToolService", () => {
         context,
       ),
     ).rejects.toMatchObject({ code: "conflict", message: expect.stringContaining("暂不可达") });
+    // Unreachable evidence also blocks rejected/rework for Router and for human.
+    await expect(
+      harness.tools.execute(
+        "review_task",
+        {
+          taskId: unreachableTask.id,
+          verdict: "rejected",
+          notes: "不能因为断网判失败",
+          reworkInstruction: "重跑",
+        },
+        context,
+      ),
+    ).rejects.toMatchObject({ code: "conflict", message: expect.stringContaining("暂不可达") });
+    await expect(
+      harness.acceptance.reviewAndSettle(harness.tasks, unreachableTask.id, {
+        reviewer: "human",
+        verdict: "rejected",
+        notes: "人工也不能在不可达时返工",
+      }),
+    ).rejects.toMatchObject({ code: "conflict", message: expect.stringContaining("暂不可达") });
+    await expect(
+      harness.acceptance.reviewAndSettle(harness.tasks, unreachableTask.id, {
+        reviewer: "human",
+        verdict: "accepted",
+      }),
+    ).rejects.toMatchObject({ code: "conflict", message: expect.stringContaining("暂不可达") });
+    // Direct low-level requeue/reject also refuse to bypass the unreachable gate.
+    await expect(
+      harness.tasks.requeue(unreachableTask.id, {
+        fromStatuses: ["awaiting_acceptance"],
+        reworkInstruction: "绕过",
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
     expect((await harness.tasks.get(unreachableTask.id))?.status).toBe("awaiting_acceptance");
+    expect(await harness.acceptance.listReviews(unreachableTask.id)).toHaveLength(0);
   });
 
   it("emits a warning notification when review_task verdict is needs_human", async () => {
@@ -1386,11 +1395,12 @@ describe("RouterToolService", () => {
     }
   });
 
-  it("reviews a task and queues rework only when rejected with an instruction", async () => {
+  it("settles reviews atomically, requeues all rejections and refuses non-awaiting reviews", async () => {
     const harness = await createHarness();
     const context = { conversationId: harness.routerConversationId };
-    const { task, workerId } = await insertTask(harness);
+    const { task } = await insertTask(harness, { status: "awaiting_acceptance" });
 
+    // Rejected without an explicit reworkInstruction still requeues using notes.
     const rejected = (await harness.tools.execute(
       "review_task",
       {
@@ -1398,12 +1408,11 @@ describe("RouterToolService", () => {
         verdict: "rejected",
         gaps: ["缺少导出截图"],
         notes: "关键证据缺失",
-        reworkInstruction: "请补充导出截图后重新提交",
       },
       context,
     )) as {
       review: Record<string, unknown>;
-      rework: { disposition: string } | null;
+      rework: { disposition: string; status: string } | null;
       reworkHint: unknown;
     };
     expect(rejected.review).toMatchObject({
@@ -1413,44 +1422,57 @@ describe("RouterToolService", () => {
       gaps: JSON.stringify(["缺少导出截图"]),
       notes: "关键证据缺失",
     });
-    expect(rejected.rework).toEqual({ disposition: "queued" });
-    expect(rejected.reworkHint).toBeNull();
-    expect(harness.reviewCalls).toEqual([
-      {
-        taskId: task.id,
-        input: {
-          reviewer: "router",
-          verdict: "rejected",
-          gaps: ["缺少导出截图"],
-          notes: "关键证据缺失",
-        },
-      },
-    ]);
-    expect(harness.followUpCalls).toEqual([
-      { workerId, input: { text: "请补充导出截图后重新提交" } },
-    ]);
-
-    const accepted = (await harness.tools.execute(
-      "review_task",
-      { taskId: task.id, verdict: "accepted", notes: "通过验收" },
-      context,
-    )) as { review: Record<string, unknown>; rework: { disposition: string } | null };
-    expect(accepted.review).toMatchObject({
+    expect(rejected.rework).toEqual({
+      disposition: "requeued",
       taskId: task.id,
-      reviewer: "router",
-      verdict: "accepted",
-      gaps: "[]",
+      status: "queued",
     });
-    expect(accepted.rework).toBeNull();
-    expect(harness.followUpCalls).toHaveLength(1);
+    expect(rejected.reworkHint).toBeNull();
+    expect(harness.reviewCalls).toHaveLength(1);
+    expect(harness.followUpCalls).toHaveLength(0);
+    const afterReject = await harness.tasks.get(task.id);
+    expect(afterReject).toMatchObject({ status: "queued", result: null });
+    expect(afterReject?.latestSummary).toContain("关键证据缺失");
 
-    const rejectedWithoutInstruction = (await harness.tools.execute(
-      "review_task",
-      { taskId: task.id, verdict: "rejected", reworkInstruction: "   " },
-      context,
-    )) as { rework: unknown };
-    expect(rejectedWithoutInstruction.rework).toBeNull();
-    expect(harness.followUpCalls).toHaveLength(1);
+    // Review, status change and review_completed outbox committed together.
+    const outboxTypes = (
+      await harness.ctx.app.db.selectFrom("outbox").select("topic").execute()
+    ).map((row) => row.topic);
+    expect(outboxTypes).toEqual(
+      expect.arrayContaining([
+        "task.status_changed",
+        "task.rework_requested",
+        "task.review_completed",
+      ]),
+    );
+
+    // Completed/terminal or running tasks cannot get orphan review rows.
+    const { task: completedTask } = await insertTask(harness, { status: "completed" });
+    await expect(
+      harness.tools.execute(
+        "review_task",
+        { taskId: completedTask.id, verdict: "rejected", reworkInstruction: "重做" },
+        context,
+      ),
+    ).rejects.toMatchObject({ code: "conflict" });
+    await expect(
+      harness.tools.execute(
+        "review_task",
+        { taskId: completedTask.id, verdict: "accepted" },
+        context,
+      ),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(await harness.acceptance.listReviews(completedTask.id)).toHaveLength(0);
+
+    const { task: runningTaskRecord } = await insertTask(harness, { status: "running" });
+    await expect(
+      harness.tools.execute(
+        "review_task",
+        { taskId: runningTaskRecord.id, verdict: "accepted" },
+        context,
+      ),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(await harness.acceptance.listReviews(runningTaskRecord.id)).toHaveLength(0);
 
     await expect(
       harness.tools.execute("review_task", { taskId: task.id, verdict: "unknown" }, context),
@@ -1640,10 +1662,29 @@ describe("RouterToolService", () => {
     expect(harness.followUpCalls).toHaveLength(0);
   });
 
-  it("accepts or rejects an awaiting_acceptance task through review_task", async () => {
+  it("accepts or reworks awaiting_acceptance tasks through review_task and resets stale passes", async () => {
     const harness = await createHarness();
     const context = { conversationId: harness.routerConversationId };
-    const acceptedTask = await insertTask(harness, { status: "awaiting_acceptance" });
+    const acceptedTask = await insertTask(harness, {
+      status: "awaiting_acceptance",
+      result: { evidence: [{ type: "process", verified: true, detail: "ok" }], workerId: "w" },
+    });
+    const setA = (await harness.tools.execute(
+      "set_acceptance_criteria",
+      {
+        taskId: acceptedTask.task.id,
+        criteria: [{ statement: "必需检查通过", method: "review", required: true }],
+      },
+      context,
+    )) as { criteria: Array<{ id: string }> };
+    await harness.tools.execute(
+      "record_acceptance_results",
+      {
+        taskId: acceptedTask.task.id,
+        results: [{ id: setA.criteria[0]!.id, status: "passed", evidence: ["checked"] }],
+      },
+      context,
+    );
     const accepted = (await harness.tools.execute(
       "review_task",
       { taskId: acceptedTask.task.id, verdict: "accepted", notes: "符合验收标准" },
@@ -1653,8 +1694,34 @@ describe("RouterToolService", () => {
     expect(accepted.rework).toBeNull();
     const acceptedAfter = await harness.tasks.get(acceptedTask.task.id);
     expect(acceptedAfter?.status).toBe("completed");
+    expect(acceptedAfter?.completedAt).not.toBeNull();
 
-    const rejectedTask = await insertTask(harness, { status: "awaiting_acceptance" });
+    const rejectedTask = await insertTask(harness, {
+      status: "awaiting_acceptance",
+      result: { evidence: [{ type: "process", verified: true, detail: "old" }], workerId: "w" },
+    });
+    const setR = (await harness.tools.execute(
+      "set_acceptance_criteria",
+      {
+        taskId: rejectedTask.task.id,
+        criteria: [
+          { statement: "测试通过", method: "review", required: true },
+          { statement: "截图存在", method: "screenshot", required: true },
+        ],
+      },
+      context,
+    )) as { criteria: Array<{ id: string }> };
+    await harness.tools.execute(
+      "record_acceptance_results",
+      {
+        taskId: rejectedTask.task.id,
+        results: [
+          { id: setR.criteria[0]!.id, status: "passed", evidence: ["old pass"] },
+          { id: setR.criteria[1]!.id, status: "failed", evidence: ["missing"] },
+        ],
+      },
+      context,
+    );
     const rejected = (await harness.tools.execute(
       "review_task",
       {
@@ -1667,30 +1734,233 @@ describe("RouterToolService", () => {
       context,
     )) as { review: Record<string, unknown>; rework: { disposition: string } | null };
     expect(rejected.review).toMatchObject({ verdict: "rejected", gaps: '["缺少最终截图"]' });
-    expect(rejected.rework).toEqual({ disposition: "queued" });
-    expect(harness.followUpCalls.at(-1)).toEqual({
-      workerId: rejectedTask.workerId,
-      input: { text: "请补充最终截图后重新提交" },
+    expect(rejected.rework).toEqual({
+      disposition: "requeued",
+      taskId: rejectedTask.task.id,
+      status: "queued",
     });
+    // Durable queue + task.rework_requested drives the next turn, not in-memory followUp.
+    expect(harness.followUpCalls).toHaveLength(0);
     const rejectedAfter = await harness.tasks.get(rejectedTask.task.id);
     expect(rejectedAfter).toMatchObject({
-      status: "blocked",
-      errorCode: "acceptance_rejected",
-      errorMessage: "缺少最终截图",
+      status: "queued",
+      result: null,
+      assignedWorkerId: null,
+      errorCode: null,
     });
+    // Old passed result must NOT carry over to the new attempt's review.
+    const resetCriteria = await harness.acceptance.listCriteria(rejectedTask.task.id);
+    expect(resetCriteria.map((item) => item.status)).toEqual(["pending", "pending"]);
+    expect(resetCriteria[0]?.evidence).toEqual([]);
+    await expect(
+      harness.tools.execute(
+        "review_task",
+        {
+          taskId: rejectedTask.task.id,
+          verdict: "accepted",
+        },
+        context,
+      ),
+    ).rejects.toMatchObject({ code: "conflict" });
+    // Re-claim (or manual requeue transition) back to awaiting_acceptance requires re-verifying.
+    const statusOutbox = await harness.ctx.app.db
+      .selectFrom("outbox")
+      .select(["topic", "payload_json"])
+      .where("topic", "=", "task.status_changed")
+      .execute();
+    const reworkStatusRow = statusOutbox.find((row) => {
+      const payload = JSON.parse(row.payload_json) as {
+        taskId?: string;
+        from?: string;
+        to?: string;
+      };
+      return (
+        payload.taskId === rejectedTask.task.id &&
+        payload.from === "awaiting_acceptance" &&
+        payload.to === "queued"
+      );
+    });
+    expect(reworkStatusRow).toBeDefined();
 
+    // Rejected without any instruction still gets a durable rework instruction, never stuck blocked.
     const defaultReasonTask = await insertTask(harness, { status: "awaiting_acceptance" });
-    await harness.tools.execute(
+    const defaultRejected = (await harness.tools.execute(
       "review_task",
       { taskId: defaultReasonTask.task.id, verdict: "rejected" },
       context,
-    );
+    )) as { rework: { disposition: string } | null };
+    expect(defaultRejected.rework?.disposition).toBe("requeued");
     const defaultReasonAfter = await harness.tasks.get(defaultReasonTask.task.id);
-    expect(defaultReasonAfter).toMatchObject({
-      status: "blocked",
-      errorCode: "acceptance_rejected",
-      errorMessage: "验收未通过",
+    expect(defaultReasonAfter?.status).toBe("queued");
+    const defaultReworkEvents = await harness.ctx.app.db
+      .selectFrom("task_events")
+      .select("payload_json")
+      .where("task_id", "=", defaultReasonTask.task.id)
+      .where("type", "=", "task.rework_requested")
+      .execute();
+    expect(defaultReworkEvents).toHaveLength(1);
+    expect(
+      (JSON.parse(defaultReworkEvents[0]!.payload_json) as { reworkInstruction?: string })
+        .reworkInstruction?.length,
+    ).toBeGreaterThan(0);
+  });
+
+  it("enforces human/evidence/no-waiver/replace gates and closes needs_human with human review", async () => {
+    const harness = await createHarness();
+    const context = { conversationId: harness.routerConversationId };
+    const { task } = await insertTask(harness, { status: "awaiting_acceptance" });
+    const criteria = (await harness.tools.execute(
+      "set_acceptance_criteria",
+      {
+        taskId: task.id,
+        criteria: [
+          { statement: "人工确认交付可用", method: "human", required: true },
+          { statement: "报告文件已生成", method: "file", required: true },
+          { statement: "可选排版美观", method: "review", required: false },
+        ],
+      },
+      context,
+    )) as { criteria: Array<{ id: string }> };
+    const [humanId, fileId, optionalId] = criteria.criteria.map((item) => item.id);
+
+    await expect(
+      harness.tools.execute(
+        "record_acceptance_results",
+        {
+          taskId: task.id,
+          results: [{ id: humanId!, status: "passed", evidence: ["router says ok"] }],
+        },
+        context,
+      ),
+    ).rejects.toMatchObject({ code: "forbidden" });
+    await expect(
+      harness.tools.execute(
+        "record_acceptance_results",
+        { taskId: task.id, results: [{ id: fileId!, status: "waived" }] },
+        context,
+      ),
+    ).rejects.toMatchObject({ code: "forbidden" });
+    await expect(
+      harness.tools.execute(
+        "record_acceptance_results",
+        { taskId: task.id, results: [{ id: optionalId!, status: "passed" }] },
+        context,
+      ),
+    ).rejects.toMatchObject({ code: "validation_failed" });
+
+    // Router replace cannot drop/downgrade protected criteria (required or human).
+    await expect(
+      harness.tools.execute(
+        "set_acceptance_criteria",
+        {
+          taskId: task.id,
+          mode: "replace",
+          criteria: [{ statement: "走过场", method: "review", required: false }],
+        },
+        context,
+      ),
+    ).rejects.toMatchObject({ code: "forbidden" });
+    // Router replace preserving protected criteria unchanged works for optional ones.
+    const replaced = (await harness.tools.execute(
+      "set_acceptance_criteria",
+      {
+        taskId: task.id,
+        mode: "replace",
+        criteria: [
+          { statement: "人工确认交付可用", method: "human", required: true },
+          { statement: "报告文件已生成", method: "file", required: true },
+          { statement: "可选导出格式正确", method: "review", required: false },
+        ],
+      },
+      context,
+    )) as { criteria: Array<{ id: string; statement: string }> };
+    expect(replaced.criteria[0]?.id).toBe(humanId);
+    expect(replaced.criteria[1]?.id).toBe(fileId);
+
+    // Router can append without touching existing required/human criteria.
+    const appended = (await harness.tools.execute(
+      "set_acceptance_criteria",
+      {
+        taskId: task.id,
+        mode: "append",
+        criteria: [{ statement: "补充回归测试通过", method: "review", required: true }],
+      },
+      context,
+    )) as { criteria: Array<{ id: string; statement: string; ordinal: number }> };
+    expect(appended.criteria).toHaveLength(4);
+    expect(appended.criteria[3]).toMatchObject({ ordinal: 4 });
+
+    await expect(
+      harness.tools.execute("review_task", { taskId: task.id, verdict: "accepted" }, context),
+    ).rejects.toMatchObject({ code: "conflict" });
+
+    await harness.tools.execute(
+      "review_task",
+      {
+        taskId: task.id,
+        verdict: "needs_human",
+        notes: "需要本人确认交付效果",
+        gaps: ["界面效果需人工判断"],
+      },
+      context,
+    );
+    expect((await harness.tasks.get(task.id))?.status).toBe("awaiting_acceptance");
+    expect(await harness.acceptance.listReviews(task.id)).toHaveLength(1);
+
+    // Human passes file criterion with evidence and explicitly waives optional required
+    // additions via human results, then human accepted auto-passes human criteria.
+    const latestCriteria = await harness.acceptance.listCriteria(task.id);
+    const extraRequired = latestCriteria.find((c) => c.statement === "补充回归测试通过")!;
+    await harness.acceptance.reviewAndSettle(harness.tasks, task.id, {
+      reviewer: "human",
+      verdict: "accepted",
+      notes: "本人已确认交付可用，新增回归项本次豁免",
+      results: [
+        { id: fileId!, status: "passed", evidence: ["human opened report.xlsx"] },
+        { id: extraRequired.id, status: "waived", evidence: ["人工确认本次豁免"] },
+      ],
     });
+    expect((await harness.tasks.get(task.id))?.status).toBe("completed");
+    const finalReviews = await harness.acceptance.listReviews(task.id);
+    expect(finalReviews[0]).toMatchObject({ reviewer: "human", verdict: "accepted" });
+    const finalCriteria = await harness.acceptance.listCriteria(task.id);
+    expect(finalCriteria.find((c) => c.id === humanId)?.status).toBe("passed");
+  });
+
+  it("creates baseline criteria at claim and atomically stores create_task criteria", async () => {
+    const harness = await createHarness();
+    const context = { conversationId: harness.routerConversationId };
+    const plain = (await harness.tools.execute(
+      "create_task",
+      {
+        projectId: harness.projectId,
+        objective: "整理季度数据并生成摘要",
+        priority: 10,
+      },
+      context,
+    )) as { task: { id: string } };
+    expect(await harness.acceptance.listCriteria(plain.task.id)).toHaveLength(0);
+
+    const explicit = (await harness.tools.execute(
+      "create_task",
+      {
+        projectId: harness.projectId,
+        objective: "实现带验收标准的导出功能",
+        priority: -10,
+        criteria: [{ statement: "导出按钮可下载有效 CSV", method: "command", required: true }],
+      },
+      context,
+    )) as { task: { id: string } };
+    const explicitCriteria = await harness.acceptance.listCriteria(explicit.task.id);
+    expect(explicitCriteria.map((c) => c.statement)).toEqual(["导出按钮可下载有效 CSV"]);
+
+    const claimed = await harness.tasks.claimNext(harness.vmId);
+    expect(claimed?.id).toBe(plain.task.id);
+    const baseline = await harness.acceptance.listCriteria(plain.task.id);
+    expect(baseline.length).toBeGreaterThanOrEqual(2);
+    expect(baseline.every((c) => c.required && c.status === "pending")).toBe(true);
+    // Explicit criteria were not replaced by baseline on claim.
+    expect(await harness.acceptance.listCriteria(explicit.task.id)).toHaveLength(1);
   });
 
   it("returns compact agent performance groups and validates enums", async () => {

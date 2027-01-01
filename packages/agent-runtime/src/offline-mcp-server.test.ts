@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 const mcpServerPath = fileURLToPath(
@@ -391,4 +391,83 @@ describe("offline-mcp-server", () => {
     expect(code).toBe(1);
     expect(bare.stderr.join("\n")).toContain("缺少本地离线 sink 配置");
   });
+
+  it("supports PreToolUse permission-hook mode that fails closed and exits cleanly", async () => {
+    const { evaluateHookPermission } = (await import(pathToFileURL(mcpServerPath).href)) as {
+      evaluateHookPermission: (
+        payload: Record<string, unknown>,
+        options?: { env?: NodeJS.ProcessEnv },
+      ) => Promise<{ permissionDecision: string; permissionDecisionReason: string }>;
+    };
+    const sink = await startSink();
+    workerSinkResponse = {
+      status: 200,
+      payload: { decision: "deny", reason: "风险命令需要宿主批准" },
+    };
+    const denied = await evaluateHookPermission(
+      { tool_name: "Bash", tool_input: { command: "git push" } },
+      { env: sink.env },
+    );
+    expect(denied.permissionDecision).toBe("deny");
+    expect(denied.permissionDecisionReason).toContain("风险命令需要宿主批准");
+
+    // Sink tools are allowed locally without a permission endpoint roundtrip.
+    const before = requests.length;
+    const localAllow = await evaluateHookPermission(
+      { tool_name: "mcp__offline__task_complete", tool_input: {} },
+      { env: {} },
+    );
+    expect(localAllow.permissionDecision).toBe("allow");
+    expect(requests).toHaveLength(before);
+
+    // Missing or non-loopback sink endpoints deny without making requests.
+    const nonLoopback = await evaluateHookPermission(
+      { tool_name: "Bash", tool_input: { command: "ls" } },
+      { env: { ...sink.env, AGENT_IN_BOX_LOCAL_SINK_URL: "http://example.com" } },
+    );
+    expect(nonLoopback.permissionDecision).toBe("deny");
+
+    // End-to-end stdio hook invocation emits exactly one hookSpecificOutput JSON line.
+    const allowedRun = await runHookProcess(
+      sink.env,
+      {
+        tool_name: "Bash",
+        tool_input: { command: "npm test" },
+      },
+      () => ({ status: 200, payload: { decision: "allow" } }),
+    );
+    expect(allowedRun.code).toBe(0);
+    const hookLine = JSON.parse(allowedRun.stdout.trim()) as {
+      hookSpecificOutput: { hookEventName: string; permissionDecision: string };
+    };
+    expect(hookLine.hookSpecificOutput).toMatchObject({
+      hookEventName: "PreToolUse",
+      permissionDecision: "allow",
+    });
+  });
 });
+
+async function runHookProcess(
+  env: NodeJS.ProcessEnv,
+  payload: unknown,
+  response: () => { status: number; payload: unknown },
+): Promise<{ code: number | null; stdout: string }> {
+  workerSinkResponse = response();
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--no-warnings", mcpServerPath, "--permission-hook"], {
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout!.setEncoding("utf8");
+    child.stdout!.on("data", (chunk: string) => (stdout += chunk));
+    child.stderr!.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) reject(new Error(`hook exited with ${code}: ${stderr}`));
+      else resolve({ code, stdout });
+    });
+    child.stdin!.end(JSON.stringify(payload));
+  });
+}

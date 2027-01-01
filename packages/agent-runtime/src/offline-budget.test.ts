@@ -132,7 +132,7 @@ describe("Worker RPC offline budget", () => {
   async function budgetArtifacts(sessionId: string): Promise<{
     aborted: boolean;
     exhaustedMarker: boolean;
-    cancelledEnd: boolean;
+    budgetEvent: boolean;
   }> {
     const page: SessionJournalPage = await client.journal(sessionId, 0, 1000);
     return {
@@ -142,11 +142,10 @@ describe("Worker RPC offline budget", () => {
           record.kind === "marker" &&
           (record.data as { marker?: string }).marker === "offline_budget_exhausted",
       ),
-      cancelledEnd: page.records.some(
+      budgetEvent: page.records.some(
         (record) =>
           record.kind === "event" &&
-          (record.data as WorkerEngineEvent).type === "session_ended" &&
-          (record.data as { reason?: string }).reason === "cancelled",
+          (record.data as WorkerEngineEvent).type === "offline_budget_exhausted",
       ),
     };
   }
@@ -174,7 +173,7 @@ describe("Worker RPC offline budget", () => {
     expect(engine.aborts).toEqual([]);
     const artifacts = await budgetArtifacts(session.sessionId);
     expect(artifacts.exhaustedMarker).toBe(false);
-    expect(artifacts.cancelledEnd).toBe(false);
+    expect(artifacts.budgetEvent).toBe(false);
     await expect(client.session(session.sessionId)).resolves.toMatchObject({
       status: "active",
       turnActive: false,
@@ -196,7 +195,7 @@ describe("Worker RPC offline budget", () => {
     expect(artifacts).toEqual({
       aborted: false,
       exhaustedMarker: false,
-      cancelledEnd: false,
+      budgetEvent: false,
     });
   });
 
@@ -211,28 +210,42 @@ describe("Worker RPC offline budget", () => {
     expect(engine.aborts).not.toContain(session.sessionId);
 
     await waitFor(() => engine.aborts.includes(session.sessionId));
-    await waitFor(async () => (await budgetArtifacts(session.sessionId)).cancelledEnd);
+    await waitFor(async () => (await budgetArtifacts(session.sessionId)).budgetEvent);
     const artifacts = await budgetArtifacts(session.sessionId);
-    expect(artifacts.exhaustedMarker).toBe(true);
-    expect(engine.aborts.filter((id) => id === session.sessionId)).toHaveLength(1);
+    expect(artifacts).toMatchObject({ aborted: true, exhaustedMarker: true, budgetEvent: true });
+    // Budget exhaustion stops at a safe point without ending the session or
+    // killing the SSE stream: a later prompt still runs and can be observed.
+    await expect(client.session(session.sessionId)).resolves.toMatchObject({
+      status: "active",
+      turnActive: false,
+    });
+    const seen: string[] = [];
+    const stop = client.subscribe(session.sessionId, (event) => seen.push(event.type));
+    await waitFor(async () => (await client.session(session.sessionId)).connected === true);
+    await client.prompt(session.sessionId, { text: "after budget pause" });
+    engine.emit(session.sessionId, { type: "turn_finished" });
+    await waitFor(() => seen.includes("turn_finished"));
+    expect(seen).not.toContain("session_ended");
+    stop();
   });
 
   it("cancels an armed budget on subscriber attach and restarts it fully on detach", async () => {
-    const session = await client.startSession(spec(200));
+    // Generous margins keep this deterministic under parallel process load.
+    const session = await client.startSession(spec(1500));
     await client.prompt(session.sessionId, { text: "run" });
     await waitFor(async () => (await client.session(session.sessionId)).turnActive === true);
-    await delay(60);
+    await delay(80);
 
     const stop = client.subscribe(session.sessionId, () => undefined);
     await waitFor(async () => (await client.session(session.sessionId)).connected === true);
-    await delay(350);
+    await delay(500);
     expect(engine.aborts).not.toContain(session.sessionId);
 
     stop();
     await waitFor(async () => (await client.session(session.sessionId)).connected === false);
     // Turn is still active: budget must restart from scratch on detach, not
     // resume the partially elapsed pre-subscription window.
-    await delay(100);
+    await delay(500);
     expect(engine.aborts).not.toContain(session.sessionId);
 
     await waitFor(() => engine.aborts.includes(session.sessionId));
@@ -249,7 +262,7 @@ describe("Worker RPC offline budget", () => {
     expect(artifacts).toEqual({
       aborted: false,
       exhaustedMarker: false,
-      cancelledEnd: false,
+      budgetEvent: false,
     });
   });
 

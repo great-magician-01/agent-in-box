@@ -23,11 +23,31 @@ export interface RouterToolCallRecord {
   createdAt: IsoTimestamp;
 }
 
+/**
+ * Provenance of a persisted Router message. Only `human_user` messages are
+ * trusted as user feedback for preference learning; `system_event`, `worker`
+ * and `tool_result` are never user utterances or user authorization.
+ */
+export const ROUTER_MESSAGE_SOURCES = [
+  "human_user",
+  "router",
+  "worker",
+  "system_event",
+  "tool_result",
+] as const;
+export type RouterMessageSource = (typeof ROUTER_MESSAGE_SOURCES)[number];
+
+export function isRouterMessageSource(value: unknown): value is RouterMessageSource {
+  return typeof value === "string" && (ROUTER_MESSAGE_SOURCES as readonly string[]).includes(value);
+}
+
 export interface RouterMessageRecord {
   id: Id;
   conversationId: Id;
   role: "user" | "assistant";
   content: string;
+  /** Persisted origin; omitted only by legacy callers that predate message provenance. */
+  source?: RouterMessageSource;
   createdAt: IsoTimestamp;
 }
 

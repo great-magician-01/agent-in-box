@@ -23,6 +23,7 @@ import {
   currentTurn,
   ensureWorkerTimer,
   errorMessage,
+  hasUndeliveredResolvedDecision,
   stopWorkerTimerIfIdle,
   touchWorker,
 } from "./shared";
@@ -49,6 +50,15 @@ export interface AttachOptions {
 const MAX_LEASE_TTL_MS = 24 * 60 * 60 * 1000 - 1000;
 const OFFLINE_LEASE_MARGIN_MS = 60_000;
 const DEFAULT_OFFLINE_BUDGET_MS = 7_200_000;
+/** Largest budget that still fits inside a lease with the 60s margin. */
+export const MAX_OFFLINE_BUDGET_MS = MAX_LEASE_TTL_MS - OFFLINE_LEASE_MARGIN_MS;
+
+export function normalizeOfflineBudgetMs(value: unknown): number {
+  const parsed = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_OFFLINE_BUDGET_MS;
+  return Math.max(1, Math.min(MAX_OFFLINE_BUDGET_MS, Math.floor(parsed)));
+}
+
 export function offlineLeaseTtlMs(budgetMs: number): number {
   const budget = Number.isFinite(budgetMs) ? Math.max(0, budgetMs) : 0;
   // Clamp the budget so the 60s grace margin can never push the TTL past the
@@ -72,8 +82,7 @@ export async function offlineBudgetMs(ctx: WorkerRuntimeContext, vmId: string): 
       .select("offline_budget_ms")
       .where("vm_id", "=", vmId)
       .executeTakeFirst();
-    const budget = Number(row?.offline_budget_ms ?? 0);
-    return Number.isFinite(budget) && budget > 0 ? budget : DEFAULT_OFFLINE_BUDGET_MS;
+    return normalizeOfflineBudgetMs(row?.offline_budget_ms);
   } catch {
     return DEFAULT_OFFLINE_BUDGET_MS;
   }
@@ -123,6 +132,11 @@ export function attach(
     decisionPending: false,
     pausedAt: null,
     completionRequestId: null,
+    budgetExhausted: false,
+    completionRequestIds: new Set<string>(),
+    decisionAuditIds: new Set<string>(),
+    decisionAuditIdsLoaded: false,
+    decisionAbortAt: null,
     offlineCredentialSource: options.credentialSource ?? null,
     recordedStreamEventIds: new Set<number>(),
     streamEventIdsLoaded: false,
@@ -299,11 +313,34 @@ export async function handleEvent(
       // An explicit abort owns the resulting state; the engine's cancelled
       // turn event must not race it.
       if (active.aborting) return;
-      if (active.offline && active.decisionPending && active.taskId) {
-        await pauseForDecision(ctx, workerId, active);
-        return;
+      if (active.offline && active.taskId) {
+        if (active.decisionPending || active.pausedAt !== null || active.budgetExhausted) {
+          await pauseForDecision(
+            ctx,
+            workerId,
+            active,
+            active.budgetExhausted ? "offline_budget_exhausted" : "decision",
+          );
+          return;
+        }
+        if (await hasUndeliveredResolvedDecision(ctx, active.taskId)) {
+          active.decisionPending = true;
+          await pauseForDecision(ctx, workerId, active, "decision");
+          return;
+        }
       }
       await finishTurn(ctx, workerId, active);
+      return;
+    case "offline_budget_exhausted":
+      if (!active.offline || !active.taskId) return;
+      active.budgetExhausted = true;
+      await bestEffort(ctx, "record offline budget exhausted event", () =>
+        ctx.tasks.recordWorkerEvent(active.taskId!, "worker.offline_budget_exhausted", {
+          budgetMs: event.budgetMs,
+          turnId: active.turnId,
+        }),
+      );
+      await pauseForDecision(ctx, workerId, active, "offline_budget_exhausted");
       return;
     case "session_failed":
       await failWorker(ctx, workerId, active, "worker_rpc_failed", event.message);
@@ -339,9 +376,18 @@ export async function handleEvent(
         return;
       }
       const record = await handleOfflineDecision(ctx, workerId, active, event.request);
-      // A replayed decision may already be resolved; only a pending record
-      // should make the offline turn wait for a host decision.
+      if (record === null) {
+        // Task is already settled; never mark a dead task as decision-paused.
+        active.decisionPending = false;
+        return;
+      }
+      // undefined means the row write failed or no service is configured: fail
+      // safe by pausing locally anyway.
       active.decisionPending = record ? record.status === "pending" : true;
+      if (active.decisionPending && active.turnId === null && active.pausedAt === null) {
+        // Covers out-of-order replay or a dropped turn_finished after a pause.
+        await pauseForDecision(ctx, workerId, active, "decision");
+      }
       return;
     }
     default:
@@ -478,6 +524,22 @@ export async function backfillJournal(
       if (record.id <= active.lastEventId) continue;
       if (record.kind === "event") {
         await handleEvent(ctx, workerId, active, record.data as WorkerEngineEvent, record.id);
+      } else if (record.kind === "decision" && isJournalDecisionData(record.data)) {
+        await handleEvent(
+          ctx,
+          workerId,
+          active,
+          { type: "decision_requested", request: record.data },
+          record.id,
+        );
+      } else if (record.kind === "completion" && isJournalCompletionData(record.data)) {
+        await handleEvent(
+          ctx,
+          workerId,
+          active,
+          { type: "completion_requested", request: record.data },
+          record.id,
+        );
       } else {
         active.lastEventId = record.id;
       }
@@ -607,6 +669,34 @@ async function writeOfflineHandoffIfVerified(
   });
 }
 
+function isJournalDecisionData(data: unknown): data is WorkerDecisionRequest {
+  if (!data || typeof data !== "object") return false;
+  const value = data as Partial<WorkerDecisionRequest>;
+  return (
+    typeof value.requestId === "string" &&
+    value.requestId.length > 0 &&
+    typeof value.what === "string" &&
+    value.what.length > 0 &&
+    typeof value.why === "string" &&
+    value.why.length > 0 &&
+    typeof value.impact === "string" &&
+    value.impact.length > 0
+  );
+}
+
+function isJournalCompletionData(data: unknown): data is WorkerCompletionRequest {
+  if (!data || typeof data !== "object") return false;
+  const value = data as Partial<WorkerCompletionRequest>;
+  return (
+    typeof value.requestId === "string" &&
+    value.requestId.length > 0 &&
+    typeof value.summary === "string" &&
+    value.summary.length > 0 &&
+    Array.isArray(value.evidence) &&
+    value.evidence.length > 0
+  );
+}
+
 async function handleOfflineCompletion(
   ctx: WorkerRuntimeContext,
   workerId: string,
@@ -615,15 +705,32 @@ async function handleOfflineCompletion(
 ): Promise<void> {
   const taskId = active.taskId;
   if (!taskId) return;
-  if (active.completionRequestId === request.requestId) {
+  const seen = active.completionRequestIds ?? (active.completionRequestIds = new Set<string>());
+  if (active.completionRequestId === request.requestId || seen.has(request.requestId)) {
     ctx.logger.log(`Worker ${workerId} 完成请求 ${request.requestId} 已处理，忽略重复投递`);
     return;
   }
-  active.completionRequestId = request.requestId;
   const worker = await ctx.workers.getWorker(workerId);
   if (!worker) return;
   const task = await ctx.tasks.get(taskId).catch(() => null);
   if (!task) return;
+  const priorResult = task.result as { requestId?: unknown; offline?: unknown } | null;
+  if (
+    priorResult &&
+    typeof priorResult === "object" &&
+    priorResult.offline === true &&
+    priorResult.requestId === request.requestId
+  ) {
+    seen.add(request.requestId);
+    return;
+  }
+  seen.add(request.requestId);
+  while (seen.size > 200) {
+    const oldest = seen.values().next().value;
+    if (typeof oldest !== "string") break;
+    seen.delete(oldest);
+  }
+  active.completionRequestId = request.requestId;
   const executionAttempt = active.executionAttempt ?? task.attemptCount;
   const outcome = await performOfflineVerification(ctx, {
     workerId,
@@ -888,13 +995,15 @@ async function handleOfflineDecision(
   workerId: string,
   active: ActiveWorker,
   request: WorkerDecisionRequest,
-): Promise<TaskDecisionRequestRecord | null> {
+): Promise<TaskDecisionRequestRecord | null | undefined> {
   const taskId = active.taskId;
   if (!taskId) return null;
   const task = await ctx.tasks.get(taskId).catch(() => null);
   if (!task) return null;
+  if (!["running", "waiting_approval", "disconnected"].includes(task.status)) return null;
   let decisionRequestId: string | null = null;
   let record: TaskDecisionRequestRecord | null = null;
+  let rowRecorded = !ctx.decisionRequests;
   if (ctx.decisionRequests) {
     try {
       record = await ctx.decisionRequests.record(taskId, workerId, {
@@ -904,10 +1013,17 @@ async function handleOfflineDecision(
         impact: request.impact,
       });
       decisionRequestId = record.id;
+      rowRecorded = true;
     } catch (error) {
       ctx.logger.warn(`Worker ${workerId} 决策请求记录失败：${errorMessage(error)}`);
     }
   }
+  // Audit/router notifications are written at most once per (task, requestId),
+  // even when SSE replay and journal backfill both deliver the same request.
+  const auditAlreadyRecorded = await decisionAuditAlreadyRecorded(ctx, active, request.requestId);
+  if (auditAlreadyRecorded) return record ?? undefined;
+  if (!rowRecorded) return undefined;
+  const auditIds = active.decisionAuditIds ?? (active.decisionAuditIds = new Set<string>());
   if (ctx.routerEvents) {
     try {
       await ctx.routerEvents.enqueue({
@@ -936,7 +1052,36 @@ async function handleOfflineDecision(
       impact: request.impact,
     }),
   );
+  auditIds.add(request.requestId);
   return record;
+}
+
+async function decisionAuditAlreadyRecorded(
+  ctx: WorkerRuntimeContext,
+  active: ActiveWorker,
+  requestId: string,
+): Promise<boolean> {
+  const seen = active.decisionAuditIds ?? (active.decisionAuditIds = new Set<string>());
+  if (seen.has(requestId)) return true;
+  if (!active.decisionAuditIdsLoaded && active.taskId) {
+    active.decisionAuditIdsLoaded = true;
+    const rows = await ctx.db
+      .selectFrom("task_events")
+      .select("payload_json")
+      .where("task_id", "=", active.taskId)
+      .where("type", "=", "worker.decision_requested")
+      .execute()
+      .catch(() => []);
+    for (const row of rows) {
+      try {
+        const payload = JSON.parse(row.payload_json) as { requestId?: unknown };
+        if (typeof payload.requestId === "string") seen.add(payload.requestId);
+      } catch {
+        // Ignore malformed historical payloads.
+      }
+    }
+  }
+  return seen.has(requestId);
 }
 
 /**
@@ -944,11 +1089,16 @@ async function handleOfflineDecision(
  * locally instead of finishing it. The task, lease, tokens and Worker row stay
  * live so a resolved decision can start a new turn on the same session.
  */
-async function pauseForDecision(
+export async function pauseForDecision(
   ctx: WorkerRuntimeContext,
   workerId: string,
   active: ActiveWorker,
+  reason = "decision",
 ): Promise<void> {
+  // Already paused at an idle safe point: keep the original pausedAt clock and
+  // never write duplicate pause markers on repeated turn_finished/sweeps.
+  if (active.pausedAt !== null && active.turnId === null) return;
+  const pausedTurnId = active.turnId;
   const taskId = active.taskId;
   let task = taskId ? await ctx.tasks.get(taskId).catch(() => null) : null;
   if (taskId && task?.status === "disconnected") {
@@ -963,7 +1113,6 @@ async function pauseForDecision(
   }
   const summary = active.textBuffer.trim().slice(0, 4000);
   const worker = await ctx.workers.getWorker(workerId).catch(() => undefined);
-  const pausedTurnId = active.turnId;
   if (summary && worker) {
     await bestEffort(ctx, "append paused turn summary", () =>
       appendMessage(
@@ -985,6 +1134,16 @@ async function pauseForDecision(
       ctx.cua.extendDeadline(taskId, executionAttempt, ctx.decisionPauseTimeoutMs),
     );
   }
+  // Re-check turn ownership after awaits: a concurrent follow-up prompt must
+  // never have its fresh turnId or buffer wiped by a stale pause.
+  if (
+    ctx.state.active.get(workerId) !== active ||
+    active.taskId !== taskId ||
+    active.turnId !== pausedTurnId ||
+    active.finishing
+  ) {
+    return;
+  }
   active.textBuffer = "";
   active.turnId = null;
   active.pausedAt = Date.now();
@@ -992,7 +1151,8 @@ async function pauseForDecision(
   await bestEffort(ctx, "record paused turn finished", () =>
     ctx.tasks.recordWorkerEvent(taskId, "worker.turn_finished", {
       summary: summary || null,
-      pausedForDecision: true,
+      pausedForDecision: reason !== "offline_budget_exhausted",
+      reason,
     }),
   );
 }
@@ -1054,6 +1214,8 @@ export async function finishTurn(
   active.pausedAt = null;
   active.decisionPending = false;
   active.completionRequestId = null;
+  active.budgetExhausted = false;
+  active.completionRequestIds?.clear();
   active.finishingPromise = (async () => {
     try {
       await finishTurnCleanup(
@@ -1281,6 +1443,8 @@ export async function failWorker(
   active.pausedAt = null;
   active.decisionPending = false;
   active.completionRequestId = null;
+  active.budgetExhausted = false;
+  active.completionRequestIds?.clear();
   active.disconnectedAt = null;
   if (taskId) {
     const task = await ctx.tasks.get(taskId);

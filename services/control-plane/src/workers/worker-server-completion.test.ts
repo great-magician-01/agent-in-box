@@ -630,7 +630,8 @@ describe("server-edition VM completion channel", () => {
       ],
       handoff: { done: "已生成报告", next: "验收" },
     });
-    expect(result.details.completed).toBe(true);
+    expect(result.details.completed).toBe(false);
+    expect((result.details as { taskStatus?: string }).taskStatus).toBe("awaiting_acceptance");
     expect(result.details.taskId).toBe(taskId);
 
     expect(harness.guest.verifyCalls).toHaveLength(1);
@@ -640,8 +641,8 @@ describe("server-edition VM completion channel", () => {
     expect(harness.guest.inputCalls).toHaveLength(0);
     expect(harness.connection.abortCalls).toBe(0);
 
-    const completedTask = await harness.tasks.get(taskId);
-    expect(completedTask?.status).toBe("completed");
+    const awaitingTask = await harness.tasks.get(taskId);
+    expect(awaitingTask?.status).toBe("awaiting_acceptance");
     expect((await harness.cua.execution(taskId))?.outcome).toBe("completed");
     const detail = await harness.tasks.detail(taskId);
     expect(detail.events.map((event) => event.type)).toEqual(
@@ -655,13 +656,14 @@ describe("server-edition VM completion channel", () => {
     expect(handoffRow).toBeDefined();
     expect(JSON.stringify(handoffRow)).toContain("已生成报告");
 
-    // After the Worker finishes its turn, task stays completed and worker returns to idle.
+    // After the Worker finishes its turn, task stays awaiting_acceptance until review.
     harness.connection.emit({ type: "turn_finished" });
     await waitFor(
       async () => (await harness.service.get(workerId)).worker.status === "idle",
       "headless worker idle after completion",
     );
-    expect((await harness.tasks.get(taskId))?.status).toBe("completed");
+    expect((await harness.tasks.get(taskId))?.status).toBe("awaiting_acceptance");
+    expect((await harness.tasks.acceptTask(taskId)).status).toBe("completed");
   }, 20_000);
 
   it("enforces completion-only at the real HTTP CUA broker even if the Guest calls routes directly with its token", async () => {
@@ -745,8 +747,13 @@ describe("server-edition VM completion channel", () => {
       evidence: [{ type: "process", name: "nginx" }],
     });
     expect(goodComplete.status).toBe(200);
-    expect(goodComplete.body).toMatchObject({ ok: true, taskId, completed: true });
-    expect((await harness.tasks.get(taskId))?.status).toBe("completed");
+    expect(goodComplete.body).toMatchObject({
+      ok: true,
+      taskId,
+      completed: false,
+      taskStatus: "awaiting_acceptance",
+    });
+    expect((await harness.tasks.get(taskId))?.status).toBe("awaiting_acceptance");
 
     expect(harness.guest.observeCalls).toBe(0);
     expect(harness.guest.inputCalls).toHaveLength(0);
@@ -756,6 +763,7 @@ describe("server-edition VM completion channel", () => {
       async () => (await harness.service.get(workerId)).worker.status === "idle",
       "worker idle",
     );
+    expect((await harness.tasks.get(taskId))?.status).toBe("awaiting_acceptance");
   }, 20_000);
 
   it("pulls declared artifacts and returns handoff through headless vm_task_complete without any desktop call", async () => {
@@ -802,7 +810,8 @@ describe("server-edition VM completion channel", () => {
       ],
       handoff: { done: "完成报告", where: REPORT_PATH, next: "复核" },
     });
-    expect(result.details.completed).toBe(true);
+    expect(result.details.completed).toBe(false);
+    expect((result.details as { taskStatus?: string }).taskStatus).toBe("awaiting_acceptance");
     expect(harness.guest.downloadCalls).toEqual([REPORT_PATH]);
     expect(harness.guest.observeCalls).toBe(0);
 
@@ -824,7 +833,8 @@ describe("server-edition VM completion channel", () => {
       async () => (await harness.service.get(workerId)).worker.status === "idle",
       "worker idle after artifact completion",
     );
-    expect((await harness.tasks.get(taskId))?.status).toBe("completed");
+    expect((await harness.tasks.get(taskId))?.status).toBe("awaiting_acceptance");
+    expect((await harness.tasks.acceptTask(taskId)).status).toBe("completed");
   }, 20_000);
 
   it("preserves completion-only tools and prompts across native and summary resume without observing the screen", async () => {

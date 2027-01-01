@@ -285,7 +285,11 @@ describe("CuaExecutionService", () => {
           { type: "process", name: "nginx" },
         ],
       });
-      expect(completed.completed).toBe(true);
+      expect(completed.completed).toBe(false);
+      expect(completed).toMatchObject({
+        awaitingAcceptance: true,
+        taskStatus: "awaiting_acceptance",
+      });
       expect(h.guest.verifyCalls).toHaveLength(1);
       expect(h.guest.verifyCalls[0]?.checks).toEqual([
         {
@@ -296,7 +300,7 @@ describe("CuaExecutionService", () => {
         },
         { type: "process", name: "nginx" },
       ]);
-      expect((await h.tasks.get(h.taskId))?.status).toBe("completed");
+      expect((await h.tasks.get(h.taskId))?.status).toBe("awaiting_acceptance");
       expect((await h.cua.execution(h.taskId))?.outcome).toBe("completed");
       expect(observeSpy).not.toHaveBeenCalled();
       expect(h.guest.inputCalls).toHaveLength(0);
@@ -809,12 +813,20 @@ describe("CuaExecutionService", () => {
         },
       ],
     });
-    expect(completed.completed).toBe(true);
+    expect(completed).toMatchObject({
+      completed: false,
+      awaitingAcceptance: true,
+      taskStatus: "awaiting_acceptance",
+    });
     expect(h.guest.verifyCalls).toHaveLength(1);
-    expect((await h.tasks.get(h.taskId))?.status).toBe("completed");
+    expect((await h.tasks.get(h.taskId))?.status).toBe("awaiting_acceptance");
     expect((await h.cua.execution(h.taskId))?.outcome).toBe("completed");
     const events = (await h.tasks.detail(h.taskId)).events.map((event) => event.type);
     expect(events).toEqual(expect.arrayContaining(["worker.completion_verified"]));
+
+    // Acceptance still required: only acceptTask completes and settles the task.
+    const accepted = await h.tasks.acceptTask(h.taskId);
+    expect(accepted.status).toBe("completed");
   });
 
   it("stores an optional handoff attached to vm_task_complete completion", async () => {
@@ -838,8 +850,12 @@ describe("CuaExecutionService", () => {
         next: "回传文件",
       },
     } as CuaCompleteRequest & { handoff: unknown });
-    expect(completed.completed).toBe(true);
-    expect((await h.tasks.get(h.taskId))?.status).toBe("completed");
+    expect(completed).toMatchObject({
+      completed: false,
+      awaitingAcceptance: true,
+      taskStatus: "awaiting_acceptance",
+    });
+    expect((await h.tasks.get(h.taskId))?.status).toBe("awaiting_acceptance");
     const saved = await handoffs.latest(h.taskId);
     expect(saved?.workerId).toBe(h.workerId);
     expect(saved?.content).toEqual({
@@ -923,8 +939,12 @@ describe("CuaExecutionService", () => {
       evidence: [{ type: "process", name: "worker" }],
       handoff: { done: "完成了" },
     } as CuaCompleteRequest & { handoff: unknown });
-    expect(completed.completed).toBe(true);
-    expect((await h.tasks.get(h.taskId))?.status).toBe("completed");
+    expect(completed).toMatchObject({
+      completed: false,
+      awaitingAcceptance: true,
+      taskStatus: "awaiting_acceptance",
+    });
+    expect((await h.tasks.get(h.taskId))?.status).toBe("awaiting_acceptance");
   });
 
   it("stages declared artifacts and places them atomically before completing", async () => {
@@ -973,7 +993,7 @@ describe("CuaExecutionService", () => {
       );
       expect(discard).not.toHaveBeenCalled();
       const detail = await h.tasks.detail(h.taskId);
-      expect(detail.task.status).toBe("completed");
+      expect(detail.task.status).toBe("awaiting_acceptance");
       expect(detail.artifacts).toHaveLength(1);
       expect(detail.artifacts[0]).toMatchObject({
         name: "report.txt",
@@ -1006,7 +1026,7 @@ describe("CuaExecutionService", () => {
     });
     try {
       const commit = vi
-        .spyOn(h.tasks, "complete")
+        .spyOn(h.tasks, "submitForAcceptance")
         .mockRejectedValueOnce(new PersistenceError("conflict", "任务已取消"));
       await expect(
         h.cua.complete(h.token, {
@@ -1063,7 +1083,11 @@ describe("CuaExecutionService", () => {
         },
       ],
     });
-    expect(completed.completed).toBe(true);
+    expect(completed).toMatchObject({
+      completed: false,
+      awaitingAcceptance: true,
+      taskStatus: "awaiting_acceptance",
+    });
     expect(h.guest.verifyCalls[0]?.checks[0]).toMatchObject({
       type: "file",
       path: "C:\\Users\\aib\\AgentInBox\\workspace\\report.txt",

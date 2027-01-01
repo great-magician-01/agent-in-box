@@ -229,6 +229,7 @@ export type WorkerEngineEvent = (
   | { type: "session_ended"; reason: "completed" | "cancelled" | "failed" }
   | { type: "completion_requested"; request: WorkerCompletionRequest }
   | { type: "decision_requested"; request: WorkerDecisionRequest }
+  | { type: "offline_budget_exhausted"; budgetMs: number }
 ) & {
   /** Task events always carry their immutable execution identity. */
   turn?: WorkerTurnContext;
@@ -306,7 +307,16 @@ export {
   type WorkerRpcMetrics,
   type WorkerSessionView,
 } from "./worker-rpc-client";
-export { WorkerRpcServer, type WorkerRpcServerOptions } from "./worker-rpc-server";
+export {
+  WorkerRpcServer,
+  describeOfflinePermissionCategory,
+  evaluateOfflineToolPermission,
+  normalizeOfflineToolName,
+  type OfflinePermissionCategory,
+  type OfflineToolPermissionDecision,
+  type OfflineToolPermissionInput,
+  type WorkerRpcServerOptions,
+} from "./worker-rpc-server";
 export {
   startModelProxy,
   validateModelProxyConfig,

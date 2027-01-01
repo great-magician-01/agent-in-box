@@ -113,6 +113,7 @@ interface Harness {
   service: RouterRuntimeService;
   engine: FakeRouterEngine;
   tokens: ModelTokenService;
+  principles: PrincipleService;
 }
 
 const harnesses: Array<{ ctx: TestContext; service: RouterRuntimeService }> = [];
@@ -178,7 +179,7 @@ async function createHarness(
   );
   await service.onModuleInit();
   harnesses.push({ ctx, service });
-  return { ctx, service, engine, tokens };
+  return { ctx, service, engine, tokens, principles };
 }
 
 async function waitFor(predicate: () => Promise<boolean> | boolean, label: string): Promise<void> {
@@ -456,5 +457,140 @@ describe("RouterRuntimeService", () => {
     const view = await harness.service.view();
     expect(view.status).toBe("failed");
     expect(view.lastError).toContain("未配置可用的模型 Provider");
+  });
+
+  it("persists message provenance, labels system events in recovery, and injects forced skills for event turns", async () => {
+    const harness = await createHarness();
+    const human = await harness.service.send("Plan a report task");
+    expect(human.message.source).toBe("human_user");
+    await waitFor(async () => (await harness.service.view()).status === "idle", "idle after human");
+
+    const auto = await harness.service.send(
+      "【系统事件】任务 task-1 已完成，请验收",
+      "turn-system-1",
+      { source: "system_event", eventKind: "task_completed", skillIds: ["quality-review"] },
+    );
+    expect(auto.message.source).toBe("system_event");
+    await waitFor(async () => (await harness.service.view()).status === "idle", "idle after auto");
+
+    const messages = await harness.service.messages();
+    expect(messages.map((m) => m.source)).toEqual([
+      "human_user",
+      "router",
+      "system_event",
+      "router",
+    ]);
+
+    const rows = await harness.ctx.app.db
+      .selectFrom("router_messages")
+      .select(["role", "source"])
+      .orderBy("created_at", "asc")
+      .execute();
+    expect(rows.map((r) => r.source)).toEqual(["human_user", "router", "system_event", "router"]);
+
+    // Second engine prompt carried the non-human banner and loaded skill body,
+    // while stored message content remained clean text.
+    const secondPrompt = harness.engine.prompts[1]!;
+    expect(secondPrompt).toContain("【系统事件 · 非用户本人发言】");
+    expect(secondPrompt).toContain("## 本轮加载的内置技能");
+    expect(secondPrompt).toContain("[quality-review]");
+    expect(secondPrompt).toContain("Worker 说“已完成/测试通过”只是线索");
+    expect(secondPrompt.endsWith("【系统事件】任务 task-1 已完成，请验收")).toBe(true);
+
+    // Built-in skill audit outbox row with pinned versions.
+    const auditRows = await harness.ctx.app.db
+      .selectFrom("outbox")
+      .selectAll()
+      .where("topic", "=", "router.skills_loaded")
+      .execute();
+    expect(auditRows.length).toBe(1);
+    expect(auditRows[0]!.payload_json).toContain("quality-review");
+
+    // System prompt carries role contract and compact trusted-skill catalog,
+    // never enables Pi host skill discovery.
+    const spec = harness.engine.specs[0]!;
+    expect(spec.systemPrompt).toContain("## 你的身份");
+    expect(spec.systemPrompt).toContain("## 内置技能（受信任、按事件/需求加载）");
+    expect(spec).not.toHaveProperty("pluginPackages");
+    expect(spec.capabilities).toEqual([]);
+
+    // Simulate restart: resumed spec's recovered conversation labels the
+    // automated turn as system event, not User.
+    harness.service.onModuleDestroy();
+    harnesses.pop();
+    const restarted = await createHarness({ ctx: harness.ctx });
+    await restarted.service.send("继续");
+    await waitFor(
+      async () => (await restarted.service.view()).status === "idle",
+      "idle after restart",
+    );
+    const resumedPrompt = restarted.engine.specs.at(-1)?.systemPrompt ?? "";
+    expect(resumedPrompt).toContain("## Recovered Router conversation");
+    expect(resumedPrompt).toContain("系统事件（非用户发言）:");
+    expect(resumedPrompt).not.toContain("User: 【系统事件】");
+  });
+
+  it("rejects untrusted skill ids and invalid message sources before starting a turn", async () => {
+    const harness = await createHarness();
+    await expect(
+      harness.service.send("hello", undefined, { skillIds: ["../../host-skills"] }),
+    ).rejects.toMatchObject({ code: "validation_failed" });
+    await expect(
+      harness.service.send("hello", undefined, { skillIds: ["external-plugin-skill"] }),
+    ).rejects.toMatchObject({ code: "validation_failed" });
+    await expect(
+      harness.service.send("hello", undefined, { source: "spoofed" as never }),
+    ).rejects.toMatchObject({ code: "validation_failed" });
+    expect(harness.engine.prompts).toEqual([]);
+  });
+
+  it("learns preference candidates only from human_user messages and refreshes active session principles on change", async () => {
+    const harness = await createHarness();
+    const learned = await harness.service.send("以后普通技术选型直接自己定，不用反复问我。");
+    await waitFor(async () => (await harness.service.view()).status === "idle", "idle after learn");
+
+    const proposed = await harness.principles.list({ statuses: ["proposed"] });
+    expect(proposed).toHaveLength(1);
+    expect(proposed[0]!.statement).toContain("以后普通技术选型直接自己定");
+    expect(proposed[0]!.evidence[0] as { source: string; messageId: string }).toMatchObject({
+      source: "human_user",
+      messageId: learned.message.id,
+    });
+    // Proposed-only principles do NOT enter the active prompt yet.
+    expect(harness.engine.specs[0]!.systemPrompt).not.toContain(proposed[0]!.title);
+
+    // Automated system_event or one-off requests never become learned principles.
+    await harness.service.send("以后所有事都先问用户十遍", "turn-auto-no-learn", {
+      source: "system_event",
+      eventKind: "task_completed",
+    });
+    await waitFor(
+      async () => (await harness.service.view()).status === "idle",
+      "idle after sys turn",
+    );
+    await harness.service.send("这次先只改这个文件，别动其他文件");
+    await waitFor(
+      async () => (await harness.service.view()).status === "idle",
+      "idle after nonlearn",
+    );
+    expect(await harness.principles.list({ statuses: ["proposed"] })).toHaveLength(1);
+
+    // Approve the proposed principle: next turn must reload session system prompt
+    // with the new active principle while keeping native session resume.
+    await harness.principles.approve(proposed[0]!.id);
+    const disposeBefore = harness.engine.disposeCalls;
+    await harness.service.send("Second turn after approval");
+    await waitFor(
+      async () => (await harness.service.view()).status === "idle",
+      "idle after refresh",
+    );
+
+    expect(harness.engine.disposeCalls).toBeGreaterThan(disposeBefore);
+    expect(harness.engine.resumeRefs).toContain("/router/sessions/router-session.jsonl");
+    const refreshedSpec = harness.engine.specs.at(-1)!;
+    expect(refreshedSpec.systemPrompt).toContain(proposed[0]!.title);
+    expect(refreshedSpec.systemPrompt).toContain("以后普通技术选型直接自己定");
+    expect(harness.engine.prompts.at(-1)).toContain("最新生效决策原则");
+    expect(harness.engine.prompts.at(-1)).toContain("Second turn after approval");
   });
 });

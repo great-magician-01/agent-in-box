@@ -118,19 +118,26 @@ export async function complete(
   deps: CuaExecutionDeps,
   token: CuaTokenContext,
   input: CuaCompleteRequest,
-): Promise<CuaCompleteResult> {
+): Promise<
+  CuaCompleteResult & {
+    awaitingAcceptance: boolean;
+    taskStatus: "awaiting_acceptance" | "completed";
+  }
+> {
   const requestId = validateActionId(input?.requestId);
   if (requestId && token.taskId) {
     const existing = await deps.tasks.get(token.taskId);
     const result = existing?.result as { requestId?: unknown; evidence?: unknown } | null;
     if (
-      existing?.status === "completed" &&
+      (existing?.status === "awaiting_acceptance" || existing?.status === "completed") &&
       result?.requestId === requestId &&
       Array.isArray(result.evidence)
     ) {
       return {
         taskId: existing.id,
-        completed: true,
+        completed: existing.status === "completed",
+        awaitingAcceptance: existing.status === "awaiting_acceptance",
+        taskStatus: existing.status,
         evidence: result.evidence as CuaEvidenceResult[],
       };
     }
@@ -348,17 +355,23 @@ export async function complete(
       for (const staged of stagedArtifacts) {
         artifacts.push(await staged.finalize());
       }
-      await deps.tasks.complete(
+      await deps.tasks.submitForAcceptance(
         current.task.id,
         {
           summary: input.summary,
           artifacts,
           result: {
+            offline: false,
+            verified: true,
+            verifiedAt: nowIso(),
+            detail: null,
             evidence,
+            artifacts: input.artifacts ?? [],
+            artifactsPulled: true,
+            artifactError: null,
             workerId: current.workerId,
             executionAttempt: current.executionAttempt,
             ...(requestId ? { requestId } : {}),
-            verifiedAt: nowIso(),
           },
         },
         { workerId: current.workerId, executionAttempt: current.executionAttempt },
@@ -370,9 +383,18 @@ export async function complete(
       await deps.tasks.recordWorkerEvent(binding.task.id, "worker.completion_verified", {
         workerId: binding.workerId,
         evidence,
+        awaitingAcceptance: true,
       });
+      // Execution segment produced verified evidence and ends here; task
+      // completion still requires an explicit acceptance review.
       await guards.finishExecution(deps, current.task.id, "completed", current.executionAttempt);
-      return { taskId: binding.task.id, completed: true, evidence };
+      return {
+        taskId: binding.task.id,
+        completed: false,
+        awaitingAcceptance: true,
+        taskStatus: "awaiting_acceptance",
+        evidence,
+      };
     } catch (error) {
       if (!committed) await discardStagedArtifacts(stagedArtifacts);
       throw error;

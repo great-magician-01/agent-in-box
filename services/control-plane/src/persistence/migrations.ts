@@ -22,6 +22,7 @@ import { migrations035 } from "./migrations/agent-routing-decisions";
 import { migrations036 } from "./migrations/agent-credential-refs";
 import { migrations037 } from "./migrations/vm-edition";
 import { migrations038 } from "./migrations/agent-profile-memory";
+import { routerMessageSourceMigrations } from "./migrations/router-message-source";
 import type { MigrationDefinition } from "./migrations/shared";
 
 export type { MigrationDefinition } from "./migrations/shared";
@@ -49,6 +50,7 @@ export const MIGRATION_DEFINITIONS: Record<string, MigrationDefinition> = {
   ...migrations036,
   ...migrations037,
   ...migrations038,
+  ...routerMessageSourceMigrations,
 };
 
 const migrations = MIGRATION_DEFINITIONS;

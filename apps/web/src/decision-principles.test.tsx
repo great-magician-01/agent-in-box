@@ -301,4 +301,50 @@ describe("DecisionPrinciples", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "删除原则" }));
     await waitFor(() => expect(mocks.deleteRouterPrinciple).toHaveBeenCalledWith("p-user"));
   });
+
+  it("explains default task responsibility for autonomy and supports manual principle refresh", async () => {
+    render(<DecisionPrinciples />);
+    await screen.findByText("高风险操作先确认");
+
+    expect(screen.getByText(/基本职责（默认开启）/)).toBeTruthy();
+    expect(screen.getByText(/默认关闭（未授权不做开放式探索）/)).toBeTruthy();
+    expect(
+      (
+        await screen.findByRole("switch", { name: "允许 Router 主动自治与额外后台行为" })
+      ).getAttribute("aria-checked"),
+    ).toBe("false");
+
+    const callsBefore = mocks.routerPrinciples.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: "刷新原则" }));
+    await waitFor(() =>
+      expect(mocks.routerPrinciples.mock.calls.length).toBeGreaterThan(callsBefore),
+    );
+  });
+
+  it("shows learned-from-human evidence on proposed principles", async () => {
+    mocks.routerPrinciples.mockResolvedValue([
+      proposedPrinciple(),
+      principle({
+        id: "p-learned",
+        title: "验收标准：不能只看编译通过",
+        statement: "以后验收必须核对端到端证据",
+        source: "router",
+        status: "proposed",
+        rationale: "从本人对话中的明确表达识别为验收标准候选，待本人批准后生效。",
+        evidence: [
+          {
+            source: "human_user",
+            messageId: "m-1",
+            excerpt: "以后验收不能只看编译通过，要核对端到端证据",
+          },
+        ],
+      }),
+    ]);
+    render(<DecisionPrinciples />);
+    await screen.findByText("以后验收必须核对端到端证据");
+
+    const card = cardFor("以后验收必须核对端到端证据");
+    expect(within(card).getByText("偏好学习：本人对话")).toBeTruthy();
+    expect(within(card).getByText(/以后验收不能只看编译通过，要核对端到端证据/)).toBeTruthy();
+  });
 });

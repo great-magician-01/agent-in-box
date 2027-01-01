@@ -1115,20 +1115,29 @@ export class WorkspaceExecutionService {
       requestId?: unknown;
       handoff?: unknown;
     },
-  ): Promise<{ ok: true; taskId: string; completed: true; evidence: CuaEvidenceResult[] }> {
+  ): Promise<{
+    ok: true;
+    taskId: string;
+    completed: boolean;
+    awaitingAcceptance: boolean;
+    taskStatus: "awaiting_acceptance" | "completed";
+    evidence: CuaEvidenceResult[];
+  }> {
     const requestId = validateActionId(input?.requestId);
     if (requestId && token.taskId) {
       const existing = await this.deps.tasks.get(token.taskId).catch(() => null);
       const result = existing?.result as { requestId?: unknown; evidence?: unknown } | null;
       if (
-        existing?.status === "completed" &&
+        (existing?.status === "awaiting_acceptance" || existing?.status === "completed") &&
         result?.requestId === requestId &&
         Array.isArray(result.evidence)
       ) {
         return {
           ok: true,
           taskId: existing.id,
-          completed: true,
+          completed: existing.status === "completed",
+          awaitingAcceptance: existing.status === "awaiting_acceptance",
+          taskStatus: existing.status,
           evidence: result.evidence as CuaEvidenceResult[],
         };
       }
@@ -1199,6 +1208,7 @@ export class WorkspaceExecutionService {
       }
 
       const stagedArtifacts: StagedTaskArtifact[] = [];
+      const declaredArtifacts: CuaArtifactInput[] = [];
       let committed = false;
       try {
         for (const raw of (input.artifacts as unknown[] | undefined) ?? []) {
@@ -1216,16 +1226,18 @@ export class WorkspaceExecutionService {
           if (!p) throw new PersistenceError("validation_failed", "artifact 缺少有效 path");
           const sha = typeof a.sha256 === "string" ? a.sha256.toLowerCase() : "";
           const size = typeof a.sizeBytes === "number" ? a.sizeBytes : -1;
+          const artifactInput: CuaArtifactInput = {
+            path: p,
+            sha256: sha,
+            sizeBytes: size,
+            ...(typeof a.name === "string" ? { name: a.name } : {}),
+            ...(typeof a.mediaType === "string" ? { mediaType: a.mediaType } : {}),
+          };
+          declaredArtifacts.push(artifactInput);
           stagedArtifacts.push(
             await this.taskFiles.stageArtifact(
               ctx.binding.task.id,
-              {
-                path: p,
-                sha256: sha,
-                sizeBytes: size,
-                ...(typeof a.name === "string" ? { name: a.name } : {}),
-                ...(typeof a.mediaType === "string" ? { mediaType: a.mediaType } : {}),
-              },
+              artifactInput,
               policy.fileExchange.maxBytes,
             ),
           );
@@ -1233,17 +1245,23 @@ export class WorkspaceExecutionService {
 
         const current = await this.workspaceContext(token, ["running"]);
         for (const staged of stagedArtifacts) artifacts.push(await staged.finalize());
-        await this.deps.tasks.complete(
+        await this.deps.tasks.submitForAcceptance(
           current.binding.task.id,
           {
             summary,
             artifacts,
             result: {
+              offline: false,
+              verified: true,
+              verifiedAt: nowIso(),
+              detail: null,
               evidence: evidenceResults,
+              artifacts: declaredArtifacts,
+              artifactsPulled: true,
+              artifactError: null,
               workerId: current.binding.workerId,
               executionAttempt: current.binding.executionAttempt,
               ...(requestId ? { requestId } : {}),
-              verifiedAt: nowIso(),
               target: "ssh",
             },
           },
@@ -1258,7 +1276,7 @@ export class WorkspaceExecutionService {
             await this.handoffs.upsert(current.binding.task.id, current.binding.workerId, handoff);
           } catch (error) {
             this.logger.warn(
-              `Task ${current.binding.task.id} completed but storing the handoff failed: ${
+              `Task ${current.binding.task.id} submitted for acceptance but storing the handoff failed: ${
                 error instanceof Error ? error.message : String(error)
               }`,
             );
@@ -1271,6 +1289,7 @@ export class WorkspaceExecutionService {
             workerId: current.binding.workerId,
             evidence: evidenceResults,
             target: "ssh",
+            awaitingAcceptance: true,
           },
         );
         await this.cua.finishExecution(
@@ -1281,7 +1300,9 @@ export class WorkspaceExecutionService {
         return {
           ok: true,
           taskId: current.binding.task.id,
-          completed: true,
+          completed: false,
+          awaitingAcceptance: true,
+          taskStatus: "awaiting_acceptance",
           evidence: evidenceResults,
         };
       } catch (error) {

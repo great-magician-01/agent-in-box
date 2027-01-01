@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.8.0](https://github.com/great-magician-01/agent-in-box/compare/v0.7.0...v0.8.0) (2027-01-01)
+
+
+### Features
+
+* **models:** discover provider model lists and allow HTTP base URLs ([0e31933](https://github.com/great-magician-01/agent-in-box/commit/0e319338d62c4ea37d711b23109d9dd4c6b7b572))
+* **models:** discover provider model lists and allow HTTP base URLs ([40547d4](https://github.com/great-magician-01/agent-in-box/commit/40547d4e5c66ce8d78052f3a47719e3c6d664bc0))
+* **router:** orchestrate execution, review results and reconcile offline work ([46378ef](https://github.com/great-magician-01/agent-in-box/commit/46378efa3ef35bc5e92920b1ace41cd8afdb5c7c))
+* **router:** 加强任务编排、证据验收和离线决策恢复 ([2030719](https://github.com/great-magician-01/agent-in-box/commit/2030719b363135ea7778867051e89a6e61fbb12d))
+
+
+### Bug Fixes
+
+* **desktop:** drop the default menu from the cold start waiting window ([b36e4f2](https://github.com/great-magician-01/agent-in-box/commit/b36e4f2fc1846b32a0734b6f812a5a99ec90ce8b))
+* **desktop:** stop killing the control plane during slow cold starts ([f5c495d](https://github.com/great-magician-01/agent-in-box/commit/f5c495d15f2e06e56ab76af024813988682b41b2))
+* **desktop:** stop killing the control plane during slow cold starts ([aec81b7](https://github.com/great-magician-01/agent-in-box/commit/aec81b796fb5d1712d5fd13f3c26da391ca6071b))
+* **execution:** streamline VM and SSH setup and prepare workers for user tasks ([b7523a5](https://github.com/great-magician-01/agent-in-box/commit/b7523a5d539003a5bf4a23599bbafe84e37efa12))
+* **execution:** 简化本机虚拟机与 SSH 准备并自动启动任务 Worker ([87f8368](https://github.com/great-magician-01/agent-in-box/commit/87f836890ed712f52157f330cceb808cbef7552b))
+* **models:** simplify first-run setup and validate model drafts before saving ([d307866](https://github.com/great-magician-01/agent-in-box/commit/d30786646c67f2f2eaa560ff39903da71f5f7b3a))
+* **models:** 简化首次模型配置，支持验证后保存和跳过设置 ([fcb91cc](https://github.com/great-magician-01/agent-in-box/commit/fcb91ccd4e29c50752937f7b6e551786bda85798))
+* **router:** handle Pi spawn failures and isolate task follow-up smoke tests ([515acff](https://github.com/great-magician-01/agent-in-box/commit/515acff0b3844b229a02ba9640aabfb570cd90d9))
+* **smoke:** read nested Worker status when awaiting SSH task completion ([88b74f3](https://github.com/great-magician-01/agent-in-box/commit/88b74f3f57a779549158a7ad9082a87cbe4d4d1f))
+* **workers:** leave VM scheduling to the resource manager to avoid reconciliation races ([23fef57](https://github.com/great-magician-01/agent-in-box/commit/23fef57af7454cf7c40f4c7c0954c28b4849450a))
+
 ## [0.7.0](https://github.com/great-magician-01/agent-in-box/compare/v0.6.0...v0.7.0) (2027-01-01)
 
 

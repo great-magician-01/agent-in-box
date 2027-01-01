@@ -22,7 +22,6 @@ import { TaskService } from "../persistence/services/task-service";
 import { SettingsService } from "../settings/settings.service";
 import { PeriodicTask } from "../runtime/periodic-task";
 import { AgentProfileService } from "../agents/agent-profile.service";
-import { ResourceManagerService } from "../resources/resource-manager.service";
 import { errorMessage } from "./worker-runtime/shared";
 import { WorkerRuntimeService } from "./worker-runtime.service";
 
@@ -64,7 +63,6 @@ export const PROVISIONING_EVENTS = {
 const PRE_QUEUE_STATUSES = ["created", "waiting_vm", "waiting_resources", "queued"] as const;
 const PREPARING_TIMEOUT_DEFAULT_MS = 5 * 60_000;
 const SWEEP_INTERVAL_DEFAULT_MS = 4_000;
-const RECONCILE_TRIGGER_THROTTLE_MS = 15_000;
 const MAX_SUMMARY_ERROR_LENGTH = 140;
 const MAX_MESSAGE_ERROR_LENGTH = 600;
 const STALE_STARTING_MS = 120_000;
@@ -92,7 +90,9 @@ function isBrokeredProfile(profile: AgentProfileRecord): boolean {
  * Only the task-board/user HTTP routes invoke this service; Router, rule and
  * Worker prompt paths continue to manage their own Workers. It never starts a
  * stopped VM itself (manual auto-start policy is honoured by leaving tasks in
- * `waiting_vm`), never creates unbrokered direct/offline sessions on its own,
+ * `waiting_vm`), leaves VM auto-start scheduling to ResourceManager's own
+ * reconcile loop (never calls reconcile() itself, avoiding transition-result
+ * races), never creates unbrokered direct/offline sessions on its own,
  * deduplicates concurrent attempts, and persists progress/failure in task events
  * and `latest_summary` so the board can display progress and offer retry.
  */
@@ -108,14 +108,12 @@ export class WorkerTaskProvisioningService implements OnModuleInit, OnModuleDest
   private readonly options: WorkerProvisioningOptions;
   private stopped = false;
   private sweeping = false;
-  private lastReconcileTriggerAt = 0;
 
   constructor(
     @Inject(KYSELY) private readonly db: Kysely<DatabaseSchema>,
     @Inject(WorkerRuntimeService) private readonly workers: WorkerRuntimeService,
     @Inject(TaskService) private readonly tasks: TaskService,
     @Inject(SettingsService) private readonly settings: SettingsService,
-    @Optional() @Inject(ResourceManagerService) private readonly resources?: ResourceManagerService,
     @Optional() @Inject(AgentProfileService) private readonly profiles?: AgentProfileService,
     @Optional()
     @Inject(WORKER_PROVISIONING_OPTIONS)
@@ -462,7 +460,6 @@ export class WorkerTaskProvisioningService implements OnModuleInit, OnModuleDest
         });
       }
       if (policy.autoStartPolicy === "when_needed") {
-        this.triggerResourceReconcile();
         return this.publish({
           ...base,
           stage: "等待 SSH 目标连接",
@@ -490,7 +487,6 @@ export class WorkerTaskProvisioningService implements OnModuleInit, OnModuleDest
       });
     }
 
-    this.triggerResourceReconcile();
     return this.publish({
       ...base,
       stage: "等待虚拟机自动启动",
@@ -998,16 +994,6 @@ export class WorkerTaskProvisioningService implements OnModuleInit, OnModuleDest
       });
 
     return snapshot;
-  }
-
-  private triggerResourceReconcile(): void {
-    if (!this.resources) return;
-    const now = Date.now();
-    if (now - this.lastReconcileTriggerAt < RECONCILE_TRIGGER_THROTTLE_MS) return;
-    this.lastReconcileTriggerAt = now;
-    void this.resources.reconcile().catch((error: unknown) => {
-      this.logger.warn(`触发资源按需调度失败：${shortError(error)}`);
-    });
   }
 
   private withTargetQueue<T>(key: string, operation: () => Promise<T>): Promise<T> {

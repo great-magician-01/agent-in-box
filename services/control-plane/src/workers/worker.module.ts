@@ -13,7 +13,6 @@ import { WorkerRuntimeService } from "./worker-runtime.service";
 import { SshCoreModule } from "../ssh/ssh-core.module";
 import { AgentProfileModule } from "../agents/agent-profile.module";
 import { GovernanceModule } from "../governance/governance.module";
-import { ResourceModule } from "../resources/resources.module";
 import { WorkerTaskProvisioningService } from "./worker-provisioning.service";
 
 @Module({
@@ -28,7 +27,6 @@ import { WorkerTaskProvisioningService } from "./worker-provisioning.service";
     SshCoreModule,
     AgentProfileModule,
     GovernanceModule,
-    ResourceModule,
   ],
   controllers: [WorkerController, WorkerRegistryController],
   providers: [WorkerRuntimeService, WorkerRegistryService, WorkerTaskProvisioningService],

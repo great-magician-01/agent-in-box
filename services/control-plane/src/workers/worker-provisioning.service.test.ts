@@ -12,9 +12,14 @@ import { TaskRepository } from "../persistence/repositories/task-repository";
 import { WorkerRepository } from "../persistence/repositories/worker-repository";
 import { TaskService } from "../persistence/services/task-service";
 import type { SettingsService } from "../settings/settings.service";
-import type { ResourceManagerService } from "../resources/resource-manager.service";
 import type { AgentProfileService } from "../agents/agent-profile.service";
 import { PersistenceError } from "../persistence/errors";
+import { ResourceManagerService } from "../resources/resource-manager.service";
+import type { SupervisorClient } from "../vms/supervisor.client";
+import type { LeaseService } from "../persistence/services/lease-service";
+import { TaskController } from "../tasks/task.controller";
+import type { ResourceManagerService as ResourceManagerType } from "../resources/resource-manager.service";
+import type { TaskFileService } from "../tasks/task-file.service";
 import { createTestContext, type TestContext } from "../persistence/testing/fixtures";
 import { PROVISIONING_EVENTS, WorkerTaskProvisioningService } from "./worker-provisioning.service";
 import type { WorkerRuntimeService } from "./worker-runtime.service";
@@ -70,10 +75,10 @@ interface Harness {
     requestTick: ReturnType<typeof vi.fn>;
   };
   profilesMock: { get: ReturnType<typeof vi.fn>; list: ReturnType<typeof vi.fn> };
-  resourcesMock: { reconcile: ReturnType<typeof vi.fn> };
   settingsMock: { resourcePolicy: ReturnType<typeof vi.fn> };
   connected: Set<string>;
   setPolicy(policy: "manual" | "when_needed"): void;
+  setBudgetGb(budgetGb: number): void;
 }
 
 const contexts: TestContext[] = [];
@@ -99,6 +104,7 @@ async function createHarness(
   contexts.push(ctx);
   const db = ctx.app.db;
   let policy = options.autoStartPolicy ?? "manual";
+  let budgetGb = 8;
   if (options.targetKind === "ssh") {
     await db
       .updateTable("vm_instances")
@@ -190,15 +196,12 @@ async function createHarness(
 
   const settingsMock = {
     resourcePolicy: vi.fn(async () => ({
-      hostReserveBytes: 1024 * 1024 * 1024,
-      softMemoryBudgetBytes: 8 * 1024 * 1024 * 1024,
+      hostReserveBytes: 512 * 1024 ** 2,
+      softMemoryBudgetBytes: budgetGb * 1024 ** 3,
       autoStartPolicy: policy,
       idleSuspendEnabled: false,
-      idleSuspendTimeoutMs: 60_000,
+      idleSuspendTimeoutMs: 60 * 60_000,
     })),
-  };
-  const resourcesMock = {
-    reconcile: vi.fn(async () => ({ report: {}, startedVmIds: [] })),
   };
   const defaultProfile = makeProfile("pi-default");
   const profilesMock = options.profiles
@@ -210,7 +213,6 @@ async function createHarness(
     workersMock as unknown as WorkerRuntimeService,
     tasks,
     settingsMock as unknown as SettingsService,
-    resourcesMock as unknown as ResourceManagerService,
     profilesMock as unknown as AgentProfileService,
     { totalMemoryBytes: 16 * 1024 * 1024 * 1024 },
   );
@@ -224,11 +226,13 @@ async function createHarness(
     service,
     workersMock,
     profilesMock,
-    resourcesMock,
     settingsMock,
     connected,
     setPolicy(next) {
       policy = next;
+    },
+    setBudgetGb(next) {
+      budgetGb = next;
     },
   };
 }
@@ -351,7 +355,6 @@ describe("WorkerTaskProvisioningService", () => {
     expect(first.reason).toBe("manual_vm_start");
     expect(first.retryable).toBe(true);
     expect(h.workersMock.create).not.toHaveBeenCalled();
-    expect(h.resourcesMock.reconcile).not.toHaveBeenCalled();
 
     // Background sweep keeps waiting without failing the task or retrying RPCs.
     await h.service.sweep();
@@ -371,7 +374,7 @@ describe("WorkerTaskProvisioningService", () => {
     expect(after?.status).not.toBe("waiting_vm");
   });
 
-  it("triggers resource reconcile when autoStartPolicy is when_needed and VM is stopped", async () => {
+  it("leaves when_needed VM auto-start scheduling to ResourceManager and prepares Worker once VM runs", async () => {
     const h = await createHarness({ powerState: "stopped", autoStartPolicy: "when_needed" });
     const created = await h.tasks.create({
       projectId: h.ctx.projectId,
@@ -382,8 +385,104 @@ describe("WorkerTaskProvisioningService", () => {
     const result = await h.service.ensure(created.task.id, { manual: true });
     expect(result.state).toBe("waiting_vm");
     expect(result.reason).toBe("auto_vm_start");
-    expect(h.resourcesMock.reconcile).toHaveBeenCalledTimes(1);
     expect(h.workersMock.create).not.toHaveBeenCalled();
+    // Task stays waiting_vm until ResourceManager's own reconcile transitions it.
+    expect((await h.tasks.get(created.task.id))?.status).toBe("waiting_vm");
+
+    // ResourceManager starts the VM and reconciles queue status.
+    await h.db
+      .updateTable("vm_instances")
+      .set({ power_state: "running" })
+      .where("id", "=", h.ctx.vmId)
+      .execute();
+    await h.tasks.reconcileVm(h.ctx.vmId);
+    await h.service.sweep();
+    expect(h.workersMock.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not race explicit resources.reconcile transition results (phase 9 smoke regression, simulated)", async () => {
+    const h = await createHarness({ powerState: "stopped", autoStartPolicy: "when_needed" });
+    const gib = 1024 ** 3;
+    await h.db
+      .updateTable("vm_instances")
+      .set({ memory_bytes: 4 * gib })
+      .where("id", "=", h.ctx.vmId)
+      .execute();
+    h.setBudgetGb(2);
+    const startCalls: string[] = [];
+    const supervisor = {
+      start: vi.fn(async (vmId: string) => {
+        startCalls.push(vmId);
+        return { powerState: "running" };
+      }),
+      resume: vi.fn(async (vmId: string) => {
+        startCalls.push(vmId);
+        return { powerState: "running" };
+      }),
+    };
+    const resources = new ResourceManagerService(
+      h.db,
+      h.settingsMock as unknown as SettingsService,
+      supervisor as unknown as SupervisorClient,
+      h.tasks,
+      new OutboxRepository(h.db),
+      {} as unknown as LeaseService,
+      {
+        autoTick: false,
+        totalMemoryBytes: () => 16 * gib,
+        freeMemoryBytes: () => 12 * gib,
+      },
+    );
+    // Fake supervisor has no Guest Worker RPC port, like phase 9 smoke.
+    h.workersMock.create.mockRejectedValue(
+      new PersistenceError("unavailable", "该 VM 没有分配 Guest Worker RPC 回环端口"),
+    );
+    const controller = new TaskController(
+      h.tasks,
+      resources as unknown as ResourceManagerType,
+      {} as TaskFileService,
+      h.service,
+    );
+    try {
+      const created = await controller.create(
+        { projectId: h.ctx.projectId, vmId: h.ctx.vmId, objective: "Phase 9 auto start task" },
+        "phase9:auto-start",
+      );
+      // Drain the background Worker preparation triggered by task creation.
+      await h.service.ensure(created.task.id, { manual: true });
+      // Provisioning must not have run resources.reconcile or changed queue status.
+      expect((await h.tasks.get(created.task.id))?.status).toBe("waiting_vm");
+      expect(startCalls).toEqual([]);
+
+      const blocked = await resources.reconcile();
+      expect(blocked.waitingTaskIds).toContain(created.task.id);
+      expect((await h.tasks.get(created.task.id))?.status).toBe("waiting_resources");
+      expect(blocked.report.blockedAutoStarts.some((item) => item.vmId === h.ctx.vmId)).toBe(true);
+      expect(startCalls).toEqual([]);
+
+      h.setBudgetGb(6);
+      const started = await resources.reconcile();
+      expect(started.startedVmIds).toContain(h.ctx.vmId);
+      expect(startCalls).toContain(h.ctx.vmId);
+      expect((await h.tasks.get(created.task.id))?.status).toBe("queued");
+
+      // Task on a running VM also stays queued with no active Worker rows when
+      // Worker RPC port is absent (phase 9 sharing check).
+      const shared = await controller.create(
+        { projectId: h.ctx.projectId, vmId: h.ctx.vmId, objective: "Phase 9 shared queue task" },
+        "phase9:shared",
+      );
+      await h.service.ensure(shared.task.id, { manual: true });
+      expect((await h.tasks.get(shared.task.id))?.status).toBe("queued");
+      const activeWorkers = await h.db
+        .selectFrom("workers")
+        .select((eb) => eb.fn.count<number>("id").as("count"))
+        .where("status", "not in", ["archived", "failed"])
+        .executeTakeFirstOrThrow();
+      expect(Number(activeWorkers.count)).toBe(0);
+    } finally {
+      resources.onModuleDestroy();
+    }
   });
 
   it("respects explicit SSH disconnect (desired_state=disconnected) instead of auto-connecting", async () => {

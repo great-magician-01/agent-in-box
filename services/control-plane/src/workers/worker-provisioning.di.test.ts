@@ -282,9 +282,6 @@ describe("WorkerTaskProvisioningService AppModule DI startup (compiled JS, isola
       const { WorkerRuntimeService } = nodeRequire(
         path.join(distDir, "workers/worker-runtime.service.js"),
       ) as { WorkerRuntimeService: abstract new (...args: never[]) => unknown };
-      const { ResourceManagerService } = nodeRequire(
-        path.join(distDir, "resources/resource-manager.service.js"),
-      ) as { ResourceManagerService: abstract new (...args: never[]) => unknown };
       const { AgentProfileService } = nodeRequire(
         path.join(distDir, "agents/agent-profile.service.js"),
       ) as { AgentProfileService: abstract new (...args: never[]) => unknown };
@@ -298,8 +295,8 @@ describe("WorkerTaskProvisioningService AppModule DI startup (compiled JS, isola
         WorkerTaskProvisioningService,
       ) as unknown[];
       expect(paramTypes[1]).toBe(WorkerRuntimeService);
-      expect(paramTypes[4]).toBe(ResourceManagerService);
-      expect(paramTypes[5]).toBe(AgentProfileService);
+      expect(paramTypes[4]).toBe(AgentProfileService);
+      expect(paramTypes[5]).toBe(Object);
 
       // Mock external TaskService before Nest injection so no DB is touched.
       const task = { id: "task-di-startup", status: "queued" } as TaskRecord;

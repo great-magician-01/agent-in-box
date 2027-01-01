@@ -81,6 +81,12 @@ export interface ModelConfigurationView {
 export interface ModelConfigurationUpdate {
   worker?: ModelSelection | null;
   router?: ModelSelection | null;
+  /**
+   * Apply the effective Router selection in the same operation and restart or
+   * reset the Router session only when needed. When omitted or false, the live
+   * Router session is never restarted by a configuration update.
+   */
+  applyRouter?: boolean;
 }
 
 /** Stable reasons returned by POST /api/v1/models/validate. */
@@ -144,6 +150,36 @@ export interface DiscoveredModel {
   /** Maximum output tokens when the upstream declares one. */
   maxTokens?: number;
 }
+
+/**
+ * Validates a provider/model editor draft without writing it to the database.
+ * A non-empty typed `secret` wins over the stored credential referenced by
+ * `credentialProviderId` (falling back to `provider.credentialProviderId`).
+ * Secrets are only placed in upstream auth headers and never returned.
+ */
+export interface ModelDraftValidationRequest {
+  provider: ModelProviderUpsert;
+  model: string;
+  secret?: string;
+  credentialProviderId?: string;
+  /** Actually call the model with a probe tool and verify a tool call comes back. */
+  probeTools?: boolean;
+  /** Actually send a tiny image to the model and verify a valid reply comes back. */
+  probeImage?: boolean;
+}
+
+/**
+ * Draft validation result. `ok` and `supportsImage` keep ModelValidationResult
+ * semantics (minimal text request accepted; declared image modality). Optional
+ * probe outcomes are reported separately and are omitted when not requested.
+ */
+export type ModelDraftValidationResult = ModelValidationResult & {
+  toolsVerified?: boolean;
+  imageVerified?: boolean;
+};
+
+export type ValidateModelDraftRequest = ModelDraftValidationRequest;
+export type ValidateModelDraftResult = ModelDraftValidationResult;
 
 export interface ModelDiscoveryRequest {
   baseUrl: string;

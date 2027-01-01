@@ -5,6 +5,8 @@ import type {
   ModelDiscoveryErrorCode,
   ModelDiscoveryRequest,
   ModelDiscoveryResult,
+  ModelDraftValidationRequest,
+  ModelDraftValidationResult,
   ModelValidationCategory,
   ModelValidationError,
   ModelValidationErrorCode,
@@ -21,7 +23,9 @@ import {
   ModelProviderService,
   normalizeApi,
   normalizeBaseUrl,
+  normalizeCredentialCapability,
   normalizeModelCredentialId,
+  normalizeModels,
   type ResolvedModel,
 } from "./model-provider.service";
 import { MODEL_CREDENTIAL_PROVIDER } from "./tokens";
@@ -47,7 +51,32 @@ const DEFAULT_MAX_DISCOVERY_BYTES = 1024 * 1024;
 const MAX_DISCOVERED_MODELS = 1000;
 const VALIDATION_PROMPT = "ping";
 const VALIDATION_MAX_OUTPUT_TOKENS = 16;
+const PROBE_MAX_OUTPUT_TOKENS = 64;
 const ANTHROPIC_VERSION = "2023-06-01";
+const PROBE_TOOL_NAME = "ping_probe";
+// 32x32 solid red PNG generated offline; tiny enough for every vision endpoint.
+const PROBE_IMAGE_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg==";
+const PROBE_IMAGE_DATA_URL = `data:image/png;base64,${PROBE_IMAGE_BASE64}`;
+const INVALID_SUCCESS_MESSAGE =
+  "模型服务返回了空响应、HTML 或无法识别的对话结果，请检查 Base URL、API 类型与模型 ID";
+
+type ProbeKind = "text" | "tools" | "image";
+
+interface UpstreamTarget {
+  baseUrl: string;
+  api: WorkerModelApi;
+  secret: string | null;
+}
+
+type ProbeOutcome =
+  | { ok: true; upstreamStatus: number; latencyMs: number }
+  | {
+      ok: false;
+      error: ModelValidationError;
+      upstreamStatus: number | null;
+      latencyMs: number | null;
+    };
 
 const ERROR_DETAILS: Record<
   ModelValidationErrorCode,
@@ -171,9 +200,10 @@ export class ModelValidationService {
     try {
       resolved = await this.providers.resolve(requestedProviderId, requestedModel, "worker");
     } catch (error) {
-      return this.failure(null, false, configurationError(error), null, null, requested);
+      return this.failure(requested, false, configurationError(error), null, null);
     }
 
+    const ref = { providerId: resolved.provider.id, model: resolved.model.id };
     const supportsImage = declaredImageSupport(resolved.model);
     let secret: string | null = null;
     if (resolved.provider.credentialCapability !== "none") {
@@ -184,27 +214,196 @@ export class ModelValidationService {
           error instanceof PersistenceError && error.code === "unavailable"
             ? "credential_unavailable"
             : "credential_missing";
-        return this.failure(resolved, supportsImage, code, null, null);
+        return this.failure(ref, supportsImage, code, null, null);
       }
     }
 
-    const startedAt = Date.now();
-    try {
-      await assertSafeOutboundUrl(resolved.provider.baseUrl, MODEL_UPSTREAM_SECURITY);
-    } catch (error) {
+    const outcome = await this.runProbe(
+      { baseUrl: resolved.provider.baseUrl, api: resolved.provider.api, secret },
+      resolved.model.id,
+      "text",
+    );
+    if (!outcome.ok) {
       return this.failure(
-        resolved,
+        ref,
         supportsImage,
-        {
-          code: "provider_unreachable",
-          category: "validation_failed",
-          message: error instanceof Error ? error.message : "Provider 地址不安全",
-        },
-        null,
-        null,
-        requested,
+        outcome.error,
+        outcome.upstreamStatus,
+        outcome.latencyMs,
       );
     }
+    return {
+      ok: true,
+      providerId: ref.providerId,
+      model: ref.model,
+      supportsImage,
+      checkedAt: nowIso(),
+      latencyMs: outcome.latencyMs,
+      upstreamStatus: outcome.upstreamStatus,
+      error: null,
+    };
+  }
+
+  /**
+   * Validates an unsaved provider/model draft. Nothing is written to SQLite or
+   * the credential bridge: a typed key only travels in the upstream auth header.
+   * `ok` reflects the minimal text completion; optional tool/image probes are
+   * reported independently through `toolsVerified` and `imageVerified`.
+   */
+  async validateDraft(request: ModelDraftValidationRequest): Promise<ModelDraftValidationResult> {
+    if (!isRecord(request)) {
+      throw new PersistenceError("validation_failed", "草稿验证请求必须是 JSON 对象");
+    }
+    const draft = request.provider as unknown;
+    if (!isRecord(draft)) {
+      throw new PersistenceError("validation_failed", "Provider 草稿必须是 JSON 对象");
+    }
+    const baseUrl = normalizeBaseUrl(draft.baseUrl);
+    const api = normalizeApi(draft.api);
+    const credentialCapability = normalizeCredentialCapability(
+      draft.credentialCapability,
+      "main_only",
+    );
+    const models = normalizeModels(draft.models);
+    const modelId = normalizeRequestedId(request.model, "模型 ID");
+    if (!modelId) {
+      throw new PersistenceError("validation_failed", "模型 ID 不能为空");
+    }
+    const probeTools = optionalBoolean(request.probeTools, "probeTools");
+    const probeImage = optionalBoolean(request.probeImage, "probeImage");
+    const secretOverride = normalizeDiscoverySecret(request.secret);
+
+    const rawCredentialRef: unknown =
+      request.credentialProviderId !== undefined
+        ? request.credentialProviderId
+        : draft.credentialProviderId;
+    let credentialProviderId: string | null = null;
+    if (rawCredentialRef !== undefined && rawCredentialRef !== "") {
+      credentialProviderId = normalizeModelCredentialId(rawCredentialRef);
+    } else if (credentialCapability !== "none" && secretOverride === undefined) {
+      throw new PersistenceError(
+        "validation_failed",
+        "读取已保存密钥需要提供有效的 credentialProviderId",
+      );
+    }
+
+    const rawProviderId: unknown =
+      (request as unknown as Record<string, unknown>).providerId ?? draft.id;
+    const providerId =
+      typeof rawProviderId === "string" && rawProviderId.trim() ? rawProviderId.trim() : null;
+    const ref = { providerId, model: modelId };
+    const modelDefinition = models.find((model) => model.id === modelId);
+    if (!modelDefinition) {
+      return {
+        ...this.failure(
+          ref,
+          false,
+          {
+            code: "model_not_configured",
+            category: "validation_failed",
+            message: `模型 ${modelId} 不在 Provider 草稿的白名单中`,
+          },
+          null,
+          null,
+        ),
+        ...requestedProbeFlags(probeTools, probeImage, false, false),
+      };
+    }
+
+    const supportsImage = declaredImageSupport(modelDefinition);
+    let secret: string | null = null;
+    if (credentialCapability !== "none") {
+      if (secretOverride !== undefined) {
+        secret = secretOverride;
+      } else if (credentialProviderId !== null) {
+        try {
+          secret = await this.credentials.getSecret(credentialProviderId);
+        } catch (error) {
+          const code: ModelValidationErrorCode =
+            error instanceof PersistenceError && error.code === "unavailable"
+              ? "credential_unavailable"
+              : "credential_missing";
+          return {
+            ...this.failure(ref, supportsImage, code, null, null),
+            ...requestedProbeFlags(probeTools, probeImage, false, false),
+          };
+        }
+      }
+    }
+
+    const target: UpstreamTarget = { baseUrl, api, secret };
+    const startedAt = Date.now();
+    const baseOutcome = await this.runProbe(target, modelId, "text");
+    if (!baseOutcome.ok) {
+      return {
+        ...this.failure(
+          ref,
+          supportsImage,
+          baseOutcome.error,
+          baseOutcome.upstreamStatus,
+          baseOutcome.latencyMs,
+        ),
+        ...requestedProbeFlags(probeTools, probeImage, false, false),
+      };
+    }
+
+    const result: ModelDraftValidationResult = {
+      ok: true,
+      providerId: ref.providerId,
+      model: ref.model,
+      supportsImage,
+      checkedAt: nowIso(),
+      latencyMs: baseOutcome.latencyMs,
+      upstreamStatus: baseOutcome.upstreamStatus,
+      error: null,
+    };
+    if (probeTools) {
+      const toolOutcome = await this.runProbe(target, modelId, "tools");
+      result.toolsVerified = toolOutcome.ok;
+    }
+    if (probeImage) {
+      const imageOutcome = await this.runProbe(target, modelId, "image");
+      result.imageVerified = imageOutcome.ok;
+    }
+    if (probeTools || probeImage) {
+      result.latencyMs = Date.now() - startedAt;
+    }
+    return result;
+  }
+
+  /** Alias matching the web/controller action name. */
+  async validateModelDraft(
+    request: ModelDraftValidationRequest,
+  ): Promise<ModelDraftValidationResult> {
+    return this.validateDraft(request);
+  }
+
+  /**
+   * Executes one non-streaming POST to the chat/messages endpoint and verifies
+   * that a 2xx response is a real, non-empty JSON completion (never HTML or an
+   * error envelope with status 200). Bodies and hints are bounded and discarded.
+   */
+  private async runProbe(
+    target: UpstreamTarget,
+    model: string,
+    kind: ProbeKind,
+  ): Promise<ProbeOutcome> {
+    const startedAt = Date.now();
+    try {
+      await assertSafeOutboundUrl(target.baseUrl, MODEL_UPSTREAM_SECURITY);
+    } catch (error) {
+      return {
+        ok: false,
+        error: {
+          code: "provider_unreachable",
+          category: "validation_failed",
+          message: safeOutboundErrorMessage(error, target.secret),
+        },
+        upstreamStatus: null,
+        latencyMs: null,
+      };
+    }
+
     const controller = new AbortController();
     let timedOut = false;
     const timer = setTimeout(() => {
@@ -214,73 +413,75 @@ export class ModelValidationService {
     try {
       let response: Response;
       try {
-        response = await this.fetchImpl(
-          `${resolved.provider.baseUrl}/${endpointFor(resolved.provider.api)}`,
-          {
-            method: "POST",
-            headers: requestHeaders(resolved.provider.api, secret),
-            body: JSON.stringify(validationBody(resolved.provider.api, resolved.model.id)),
-            redirect: "error",
-            signal: controller.signal,
-          },
-        );
+        response = await this.fetchImpl(`${target.baseUrl}/${endpointFor(target.api)}`, {
+          method: "POST",
+          headers: requestHeaders(target.api, target.secret),
+          body: JSON.stringify(requestBody(target.api, model, kind)),
+          redirect: "error",
+          signal: controller.signal,
+        });
       } catch {
-        return this.failure(
-          resolved,
-          supportsImage,
-          timedOut ? "provider_timeout" : "provider_unreachable",
-          null,
-          Date.now() - startedAt,
-        );
-      }
-
-      if (response.ok) {
-        try {
-          if ((await drainBounded(response, this.maxResponseBytes)) === "too_large") {
-            return this.failure(
-              resolved,
-              supportsImage,
-              "provider_response_too_large",
-              response.status,
-              Date.now() - startedAt,
-            );
-          }
-        } catch {
-          return this.failure(
-            resolved,
-            supportsImage,
-            timedOut ? "provider_timeout" : "provider_unavailable",
-            response.status,
-            Date.now() - startedAt,
-          );
-        }
         return {
-          ok: true,
-          providerId: resolved.provider.id,
-          model: resolved.model.id,
-          supportsImage,
-          checkedAt: nowIso(),
+          ok: false,
+          error: errorDetail(timedOut ? "provider_timeout" : "provider_unreachable"),
+          upstreamStatus: null,
           latencyMs: Date.now() - startedAt,
-          upstreamStatus: response.status,
-          error: null,
         };
       }
 
-      // The body is only used for a short classification hint. It is bounded,
-      // never returned, and never logged because providers may echo metadata.
-      let hint = "";
-      try {
-        hint = await readErrorHint(response, this.maxErrorBodyBytes);
-      } catch {
-        // The status code alone still yields a stable classification.
+      if (!response.ok) {
+        // The body is only used for a short classification hint. It is bounded,
+        // never returned, and never logged because providers may echo metadata.
+        let hint = "";
+        try {
+          hint = await readErrorHint(response, this.maxErrorBodyBytes);
+        } catch {
+          // The status code alone still yields a stable classification.
+        }
+        const code = classifyUpstreamStatus(response.status, hint);
+        return {
+          ok: false,
+          error: errorDetail(code),
+          upstreamStatus: response.status,
+          latencyMs: Date.now() - startedAt,
+        };
       }
-      return this.failure(
-        resolved,
-        supportsImage,
-        classifyUpstreamStatus(response.status, hint),
-        response.status,
-        Date.now() - startedAt,
-      );
+
+      const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+      if (contentType.includes("text/html") || contentType.includes("application/xhtml")) {
+        // Never block on stream cancel: a tee'd or slow body can keep the
+        // cancel promise pending even after the caller is done with it.
+        void response.body?.cancel().catch(() => undefined);
+        return invalidSuccessOutcome(response.status, Date.now() - startedAt);
+      }
+
+      let body: Buffer | null;
+      try {
+        body = await readBoundedBody(response, this.maxResponseBytes);
+      } catch {
+        return {
+          ok: false,
+          error: errorDetail(timedOut ? "provider_timeout" : "provider_unavailable"),
+          upstreamStatus: response.status,
+          latencyMs: Date.now() - startedAt,
+        };
+      }
+      if (body === null) {
+        return {
+          ok: false,
+          error: errorDetail("provider_response_too_large"),
+          upstreamStatus: response.status,
+          latencyMs: Date.now() - startedAt,
+        };
+      }
+      if (!isValidCompletionBody(body, target.api, kind)) {
+        return invalidSuccessOutcome(response.status, Date.now() - startedAt);
+      }
+      return {
+        ok: true,
+        upstreamStatus: response.status,
+        latencyMs: Date.now() - startedAt,
+      };
     } finally {
       clearTimeout(timer);
     }
@@ -427,19 +628,17 @@ export class ModelValidationService {
   }
 
   private failure(
-    resolved: ResolvedModel | null,
+    ref: { providerId: string | null; model: string | null },
     supportsImage: boolean,
     error: ModelValidationErrorCode | ModelValidationError,
     upstreamStatus: number | null,
     latencyMs: number | null,
-    requested?: { providerId: string | null; model: string | null },
   ): ModelValidationResult {
-    const normalized: ModelValidationError =
-      typeof error === "string" ? { code: error, ...ERROR_DETAILS[error] } : error;
+    const normalized: ModelValidationError = typeof error === "string" ? errorDetail(error) : error;
     return {
       ok: false,
-      providerId: resolved?.provider.id ?? requested?.providerId ?? null,
-      model: resolved?.model.id ?? requested?.model ?? null,
+      providerId: ref.providerId,
+      model: ref.model,
       supportsImage,
       checkedAt: nowIso(),
       latencyMs,
@@ -477,7 +676,9 @@ function requestHeaders(api: WorkerModelApi, secret: string | null): Record<stri
     : { ...common, "x-api-key": secret, "anthropic-version": ANTHROPIC_VERSION };
 }
 
-function validationBody(api: WorkerModelApi, model: string): Record<string, unknown> {
+function requestBody(api: WorkerModelApi, model: string, kind: ProbeKind): Record<string, unknown> {
+  if (kind === "tools") return toolProbeBody(api, model);
+  if (kind === "image") return imageProbeBody(api, model);
   return api === "openai-completions"
     ? {
         model,
@@ -491,6 +692,211 @@ function validationBody(api: WorkerModelApi, model: string): Record<string, unkn
         messages: [{ role: "user", content: VALIDATION_PROMPT }],
         stream: false,
       };
+}
+
+function toolProbeBody(api: WorkerModelApi, model: string): Record<string, unknown> {
+  const schema = {
+    type: "object",
+    properties: { ok: { type: "boolean" } },
+    required: ["ok"],
+  };
+  const prompt = `Call the ${PROBE_TOOL_NAME} tool with {"ok":true} to verify connectivity.`;
+  if (api === "openai-completions") {
+    return {
+      model,
+      max_tokens: PROBE_MAX_OUTPUT_TOKENS,
+      stream: false,
+      messages: [{ role: "user", content: prompt }],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: PROBE_TOOL_NAME,
+            description: "Probe tool used only to verify tool-calling support.",
+            parameters: schema,
+          },
+        },
+      ],
+      tool_choice: "auto",
+    };
+  }
+  return {
+    model,
+    max_tokens: PROBE_MAX_OUTPUT_TOKENS,
+    stream: false,
+    messages: [{ role: "user", content: prompt }],
+    tools: [
+      {
+        name: PROBE_TOOL_NAME,
+        description: "Probe tool used only to verify tool-calling support.",
+        input_schema: schema,
+      },
+    ],
+  };
+}
+
+function imageProbeBody(api: WorkerModelApi, model: string): Record<string, unknown> {
+  const prompt = "What color is this image? Reply briefly.";
+  const content =
+    api === "openai-completions"
+      ? [
+          { type: "text", text: prompt },
+          { type: "image_url", image_url: { url: PROBE_IMAGE_DATA_URL } },
+        ]
+      : [
+          {
+            type: "image",
+            source: { type: "base64", media_type: "image/png", data: PROBE_IMAGE_BASE64 },
+          },
+          { type: "text", text: prompt },
+        ];
+  return {
+    model,
+    max_tokens: PROBE_MAX_OUTPUT_TOKENS,
+    stream: false,
+    messages: [{ role: "user", content }],
+  };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * A 2xx status alone does not prove a model call succeeded: captive portals,
+ * misconfigured reverse proxies, and some gateways return HTML, an empty body,
+ * `{}` or an error JSON with status 200. Only accept real completion shapes.
+ */
+function isValidCompletionBody(body: Buffer, api: WorkerModelApi, kind: ProbeKind): boolean {
+  const text = body.toString("utf8").trim();
+  if (!text || text.startsWith("<")) return false;
+  let payload: unknown;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (!isRecord(payload) || payload.type === "error") return false;
+  if (payload.error !== undefined && payload.error !== null && payload.error !== false) {
+    return false;
+  }
+
+  if (api === "openai-completions") {
+    if (!Array.isArray(payload.choices) || payload.choices.length === 0) return false;
+    const choice: unknown = payload.choices[0];
+    if (!isRecord(choice) || !isRecord(choice.message)) return false;
+    const message = choice.message;
+    if (kind === "tools") return hasOpenAiToolCall(message);
+    return hasOpenAiText(message);
+  }
+
+  if (!Array.isArray(payload.content) || payload.content.length === 0) return false;
+  if (kind === "tools") {
+    return payload.content.some(
+      (block) =>
+        isRecord(block) &&
+        block.type === "tool_use" &&
+        typeof block.name === "string" &&
+        block.name.trim().length > 0,
+    );
+  }
+  return payload.content.some(
+    (block) =>
+      isRecord(block) &&
+      (((block.type === "text" || block.type === undefined) &&
+        typeof block.text === "string" &&
+        block.text.trim().length > 0) ||
+        (block.type === "thinking" &&
+          typeof block.thinking === "string" &&
+          block.thinking.trim().length > 0)),
+  );
+}
+
+function hasOpenAiToolCall(message: Record<string, unknown>): boolean {
+  if (Array.isArray(message.tool_calls)) {
+    const found = message.tool_calls.some(
+      (call) =>
+        isRecord(call) &&
+        isRecord(call.function) &&
+        typeof call.function.name === "string" &&
+        call.function.name.trim().length > 0,
+    );
+    if (found) return true;
+  }
+  return (
+    isRecord(message.function_call) &&
+    typeof message.function_call.name === "string" &&
+    message.function_call.name.trim().length > 0
+  );
+}
+
+function hasOpenAiText(message: Record<string, unknown>): boolean {
+  if (typeof message.content === "string" && message.content.trim().length > 0) return true;
+  if (Array.isArray(message.content)) {
+    const found = message.content.some(
+      (part) =>
+        isRecord(part) &&
+        typeof part.text === "string" &&
+        part.text.trim().length > 0 &&
+        part.type !== "image_url" &&
+        part.type !== "image",
+    );
+    if (found) return true;
+  }
+  // Reasoning models can exhaust the tiny validation token budget before
+  // producing visible content; a non-empty reasoning trace still proves the
+  // model accepted and answered the request.
+  return (
+    typeof message.reasoning_content === "string" && message.reasoning_content.trim().length > 0
+  );
+}
+
+function errorDetail(code: ModelValidationErrorCode): ModelValidationError {
+  return { code, ...ERROR_DETAILS[code] };
+}
+
+function invalidSuccessOutcome(upstreamStatus: number, latencyMs: number): ProbeOutcome {
+  return {
+    ok: false,
+    error: {
+      code: "model_invalid_request",
+      category: "validation_failed",
+      message: INVALID_SUCCESS_MESSAGE,
+    },
+    upstreamStatus,
+    latencyMs,
+  };
+}
+
+function optionalBoolean(value: unknown, label: string): boolean {
+  if (value === undefined) return false;
+  if (typeof value !== "boolean") {
+    throw new PersistenceError("validation_failed", `${label} 必须是布尔值`);
+  }
+  return value;
+}
+
+function requestedProbeFlags(
+  probeTools: boolean,
+  probeImage: boolean,
+  toolsVerified: boolean,
+  imageVerified: boolean,
+): { toolsVerified?: boolean; imageVerified?: boolean } {
+  return {
+    ...(probeTools ? { toolsVerified } : {}),
+    ...(probeImage ? { imageVerified } : {}),
+  };
+}
+
+function safeOutboundErrorMessage(error: unknown, secret: string | null): string {
+  const raw = error instanceof Error && error.message ? error.message : "Provider 地址不安全";
+  const redacted = secret ? raw.split(secret).join("[REDACTED]") : raw;
+  return (
+    redacted
+      .replace(/[\u0000-\u001f\u007f]+/g, " ")
+      .trim()
+      .slice(0, 300) || "Provider 地址不安全"
+  );
 }
 
 function declaredImageSupport(model: ModelDefinition): boolean {
@@ -555,35 +961,6 @@ function positiveInteger(value: number | undefined, fallback: number): number {
     : fallback;
 }
 
-/** Drains a successful response without ever buffering more than maxBytes. */
-async function drainBounded(response: Response, maxBytes: number): Promise<"ok" | "too_large"> {
-  const declaredLength = response.headers.get("content-length");
-  if (declaredLength !== null) {
-    const length = Number(declaredLength);
-    if (Number.isFinite(length) && length > maxBytes) {
-      await response.body?.cancel().catch(() => undefined);
-      return "too_large";
-    }
-  }
-  if (!response.body) return "ok";
-
-  const reader = response.body.getReader();
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) return "ok";
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        return "too_large";
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
-
 /** Reads only a short prefix of an upstream error body for classification. */
 async function readErrorHint(response: Response, maxBytes: number): Promise<string> {
   if (!response.body) return "";
@@ -600,8 +977,12 @@ async function readErrorHint(response: Response, maxBytes: number): Promise<stri
       total += take.byteLength;
     }
   } finally {
-    await reader.cancel().catch(() => undefined);
-    reader.releaseLock();
+    void reader.cancel().catch(() => undefined);
+    try {
+      reader.releaseLock();
+    } catch {
+      // The stream is already closed or tearing down.
+    }
   }
   return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString("utf8");
 }
@@ -702,7 +1083,7 @@ async function readBoundedBody(response: Response, maxBytes: number): Promise<Bu
   if (declaredLength !== null) {
     const length = Number(declaredLength);
     if (Number.isFinite(length) && length > maxBytes) {
-      await response.body?.cancel().catch(() => undefined);
+      void response.body?.cancel().catch(() => undefined);
       return null;
     }
   }
@@ -717,13 +1098,17 @@ async function readBoundedBody(response: Response, maxBytes: number): Promise<Bu
       if (done) break;
       total += value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel().catch(() => undefined);
+        void reader.cancel().catch(() => undefined);
         return null;
       }
       chunks.push(value);
     }
   } finally {
-    reader.releaseLock();
+    try {
+      reader.releaseLock();
+    } catch {
+      // The stream is already closed or tearing down.
+    }
   }
   return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)));
 }

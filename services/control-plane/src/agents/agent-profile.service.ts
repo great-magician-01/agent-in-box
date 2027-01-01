@@ -309,7 +309,12 @@ export class AgentProfileService {
   async resolveModel(id: string): Promise<ResolvedModel> {
     const profile = await this.get(id);
     if (profile.modelSource === "follow_router") {
-      return this.providers.resolve(undefined, undefined, "router");
+      // The standalone Worker preference is an override for bundled Pi only.
+      return this.providers.resolve(
+        undefined,
+        undefined,
+        id === AGENT_PROFILE_DEFAULT_ID ? "worker" : "router",
+      );
     }
     if (!profile.providerId || !profile.modelId) {
       throw validationError("自定义模型档案缺少 Provider 或模型");

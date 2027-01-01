@@ -86,6 +86,25 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+function openAiCompletion(text = "pong"): Record<string, unknown> {
+  return {
+    id: "chatcmpl-test",
+    object: "chat.completion",
+    created: 1,
+    choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }],
+  };
+}
+
+function anthropicCompletion(text = "pong"): Record<string, unknown> {
+  return {
+    id: "msg_test",
+    type: "message",
+    role: "assistant",
+    content: [{ type: "text", text }],
+    stop_reason: "end_turn",
+  };
+}
+
 function makeService(
   fetchImpl: typeof fetch,
   options: Omit<ModelValidationOptions, "fetchImpl"> = {},
@@ -98,7 +117,7 @@ function makeService(
 
 describe("ModelValidationService", () => {
   it("validates an OpenAI-compatible provider with one minimal request", async () => {
-    const { fetchImpl, calls } = mockFetch(async () => jsonResponse({ choices: [] }));
+    const { fetchImpl, calls } = mockFetch(async () => jsonResponse(openAiCompletion()));
     const service = makeService(fetchImpl);
 
     const result = await service.validate({ providerId: "openai", model: "vision-model" });
@@ -140,12 +159,12 @@ describe("ModelValidationService", () => {
       credentialCapability: "none",
       models: [{ id: "local-anthropic" }],
     });
-    const { fetchImpl, calls } = mockFetch(async (_url, init) => {
+    const { fetchImpl, calls } = mockFetch(async (url, init) => {
       const headers = init.headers as Record<string, string>;
       expect(headers.authorization).toBeUndefined();
       expect(headers["x-api-key"]).toBeUndefined();
       expect(JSON.stringify(headers)).not.toContain(SECRET);
-      return jsonResponse({ choices: [], content: [] });
+      return jsonResponse(url.includes("1.1.1.1") ? anthropicCompletion() : openAiCompletion());
     });
     const service = makeService(fetchImpl);
 
@@ -166,7 +185,7 @@ describe("ModelValidationService", () => {
   });
 
   it("uses the Anthropic Messages wire format and defaults undeclared models to image support", async () => {
-    const { fetchImpl, calls } = mockFetch(async () => jsonResponse({ content: [] }));
+    const { fetchImpl, calls } = mockFetch(async () => jsonResponse(anthropicCompletion()));
     const service = makeService(fetchImpl);
 
     const result = await service.validate({ providerId: "anthropic", model: "claude-test" });
@@ -188,7 +207,7 @@ describe("ModelValidationService", () => {
   });
 
   it("reports declared text-only models without probing images", async () => {
-    const { fetchImpl, calls } = mockFetch(async () => jsonResponse({ choices: [] }));
+    const { fetchImpl, calls } = mockFetch(async () => jsonResponse(openAiCompletion()));
     const service = makeService(fetchImpl);
 
     const result = await service.validate({ providerId: "openai", model: "text-model" });
@@ -203,7 +222,7 @@ describe("ModelValidationService", () => {
     await new SettingsService(ctx.app.db).updateModelSelection({
       worker: { providerId: "anthropic", model: "claude-test" },
     });
-    const { fetchImpl, calls } = mockFetch(async () => jsonResponse({ content: [] }));
+    const { fetchImpl, calls } = mockFetch(async () => jsonResponse(anthropicCompletion()));
     const service = makeService(fetchImpl);
 
     const result = await service.validate();
@@ -218,7 +237,7 @@ describe("ModelValidationService", () => {
   });
 
   it("fails closed on an unknown provider or model without calling upstream", async () => {
-    const { fetchImpl, calls } = mockFetch(async () => jsonResponse({ choices: [] }));
+    const { fetchImpl, calls } = mockFetch(async () => jsonResponse(openAiCompletion()));
     const service = makeService(fetchImpl);
 
     const unknownProvider = await service.validate({ providerId: "nope", model: "vision-model" });
@@ -244,7 +263,7 @@ describe("ModelValidationService", () => {
   });
 
   it("distinguishes a missing credential from an unavailable credential bridge", async () => {
-    const { fetchImpl, calls } = mockFetch(async () => jsonResponse({ choices: [] }));
+    const { fetchImpl, calls } = mockFetch(async () => jsonResponse(openAiCompletion()));
     const service = makeService(fetchImpl);
 
     const missing = await service.validate({
@@ -358,7 +377,7 @@ describe("ModelValidationService", () => {
   });
 
   it("rejects malformed request identifiers", async () => {
-    const { fetchImpl, calls } = mockFetch(async () => jsonResponse({ choices: [] }));
+    const { fetchImpl, calls } = mockFetch(async () => jsonResponse(openAiCompletion()));
     const service = makeService(fetchImpl);
 
     await expect(service.validate({ providerId: 42 as unknown as string })).rejects.toMatchObject({
@@ -377,7 +396,7 @@ describe("ModelValidationService", () => {
       credentialProviderId: "lan-key",
       models: [{ id: "lan-model" }],
     });
-    const { fetchImpl, calls } = mockFetch(async () => jsonResponse({ choices: [] }));
+    const { fetchImpl, calls } = mockFetch(async () => jsonResponse(openAiCompletion()));
     const service = makeService(fetchImpl);
 
     const result = await service.validate({ providerId: "lan", model: "lan-model" });

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AGENT_PROFILE_DEFAULT_ID,
   type AgentProfileCreateRequest,
@@ -58,6 +58,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await ctx.close();
 });
 
@@ -568,9 +569,27 @@ describe("AgentProfileService", () => {
   });
 
   describe("resolveModel", () => {
-    it("returns the Router selection for follow_router profiles", async () => {
+    it("uses the explicit Worker override for bundled Pi, not other following profiles", async () => {
+      expect((await profiles.resolveModel(AGENT_PROFILE_DEFAULT_ID)).model.id).toBe("alpha-large");
+      const following = await profiles.create({ name: "Following", engineType: "pi-rpc" });
+      expect((await profiles.resolveModel(following.id)).model.id).toBe("alpha-small");
+    });
+
+    it("inherits the Router selection when the Worker override is cleared", async () => {
+      await settings.updateModelSelection({ worker: null });
       const resolved = await profiles.resolveModel(AGENT_PROFILE_DEFAULT_ID);
       expect(resolved).toMatchObject({ provider: { id: "alpha" }, model: { id: "alpha-small" } });
+    });
+
+    it("inherits the actual environment-locked Router unless Pi has a Worker override", async () => {
+      vi.stubEnv("AGENT_IN_BOX_ROUTER_PROVIDER", "alpha");
+      vi.stubEnv("AGENT_IN_BOX_ROUTER_MODEL", "alpha-large");
+      await settings.updateModelSelection({ worker: null });
+      expect((await profiles.resolveModel(AGENT_PROFILE_DEFAULT_ID)).model.id).toBe("alpha-large");
+      await settings.updateModelSelection({
+        worker: { providerId: "alpha", model: "alpha-small" },
+      });
+      expect((await profiles.resolveModel(AGENT_PROFILE_DEFAULT_ID)).model.id).toBe("alpha-small");
     });
 
     it("returns the custom selection for custom profiles", async () => {

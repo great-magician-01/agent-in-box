@@ -21,6 +21,7 @@ import {
 } from "@agent-in-box/agent-runtime";
 import type {
   ModelDefinition,
+  ModelSelection,
   ModelSelectionSource,
   RouterConfigUpdate,
   RouterMessageRecord,
@@ -39,6 +40,8 @@ import { KYSELY } from "../persistence/tokens";
 import { DatabaseService } from "../persistence/database.service";
 import { ModelBrokerService } from "../models/model-broker.service";
 import { ModelProviderService } from "../models/model-provider.service";
+import { ModelRouterRuntimeRegistry } from "../models/model-router-runtime";
+import { resolveEffectiveRouterModel } from "../models/router-model-selection";
 import { ModelTokenService } from "../models/model-token.service";
 import { SettingsService } from "../settings/settings.service";
 import { DecisionRequestService } from "../governance/decision-request.service";
@@ -84,6 +87,8 @@ export interface RouterRuntimeOptions {
 interface ActiveRouter {
   engine: WorkerEngine;
   sessionId: string;
+  providerId: string;
+  modelId: string;
   modelTokenId: string;
   toolToken: string;
   toolTokenExpiresAt: number;
@@ -113,6 +118,7 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
   private conversationId: string | null = null;
   private conversationPromise: Promise<string> | null = null;
   private sessionPromise: Promise<ActiveRouter> | null = null;
+  private unregisterModelBridge: (() => void) | null = null;
   private readonly renewTask = new PeriodicTask({
     name: "router.token-renewal",
     intervalMs: 5 * 60_000,
@@ -135,6 +141,7 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     @Optional() @Inject(ROUTER_RUNTIME_OPTIONS) options: RouterRuntimeOptions = {},
     @Optional() private readonly settings?: SettingsService,
     @Optional() private readonly decisionRequests?: DecisionRequestService,
+    @Optional() private readonly modelRouterRegistry?: ModelRouterRuntimeRegistry,
   ) {
     this.dataRoot = options.dataRoot ?? database.layout.root;
     this.piBinary = options.piBinary ?? process.env.AGENT_IN_BOX_ROUTER_PI_BINARY?.trim() ?? "pi";
@@ -157,6 +164,11 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
           engineVersion: PI_ENGINE_VERSION,
           sessionVersion: PI_SESSION_FORMAT_VERSION,
         }));
+    this.unregisterModelBridge =
+      this.modelRouterRegistry?.register({
+        assertCanApplyModelSelection: (selection) => this.assertCanApplyModelSelection(selection),
+        applyModelSelection: (selection) => this.applyModelSelection(selection),
+      }) ?? null;
   }
 
   async onModuleInit(): Promise<void> {
@@ -186,6 +198,8 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
   }
 
   async onModuleDestroy(): Promise<void> {
+    this.unregisterModelBridge?.();
+    this.unregisterModelBridge = null;
     this.stopped = true;
     this.turnInFlight = false;
     this.renewTask.stop();
@@ -270,7 +284,19 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     const envProvider = this.env.AGENT_IN_BOX_ROUTER_PROVIDER?.trim();
     const envModel = this.env.AGENT_IN_BOX_ROUTER_MODEL?.trim();
     const environment = selectRouterSelection({ envProvider, envModel, providers: [] });
-    if (environment.source === "env") return environment;
+    if (environment.source === "env") {
+      try {
+        const resolved = await resolveEffectiveRouterModel(this.providers, this.settings, this.env);
+        return {
+          providerId: resolved.provider.id,
+          modelId: resolved.model.id,
+          source: "env",
+          locked: true,
+        };
+      } catch {
+        return environment;
+      }
+    }
     const saved = (await this.settings?.modelSelection())?.router ?? null;
     const providers = saved ? [] : await this.providers.list();
     return selectRouterSelection({ envProvider, envModel, saved, providers });
@@ -417,27 +443,139 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
       model: input.model.trim(),
     };
     await this.providers.resolve(selection.providerId, selection.model, "router");
-    const conversationId = await this.ensureConversation();
-    const row = await this.requireSessionRow(conversationId);
-    if (this.turnInFlight || row.status === "running" || this.sessionPromise) {
-      throw new PersistenceError("conflict", "Router 正在处理回合，请稍候或中止后再切换模型");
-    }
+    await this.assertRouterIdleForSwitch();
 
     await this.settings.updateModelSelection({ router: selection });
+    await this.applyRouterSelectionToSessions(selection);
+    return this.view();
+  }
+
+  /** Bridge preflight used by PUT /models/configuration before any write. */
+  async assertCanApplyModelSelection(selection: ModelSelection): Promise<void> {
+    const envProvider = this.env.AGENT_IN_BOX_ROUTER_PROVIDER?.trim();
+    const envModel = this.env.AGENT_IN_BOX_ROUTER_MODEL?.trim();
+    if (envProvider || envModel) {
+      throw new PersistenceError(
+        "conflict",
+        "Router 模型由 AGENT_IN_BOX_ROUTER_PROVIDER/MODEL 环境变量锁定，不能在界面切换",
+      );
+    }
+    if (
+      !selection ||
+      typeof selection.providerId !== "string" ||
+      !selection.providerId.trim() ||
+      typeof selection.model !== "string" ||
+      !selection.model.trim()
+    ) {
+      throw new PersistenceError("validation_failed", "必须选择 Provider 和模型");
+    }
+    await this.providers.resolve(selection.providerId.trim(), selection.model.trim(), "router");
+    await this.assertRouterIdleForSwitch();
+  }
+
+  /**
+   * Bridge apply used after settings were written once. Never interrupts a turn
+   * that started after preflight, and never rewrites model settings itself.
+   */
+  async applyModelSelection(selection: ModelSelection): Promise<void> {
+    if (
+      !selection ||
+      typeof selection.providerId !== "string" ||
+      !selection.providerId.trim() ||
+      typeof selection.model !== "string" ||
+      !selection.model.trim()
+    ) {
+      throw new PersistenceError("validation_failed", "必须选择 Provider 和模型");
+    }
+    const normalized = {
+      providerId: selection.providerId.trim(),
+      model: selection.model.trim(),
+    };
+    if (!(await this.isRouterIdleForSwitch())) return;
+    await this.applyRouterSelectionToSessions(normalized);
+  }
+
+  private async assertRouterIdleForSwitch(): Promise<void> {
+    if (!(await this.isRouterIdleForSwitch())) {
+      throw new PersistenceError("conflict", "Router 正在处理回合，请稍候或中止后再切换模型");
+    }
+  }
+
+  private async isRouterIdleForSwitch(): Promise<boolean> {
+    if (this.turnInFlight || this.sessionPromise !== null) return false;
+    const conversationId = await this.existingRouterConversationId();
+    if (!conversationId) return true;
+    const row = await this.db
+      .selectFrom("router_sessions")
+      .select("status")
+      .where("conversation_id", "=", conversationId)
+      .executeTakeFirst();
+    return row?.status !== "running";
+  }
+
+  private async existingRouterConversationId(): Promise<string | null> {
+    if (this.conversationId) return this.conversationId;
+    const row = await this.db
+      .selectFrom("conversations")
+      .select("id")
+      .where("kind", "=", "router")
+      .orderBy("last_message_at", "desc")
+      .orderBy("created_at", "desc")
+      .limit(1)
+      .executeTakeFirst();
+    return row?.id ?? null;
+  }
+
+  /**
+   * Restarts or resets only what the target selection actually invalidates:
+   * - An active session already on the target model keeps running untouched.
+   * - An active session on another model is disposed and its token revoked so
+   *   the next message starts a fresh native session on the new model.
+   * - With no live process, a persisted session handle is only cleared when its
+   *   provider/model differs, so same-model native resume still works.
+   */
+  private async applyRouterSelectionToSessions(selection: ModelSelection): Promise<void> {
     const active = this.active;
-    this.active = null;
+    if (
+      active &&
+      active.providerId === selection.providerId &&
+      active.modelId === selection.model
+    ) {
+      return;
+    }
+
     if (active) {
+      this.active = null;
       active.unsubscribe();
       if (active.turnTimer) clearTimeout(active.turnTimer);
+      const activeConversationId =
+        this.conversationId ?? (await this.existingRouterConversationId());
+      if (activeConversationId) this.toolBroker.cancel(activeConversationId);
       await active.engine.dispose?.().catch(() => undefined);
       await this.tokens
         .revokeRouter(active.modelTokenId, "router_model_switched")
         .catch(() => undefined);
     }
+
+    const conversationId = await this.existingRouterConversationId();
+    if (!conversationId) return;
+    const row = await this.db
+      .selectFrom("router_sessions")
+      .select(["session_ref", "provider_id", "model_id"])
+      .where("conversation_id", "=", conversationId)
+      .executeTakeFirst();
+    if (!row) return;
+    if (!active) {
+      const persistedModelChanged =
+        row.provider_id !== selection.providerId || row.model_id !== selection.model;
+      if (!persistedModelChanged) return;
+    }
+
     await this.db
       .updateTable("router_sessions")
       .set({
         status: "idle",
+        active_turn_id: null,
         session_ref: null,
         provider_id: null,
         model_id: null,
@@ -454,7 +592,6 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
       { conversationId, status: "idle", error: null },
       nowIso(),
     );
-    return this.view();
   }
 
   private async ensureSession(conversationId: string): Promise<ActiveRouter> {
@@ -468,11 +605,7 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
 
   private async startSession(conversationId: string): Promise<ActiveRouter> {
     if (this.stopped) throw new PersistenceError("unavailable", "Router 已停止");
-    const model = await this.providers.resolve(
-      this.env.AGENT_IN_BOX_ROUTER_PROVIDER?.trim() || undefined,
-      this.env.AGENT_IN_BOX_ROUTER_MODEL?.trim() || undefined,
-      "router",
-    );
+    const model = await resolveEffectiveRouterModel(this.providers, this.settings, this.env);
     const toolToken = randomBytes(32).toString("base64url");
     const toolTokenExpiresAt = this.now().getTime() + this.toolTokenTtlMs;
     const routerDir = path.join(this.dataRoot, "router");
@@ -572,6 +705,8 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     const active: ActiveRouter = {
       engine,
       sessionId: handle.sessionId,
+      providerId: model.provider.id,
+      modelId: model.model.id,
       modelTokenId: token.context.id,
       toolToken,
       toolTokenExpiresAt,

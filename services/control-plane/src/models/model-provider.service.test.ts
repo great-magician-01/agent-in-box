@@ -3,6 +3,7 @@ import { PersistenceError } from "../persistence/errors";
 import { createTestContext, type TestContext } from "../persistence/testing/fixtures";
 import { SettingsService } from "../settings/settings.service";
 import { ModelProviderService } from "./model-provider.service";
+import { resolveEffectiveRouterModel } from "./router-model-selection";
 
 let ctx: TestContext;
 let providers: ModelProviderService;
@@ -61,16 +62,33 @@ describe("ModelProviderService", () => {
     expect(resolved.model.id).toBe("first-alt");
   });
 
-  it("rejects a selected provider that is disabled", async () => {
+  it("rejects disabling a referenced default provider and still guards resolve", async () => {
     await settings.updateModelSelection({
       worker: { providerId: "second", model: "second-model" },
     });
+    await expect(
+      providers.upsert("second", {
+        baseUrl: "https://second.example.com",
+        api: "anthropic-messages",
+        credentialProviderId: "second-key",
+        models: [{ id: "second-model" }],
+        enabled: false,
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect((await providers.get("second")).enabled).toBe(true);
+
+    // Disabling an unreferenced provider is allowed; resolve still fails closed
+    // if settings later point at a disabled provider.
+    await settings.updateModelSelection({ worker: null });
     await providers.upsert("second", {
       baseUrl: "https://second.example.com",
       api: "anthropic-messages",
       credentialProviderId: "second-key",
       models: [{ id: "second-model" }],
       enabled: false,
+    });
+    await settings.updateModelSelection({
+      worker: { providerId: "second", model: "second-model" },
     });
     await expect(providers.resolve(undefined, undefined, "worker")).rejects.toMatchObject({
       code: "validation_failed",
@@ -300,5 +318,227 @@ describe("ModelProviderService", () => {
       message: expect.stringContaining(message),
     });
     await expect(providers.get("bad-url")).rejects.toMatchObject({ code: "not_found" });
+  });
+
+  it("protects Router defaults from provider disable, model removal and deletion", async () => {
+    await settings.updateModelSelection({
+      router: { providerId: "first", model: "first-alt" },
+    });
+    const base = {
+      baseUrl: "https://first.example.com/v1",
+      api: "openai-completions" as const,
+      credentialProviderId: "first-key",
+    };
+    await expect(
+      providers.upsert("first", { ...base, models: [{ id: "first-alt" }], enabled: false }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    await expect(
+      providers.upsert("first", { ...base, models: [{ id: "first-model" }], enabled: true }),
+    ).rejects.toMatchObject({ code: "conflict", message: expect.stringContaining("first-alt") });
+    await expect(providers.remove("first")).rejects.toMatchObject({ code: "conflict" });
+    await expect(providers.delete("first")).rejects.toMatchObject({ code: "conflict" });
+
+    // Other models and endpoint edits remain possible while the default stays.
+    const updated = await providers.upsert("first", {
+      ...base,
+      baseUrl: "https://first.example.com/v2",
+      models: [{ id: "first-alt" }, { id: "first-added" }],
+      enabled: true,
+    });
+    expect(updated.baseUrl).toBe("https://first.example.com/v2");
+    expect(updated.models.map((model) => model.id)).toEqual(["first-alt", "first-added"]);
+    expect(await settings.modelSelection()).toEqual({
+      worker: null,
+      router: { providerId: "first", model: "first-alt" },
+    });
+  });
+
+  it("deletes an unreferenced provider and reports missing providers", async () => {
+    await settings.updateModelSelection({
+      worker: { providerId: "first", model: "first-model" },
+    });
+    await expect(providers.remove("second")).resolves.toEqual({ deleted: true, id: "second" });
+    await expect(providers.get("second")).rejects.toMatchObject({ code: "not_found" });
+    await expect(providers.remove("second")).rejects.toMatchObject({ code: "not_found" });
+
+    // Once no default references `first`, it can be deleted too.
+    await settings.updateModelSelection({ worker: null });
+    await expect(providers.remove("first")).resolves.toEqual({ deleted: true, id: "first" });
+    await expect(providers.list()).resolves.toEqual([]);
+  });
+
+  it("protects the effective env-locked Router default from disable, model removal and delete", async () => {
+    const previousProvider = process.env.AGENT_IN_BOX_ROUTER_PROVIDER;
+    const previousModel = process.env.AGENT_IN_BOX_ROUTER_MODEL;
+    try {
+      process.env.AGENT_IN_BOX_ROUTER_PROVIDER = "second";
+      process.env.AGENT_IN_BOX_ROUTER_MODEL = "second-model";
+      // A stale saved Router default must not override protection of the env one.
+      await settings.updateModelSelection({
+        router: { providerId: "first", model: "first-model" },
+      });
+      const secondBase = {
+        baseUrl: "https://second.example.com",
+        api: "anthropic-messages" as const,
+        credentialProviderId: "second-key",
+      };
+      await expect(
+        providers.upsert("second", {
+          ...secondBase,
+          models: [{ id: "second-model" }],
+          enabled: false,
+        }),
+      ).rejects.toMatchObject({ code: "conflict" });
+      await expect(
+        providers.upsert("second", {
+          ...secondBase,
+          models: [{ id: "second-other" }],
+          enabled: true,
+        }),
+      ).rejects.toMatchObject({ code: "conflict" });
+      await expect(providers.remove("second")).rejects.toMatchObject({ code: "conflict" });
+      await expect(providers.delete("second")).rejects.toMatchObject({ code: "conflict" });
+
+      // Provider only referenced by the stale saved router (not env) is free to disable.
+      await expect(
+        providers.upsert("first", {
+          baseUrl: "https://first.example.com/v1",
+          api: "openai-completions",
+          credentialProviderId: "first-key",
+          models: [{ id: "first-model" }],
+          enabled: false,
+        }),
+      ).resolves.toMatchObject({ enabled: false });
+    } finally {
+      if (previousProvider === undefined) delete process.env.AGENT_IN_BOX_ROUTER_PROVIDER;
+      else process.env.AGENT_IN_BOX_ROUTER_PROVIDER = previousProvider;
+      if (previousModel === undefined) delete process.env.AGENT_IN_BOX_ROUTER_MODEL;
+      else process.env.AGENT_IN_BOX_ROUTER_MODEL = previousModel;
+    }
+  });
+
+  it("protects partial env pins using the same resolution as the Router runtime", async () => {
+    const previousProvider = process.env.AGENT_IN_BOX_ROUTER_PROVIDER;
+    const previousModel = process.env.AGENT_IN_BOX_ROUTER_MODEL;
+    const secondBase = {
+      baseUrl: "https://second.example.com",
+      api: "anthropic-messages" as const,
+      credentialProviderId: "second-key",
+      models: [{ id: "second-model" }, { id: "second-alt" }],
+      enabled: true,
+    };
+    try {
+      await providers.upsert("second", secondBase);
+
+      // 1) Only envProvider: resolves that provider's first model.
+      process.env.AGENT_IN_BOX_ROUTER_PROVIDER = "second";
+      delete process.env.AGENT_IN_BOX_ROUTER_MODEL;
+      await settings.updateModelSelection({
+        router: { providerId: "first", model: "first-model" },
+      });
+      await expect(
+        resolveEffectiveRouterModel(providers, settings, process.env),
+      ).resolves.toMatchObject({ provider: { id: "second" }, model: { id: "second-model" } });
+      await expect(
+        providers.upsert("second", { ...secondBase, enabled: false }),
+      ).rejects.toMatchObject({ code: "conflict" });
+      await expect(
+        providers.upsert("second", {
+          ...secondBase,
+          models: [{ id: "second-alt" }],
+        }),
+      ).rejects.toMatchObject({ code: "conflict" });
+      await expect(providers.remove("second")).rejects.toMatchObject({ code: "conflict" });
+
+      // 2) Only envModel not offered by saved Router provider: picks first enabled provider offering it.
+      delete process.env.AGENT_IN_BOX_ROUTER_PROVIDER;
+      process.env.AGENT_IN_BOX_ROUTER_MODEL = "second-alt";
+      await expect(
+        resolveEffectiveRouterModel(providers, settings, process.env),
+      ).resolves.toMatchObject({ provider: { id: "second" }, model: { id: "second-alt" } });
+      await expect(
+        providers.upsert("second", {
+          ...secondBase,
+          models: [{ id: "second-model" }],
+        }),
+      ).rejects.toMatchObject({ code: "conflict" });
+      await expect(providers.remove("second")).rejects.toMatchObject({ code: "conflict" });
+
+      // 3) Only envModel offered by saved Router provider: prefers saved Router provider.
+      await providers.upsert("second", secondBase);
+      process.env.AGENT_IN_BOX_ROUTER_MODEL = "shared-choice";
+      await providers.upsert("first", {
+        baseUrl: "https://first.example.com/v1",
+        api: "openai-completions",
+        credentialProviderId: "first-key",
+        models: [{ id: "first-model" }, { id: "shared-choice" }],
+      });
+      await providers.upsert("second", {
+        ...secondBase,
+        models: [{ id: "second-model" }, { id: "second-alt" }, { id: "shared-choice" }],
+      });
+      await settings.updateModelSelection({
+        router: { providerId: "first", model: "first-model" },
+      });
+      await expect(
+        resolveEffectiveRouterModel(providers, settings, process.env),
+      ).resolves.toMatchObject({ provider: { id: "first" }, model: { id: "shared-choice" } });
+      await expect(
+        providers.upsert("first", {
+          baseUrl: "https://first.example.com/v1",
+          api: "openai-completions",
+          credentialProviderId: "first-key",
+          models: [{ id: "first-model" }],
+        }),
+      ).rejects.toMatchObject({ code: "conflict" });
+    } finally {
+      if (previousProvider === undefined) delete process.env.AGENT_IN_BOX_ROUTER_PROVIDER;
+      else process.env.AGENT_IN_BOX_ROUTER_PROVIDER = previousProvider;
+      if (previousModel === undefined) delete process.env.AGENT_IN_BOX_ROUTER_MODEL;
+      else process.env.AGENT_IN_BOX_ROUTER_MODEL = previousModel;
+    }
+  });
+
+  it("makes default Pi (unselected worker) follow the same partial env resolution", async () => {
+    const previousProvider = process.env.AGENT_IN_BOX_ROUTER_PROVIDER;
+    const previousModel = process.env.AGENT_IN_BOX_ROUTER_MODEL;
+    try {
+      await settings.updateModelSelection({
+        worker: null,
+        router: { providerId: "first", model: "first-model" },
+      });
+      await providers.upsert("second", {
+        baseUrl: "https://second.example.com",
+        api: "anthropic-messages",
+        credentialProviderId: "second-key",
+        models: [{ id: "second-model" }, { id: "second-alt" }],
+      });
+
+      process.env.AGENT_IN_BOX_ROUTER_PROVIDER = "second";
+      delete process.env.AGENT_IN_BOX_ROUTER_MODEL;
+      await expect(providers.resolve(undefined, undefined, "worker")).resolves.toMatchObject({
+        provider: { id: "second" },
+        model: { id: "second-model" },
+      });
+      await expect(providers.resolve(undefined, undefined, "router")).resolves.toMatchObject({
+        provider: { id: "second" },
+        model: { id: "second-model" },
+      });
+
+      delete process.env.AGENT_IN_BOX_ROUTER_PROVIDER;
+      process.env.AGENT_IN_BOX_ROUTER_MODEL = "second-alt";
+      const defaultPi = await providers.resolve(undefined, undefined, "worker");
+      const routerModel = await providers.resolve(undefined, undefined, "router");
+      expect(defaultPi).toEqual(routerModel);
+      expect(defaultPi).toMatchObject({
+        provider: { id: "second" },
+        model: { id: "second-alt" },
+      });
+    } finally {
+      if (previousProvider === undefined) delete process.env.AGENT_IN_BOX_ROUTER_PROVIDER;
+      else process.env.AGENT_IN_BOX_ROUTER_PROVIDER = previousProvider;
+      if (previousModel === undefined) delete process.env.AGENT_IN_BOX_ROUTER_MODEL;
+      else process.env.AGENT_IN_BOX_ROUTER_MODEL = previousModel;
+    }
   });
 });

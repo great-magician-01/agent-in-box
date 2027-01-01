@@ -249,27 +249,8 @@ body .model-settings .provider-editor {
   border: 0;
   margin: 0;
 }
-body .provider-key-label {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-body .provider-key-label .sp-check {
-  margin-left: auto;
-  height: auto;
-}
-body .provider-advanced {
-  border-top: 1px solid var(--border);
-  padding-top: 14px;
-}
-body .provider-advanced summary {
-  cursor: pointer;
-  color: var(--text-2);
-  font-size: 13px;
-}
-body .provider-advanced[open] summary {
-  margin-bottom: 14px;
+body .model-settings .provider-editor {
+  min-width: 0;
 }
 body .provider-editor .field {
   min-width: 0;
@@ -310,6 +291,59 @@ body .plugin-manager .row-ctl .select-control {
 
 body .model-settings .model-pick .select-control {
   width: 190px;
+}
+
+body .model-settings .model-default-body {
+  display: grid;
+  gap: 14px;
+}
+
+body .model-settings .model-worker-default {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+body .model-settings .model-worker-default-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+
+body .model-settings .model-worker-modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+}
+
+body .model-settings .mc-radio-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-2);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+body .model-settings .mc-radio-option input[type="radio"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+}
+
+body .model-settings .model-worker-pick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+body .model-settings .model-default-actions {
+  margin-top: 0;
 }
 
 /* ---------- 机器人：能力与诊断 ---------- */

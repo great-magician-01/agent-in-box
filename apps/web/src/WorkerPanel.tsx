@@ -143,10 +143,7 @@ export function WorkerPanel({
         setConfigError(null);
         setModelConfiguration(configuration);
         setProviders(configuration.providers);
-        const fallback = configuration.providers.find((provider) => provider.enabled);
-        const selection = configuration.selection.worker;
-        setWorkerProvider((current) => current || selection?.providerId || fallback?.id || "");
-        setWorkerModel((current) => current || selection?.model || fallback?.models[0]?.id || "");
+        // Leave implicit choices unset so the server resolves the same profile as Router.
       })
       .catch((cause: unknown) => {
         if (active) setConfigError(errorMessage(cause));

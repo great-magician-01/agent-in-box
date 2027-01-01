@@ -1337,15 +1337,24 @@ async function bootstrap(): Promise<void> {
   }
 
   // The local page polls status and only redirects after instance verification.
+  // If the user closes it again, keep the window closed once the service is up.
+  let waitingWindowClosed = false;
   const slowStart = setTimeout(() => {
     if (!startHidden && !isQuitting && !mainWindow && supervisor.getStatus().state === "starting") {
-      mainWindow = createWindow(true);
+      installApplicationMenu();
+      const window = createWindow(true);
+      window.once("closed", () => {
+        waitingWindowClosed = true;
+      });
+      mainWindow = window;
     }
   }, 10_000);
   try {
     await supervisor.start();
   } catch (error) {
-    logger.error("本地控制平面启动失败，界面将显示诊断页", { error: String(error) });
+    if (!isQuitting) {
+      logger.error("本地控制平面启动失败，界面将显示诊断页", { error: String(error) });
+    }
   } finally {
     clearTimeout(slowStart);
   }
@@ -1361,7 +1370,7 @@ async function bootstrap(): Promise<void> {
 
   if (isQuitting) return;
   installApplicationMenu();
-  mainWindow ??= createWindow(!startHidden);
+  mainWindow ??= createWindow(!startHidden && !waitingWindowClosed);
   createTray();
   broadcastStatus();
 

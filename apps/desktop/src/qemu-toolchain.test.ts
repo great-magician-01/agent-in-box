@@ -49,6 +49,25 @@ async function makeBinDirectory(directory: string): Promise<void> {
 }
 
 describe("QemuToolchainManager", () => {
+  it.each([
+    [new Error("net::ERR_CERT_AUTHORITY_INVALID"), /证书校验失败.*ERR_CERT_AUTHORITY_INVALID/],
+    [
+      new TypeError("fetch failed", { cause: { code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE" } }),
+      /证书校验失败/,
+    ],
+    [new DOMException("deadline", "TimeoutError"), /连接超时/],
+  ] as const)("explains download failures: %s", async (error, expected) => {
+    await expect(
+      manager(async () => {
+        throw error;
+      }).install(),
+    ).rejects.toThrow(expected);
+  });
+
+  it("checks redirect destinations before downloading", async () => {
+    const toolchain = manager(async () => Response.redirect("http://example.org/archive"));
+    await expect(toolchain.install()).rejects.toThrow("只允许 HTTPS");
+  });
   it("reports missing, custom and managed toolchains", async () => {
     const toolchain = manager();
     await expect(toolchain.status()).resolves.toMatchObject({ state: "missing" });

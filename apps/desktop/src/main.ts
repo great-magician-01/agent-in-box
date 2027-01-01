@@ -35,6 +35,7 @@ import { ControlPlaneSupervisor } from "./control-plane-supervisor";
 import { CredentialBridge } from "./credential-bridge";
 import { CredentialStore } from "./credential-store";
 import { QemuToolchainManager } from "./qemu-toolchain";
+import { fetchRuntimeAsset } from "./runtime-fetch";
 import { VmSupervisor } from "./vm-supervisor";
 import {
   createControlPlaneShutdownHandler,
@@ -352,6 +353,7 @@ const qemuManager = new QemuToolchainManager({
   dataRoot: desktopDataRoot,
   configPath: path.join(paths.configDirectory, "qemu-runtime.json"),
   logger: logger.child("qemu"),
+  fetchImpl: fetchRuntimeAsset,
   ...(runtimeVerificationKey ? { publicKey: runtimeVerificationKey } : {}),
   requireSignature: app.isPackaged,
 });

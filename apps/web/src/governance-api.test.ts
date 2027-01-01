@@ -131,4 +131,32 @@ describe("governance API client endpoints", () => {
     await api.taskHandoff("task-1");
     expect(calls[0]).toMatchObject({ path: "/api/v1/tasks/task-1/handoff", method: "GET" });
   });
+
+  it("submits human acceptance results and review conclusions to task routes", async () => {
+    stubFetch([]);
+    await api.recordTaskAcceptanceResults("task 1", [
+      { id: "c1", status: "passed", evidence: ["human confirmed"] },
+    ]);
+    expect(calls[0]).toMatchObject({
+      path: "/api/v1/tasks/task%201/acceptance/results",
+      method: "POST",
+      body: [{ id: "c1", status: "passed", evidence: ["human confirmed"] }],
+    });
+
+    stubFetch({});
+    await api.submitTaskReview("task 1", {
+      verdict: "rejected",
+      notes: "补充测试",
+      reworkInstruction: "补齐测试后重跑",
+    });
+    expect(calls[0]).toMatchObject({
+      path: "/api/v1/tasks/task%201/reviews",
+      method: "POST",
+      body: {
+        verdict: "rejected",
+        notes: "补充测试",
+        reworkInstruction: "补齐测试后重跑",
+      },
+    });
+  });
 });

@@ -6,6 +6,7 @@ import type {
   TaskAcceptanceCriterionRecord,
   TaskDecisionRequestRecord,
   TaskHandoffRecord,
+  TaskRecord,
   TaskReviewRecord,
 } from "@agent-in-box/protocol";
 
@@ -28,6 +29,8 @@ const mocks = vi.hoisted(() => {
     taskHandoff: vi.fn(),
     taskDecisions: vi.fn(),
     resolveTaskDecision: vi.fn(),
+    recordTaskAcceptanceResults: vi.fn(),
+    submitTaskReview: vi.fn(),
   };
 });
 
@@ -38,6 +41,8 @@ vi.mock("./api", () => ({
     taskHandoff: mocks.taskHandoff,
     taskDecisions: mocks.taskDecisions,
     resolveTaskDecision: mocks.resolveTaskDecision,
+    recordTaskAcceptanceResults: mocks.recordTaskAcceptanceResults,
+    submitTaskReview: mocks.submitTaskReview,
   },
   ApiRequestError: mocks.ApiRequestError,
 }));
@@ -156,6 +161,13 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.taskDecisions.mockResolvedValue([]);
   mocks.resolveTaskDecision.mockResolvedValue(decision({ status: "approved" }));
+  mocks.recordTaskAcceptanceResults.mockResolvedValue([]);
+  mocks.submitTaskReview.mockResolvedValue({
+    review: review({ reviewer: "human", verdict: "accepted" }),
+    task: { id: "task-1", status: "completed" } as TaskRecord,
+    rework: null,
+    reworkHint: null,
+  });
   mocks.taskAcceptance.mockResolvedValue({
     criteria: [
       criterion(),
@@ -421,5 +433,165 @@ describe("AcceptanceTab", () => {
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
     await waitFor(() => expect(mocks.taskAcceptance).toHaveBeenCalledTimes(2));
     expect(await screen.findByText("报表文件已生成")).toBeTruthy();
+  });
+
+  it("renders online completion evidence with an online heading", async () => {
+    mocks.taskAcceptance.mockResolvedValue({
+      criteria: [criterion()],
+      taskStatus: "awaiting_acceptance",
+      completion: {
+        summary: "在线 Worker 提交了报告",
+        result: { ...completionResult(), offline: false },
+      },
+    });
+    render(<AcceptanceTab taskId="task-1" />);
+
+    expect(await screen.findByText("在线 Worker 提交了报告")).toBeTruthy();
+    expect(screen.getByText("完成证据（在线提交）")).toBeTruthy();
+    expect(screen.queryByText("完成证据（离线 Worker 提交）")).toBeNull();
+  });
+
+  it("closes a needs_human escalation through human accept and refreshes status", async () => {
+    let currentStatus: TaskRecord["status"] = "awaiting_acceptance";
+    let reviews = [
+      review({
+        verdict: "needs_human",
+        notes: "是否允许对外发送需要本人拍板",
+        gaps: ["外部影响"],
+      }),
+    ];
+    mocks.taskAcceptance.mockImplementation(async () => ({
+      criteria: [criterion(), criterion({ id: "c2", method: "human", status: "pending" })],
+      completion: null,
+      taskStatus: currentStatus,
+    }));
+    mocks.taskReviews.mockImplementation(async () => reviews);
+    mocks.submitTaskReview.mockImplementation(
+      async (_taskId: string, body: { verdict: "accepted" | "rejected"; notes?: string }) => {
+        currentStatus = body.verdict === "accepted" ? "completed" : "queued";
+        const created = review({
+          id: "r-human",
+          reviewer: "human",
+          verdict: body.verdict,
+          notes: body.notes ?? null,
+          gaps: [],
+        });
+        reviews = [created, ...reviews];
+        return {
+          review: created,
+          task: { id: "task-1", status: currentStatus } as TaskRecord,
+          rework: null,
+          reworkHint: null,
+        };
+      },
+    );
+
+    render(<AcceptanceTab taskId="task-1" />);
+    const panel = await screen.findByRole("region", { name: "人工验收" });
+    expect(within(panel).getByText("需本人裁决")).toBeTruthy();
+    expect(screen.getAllByText("是否允许对外发送需要本人拍板").length).toBeGreaterThan(0);
+
+    fireEvent.change(within(panel).getByLabelText("验收备注 / 返工说明"), {
+      target: { value: "本人确认不发送外部消息，仅保留本地文件" },
+    });
+    fireEvent.click(within(panel).getByRole("button", { name: "验收通过" }));
+
+    await waitFor(() =>
+      expect(mocks.submitTaskReview).toHaveBeenCalledWith("task-1", {
+        verdict: "accepted",
+        notes: "本人确认不发送外部消息，仅保留本地文件",
+      }),
+    );
+    expect(await screen.findByText("已人工验收通过，任务已完成。")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole("region", { name: "人工验收" })).toBeNull());
+    expect(screen.getAllByText("人工").length).toBeGreaterThan(0);
+  });
+
+  it("supports criterion human pass and human reject with rework instructions", async () => {
+    let currentStatus: TaskRecord["status"] = "awaiting_acceptance";
+    mocks.taskAcceptance.mockImplementation(async () => ({
+      criteria: [criterion({ method: "human", status: "pending", verifiedAt: null })],
+      completion: null,
+      taskStatus: currentStatus,
+    }));
+    mocks.submitTaskReview.mockImplementation(
+      async (_taskId: string, body: { verdict: string; notes?: string }) => {
+        currentStatus = "queued";
+        return {
+          review: review({
+            reviewer: "human",
+            verdict: body.verdict as "rejected",
+            notes: body.notes ?? null,
+          }),
+          task: { id: "task-1", status: currentStatus } as TaskRecord,
+          rework: { disposition: "requeued", taskId: "task-1", status: "queued" },
+          reworkHint: null,
+        };
+      },
+    );
+
+    render(<AcceptanceTab taskId="task-1" />);
+    const panel = await screen.findByRole("region", { name: "人工验收" });
+    fireEvent.click(screen.getByRole("button", { name: "人工通过：报表文件已生成" }));
+    await waitFor(() =>
+      expect(mocks.recordTaskAcceptanceResults).toHaveBeenCalledWith("task-1", [
+        expect.objectContaining({ id: "c1", status: "passed" }),
+      ]),
+    );
+
+    fireEvent.change(within(panel).getByLabelText("验收备注 / 返工说明"), {
+      target: { value: "请重新导出并校验行数" },
+    });
+    fireEvent.click(within(panel).getByRole("button", { name: "拒绝并返工" }));
+    await waitFor(() =>
+      expect(mocks.submitTaskReview).toHaveBeenCalledWith("task-1", {
+        verdict: "rejected",
+        notes: "请重新导出并校验行数",
+        reworkInstruction: "请重新导出并校验行数",
+      }),
+    );
+    expect(await screen.findByText(/已拒绝验收并安排返工/)).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole("region", { name: "人工验收" })).toBeNull());
+  });
+
+  it("shows backend gate errors when human verdict is refused", async () => {
+    mocks.taskAcceptance.mockResolvedValue({
+      criteria: [criterion({ status: "pending" })],
+      taskStatus: "awaiting_acceptance",
+      completion: null,
+    });
+    mocks.submitTaskReview.mockRejectedValueOnce(
+      new Error("必需验收标准尚未全部通过：报表文件已生成"),
+    );
+
+    render(<AcceptanceTab taskId="task-1" />);
+    const panel = await screen.findByRole("region", { name: "人工验收" });
+    fireEvent.click(within(panel).getByRole("button", { name: "验收通过" }));
+    expect(await screen.findByText(/必需验收标准尚未全部通过/)).toBeTruthy();
+    expect(screen.getByRole("region", { name: "人工验收" })).toBeTruthy();
+  });
+
+  it("disables human verdict buttons while completion evidence is unreachable", async () => {
+    mocks.taskAcceptance.mockResolvedValue({
+      criteria: [criterion({ status: "pending" })],
+      taskStatus: "awaiting_acceptance",
+      completion: {
+        summary: "Worker 已提交，等待宿主恢复连接",
+        result: { ...completionResult({ verified: false }), unreachable: true },
+      },
+    });
+
+    render(<AcceptanceTab taskId="task-1" />);
+    const panel = await screen.findByRole("region", { name: "人工验收" });
+    expect(screen.getByText(/证据暂不可达期间不可验收通过或拒绝返工/)).toBeTruthy();
+    const acceptButton = within(panel).getByRole("button", {
+      name: "验收通过",
+    }) as HTMLButtonElement;
+    const rejectButton = within(panel).getByRole("button", {
+      name: "拒绝并返工",
+    }) as HTMLButtonElement;
+    expect(acceptButton.disabled).toBe(true);
+    expect(rejectButton.disabled).toBe(true);
+    expect(mocks.submitTaskReview).not.toHaveBeenCalled();
   });
 });

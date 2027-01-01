@@ -174,6 +174,8 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
       offlineOutboxBackfillDone: false,
       lastOfflineSweepAt: 0,
       offlinePending: new Map(),
+      decisionDeliveryInFlight: new Set<string>(),
+      decisionDeliveredKeys: new Set<string>(),
     };
     this.tickTask = new PeriodicTask({
       name: "workers.reconcile",

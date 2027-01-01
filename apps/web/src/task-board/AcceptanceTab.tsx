@@ -1,5 +1,5 @@
 /* eslint-disable react-hooks/set-state-in-effect -- task acceptance snapshot loads from server */
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useEffect, useId, useState } from "react";
 import type {
   AcceptanceCriterionStatus,
   AcceptanceMethod,
@@ -9,6 +9,7 @@ import type {
   TaskDecisionRequestStatus,
   TaskHandoffContent,
   TaskHandoffRecord,
+  TaskRecord,
   TaskReviewer,
   TaskReviewRecord,
   TaskReviewVerdict,
@@ -124,6 +125,7 @@ function describeGap(gap: unknown, index: number): string {
 interface AcceptanceSnapshot {
   criteria: TaskAcceptanceCriterionRecord[];
   completion: TaskAcceptanceCompletion | null;
+  taskStatus: TaskRecord["status"] | null;
   reviews: TaskReviewRecord[];
   handoff: TaskHandoffRecord | null;
   decisions: TaskDecisionRequestRecord[];
@@ -136,12 +138,18 @@ export function AcceptanceTab({
   taskId: string;
   revision?: number;
 }): React.JSX.Element {
+  const notesId = useId();
   const [snapshot, setSnapshot] = useState<AcceptanceSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [decisionError, setDecisionError] = useState<string | null>(null);
+  const [reviewNotes, setReviewNotes] = useState("");
+  const [reviewBusy, setReviewBusy] = useState(false);
+  const [criterionBusyId, setCriterionBusyId] = useState<string | null>(null);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [reviewSuccess, setReviewSuccess] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -157,6 +165,7 @@ export function AcceptanceTab({
         setSnapshot({
           criteria: acceptance.criteria,
           completion: acceptance.completion,
+          taskStatus: acceptance.taskStatus ?? null,
           reviews,
           handoff,
           decisions,
@@ -193,6 +202,61 @@ export function AcceptanceTab({
       });
   };
 
+  const recordCriterion = (
+    criterion: TaskAcceptanceCriterionRecord,
+    status: "passed" | "waived",
+  ): void => {
+    setCriterionBusyId(criterion.id);
+    setReviewError(null);
+    setReviewSuccess(null);
+    api
+      .recordTaskAcceptanceResults(taskId, [
+        {
+          id: criterion.id,
+          status,
+          evidence: [status === "passed" ? "人工在验收页确认通过" : "人工在验收页确认豁免"],
+        },
+      ])
+      .then(() => {
+        setReloadNonce((value) => value + 1);
+      })
+      .catch((cause: unknown) => {
+        setReviewError(apiErrorMessage(cause, "更新验收标准结果失败，请稍后重试。"));
+      })
+      .finally(() => {
+        setCriterionBusyId(null);
+      });
+  };
+
+  const submitHumanReview = (verdict: "accepted" | "rejected"): void => {
+    if (reviewBusy) return;
+    setReviewBusy(true);
+    setReviewError(null);
+    setReviewSuccess(null);
+    const trimmedNotes = reviewNotes.trim();
+    api
+      .submitTaskReview(taskId, {
+        verdict,
+        ...(trimmedNotes ? { notes: trimmedNotes } : {}),
+        ...(verdict === "rejected" && trimmedNotes ? { reworkInstruction: trimmedNotes } : {}),
+      })
+      .then((settlement) => {
+        setReviewNotes("");
+        setReviewSuccess(
+          settlement.review.verdict === "accepted"
+            ? "已人工验收通过，任务已完成。"
+            : `已拒绝验收并安排返工（当前状态：${settlement.task.status}）。`,
+        );
+        setReloadNonce((value) => value + 1);
+      })
+      .catch((cause: unknown) => {
+        setReviewError(apiErrorMessage(cause, "提交人工验收结论失败，请稍后重试。"));
+      })
+      .finally(() => {
+        setReviewBusy(false);
+      });
+  };
+
   if (snapshot === null) {
     return loading ? (
       <LoadingState label="正在读取任务验收信息…" />
@@ -213,14 +277,26 @@ export function AcceptanceTab({
     ...snapshot.decisions.filter((decision) => decision.status === "pending"),
     ...snapshot.decisions.filter((decision) => decision.status !== "pending"),
   ];
+  const canHumanReview = snapshot.taskStatus === "awaiting_acceptance";
+  const needsHumanDecision = canHumanReview && latestReview?.verdict === "needs_human";
+  const completionUnreachable = Boolean(
+    completion && (completion.result as { unreachable?: boolean } | null)?.unreachable === true,
+  );
 
   return (
     <div className="acceptance-tab">
       {error ? <ErrorState title="部分验收信息刷新未完成" message={error} onRetry={retry} /> : null}
+      {reviewSuccess ? (
+        <p className="acceptance-notes" role="status">
+          {reviewSuccess}
+        </p>
+      ) : null}
 
       {completion ? (
         <section className="tasks-subsection" aria-label="完成证据">
-          <h3>完成证据（离线 Worker 提交）</h3>
+          <h3>
+            {completion.result.offline ? "完成证据（离线 Worker 提交）" : "完成证据（在线提交）"}
+          </h3>
           <div className="acceptance-review">
             <div className="acceptance-item-meta">
               <span className={pillClass(completion.result.verified ? "ok" : "bad")}>
@@ -229,6 +305,11 @@ export function AcceptanceTab({
               <span className="pill">Worker：{completion.result.workerId}</span>
               <span className="xs muted">核验于 {formatDate(completion.result.verifiedAt)}</span>
             </div>
+            {completionUnreachable ? (
+              <p className="acceptance-notes">
+                完成证据暂不可达，宿主正在退避重试核验；证据恢复前不能验收通过、拒绝或返工，任务保持待验收。
+              </p>
+            ) : null}
             <p className="acceptance-notes">{completion.summary.trim() || "—"}</p>
             {completion.result.detail?.trim() ? (
               <p className="acceptance-notes">{completion.result.detail}</p>
@@ -307,11 +388,88 @@ export function AcceptanceTab({
                     <span className="xs muted">验证于 {formatDate(criterion.verifiedAt)}</span>
                   ) : null}
                 </div>
+                {canHumanReview ? (
+                  <div className="acceptance-item-meta">
+                    {criterion.status !== "passed" ? (
+                      <button
+                        type="button"
+                        aria-label={`人工通过：${criterion.statement}`}
+                        disabled={reviewBusy || criterionBusyId === criterion.id}
+                        onClick={() => recordCriterion(criterion, "passed")}
+                      >
+                        人工通过
+                      </button>
+                    ) : null}
+                    {criterion.status !== "waived" && criterion.method !== "human" ? (
+                      <button
+                        type="button"
+                        aria-label={`人工豁免：${criterion.statement}`}
+                        disabled={reviewBusy || criterionBusyId === criterion.id}
+                        onClick={() => recordCriterion(criterion, "waived")}
+                      >
+                        豁免
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
               </li>
             ))}
           </ol>
         )}
       </section>
+
+      {canHumanReview ? (
+        <section className="tasks-subsection" aria-label="人工验收">
+          <h3>人工验收</h3>
+          <div className="acceptance-review">
+            <div className="acceptance-item-meta">
+              <span className={pillClass(needsHumanDecision ? "warn" : "")}>
+                {needsHumanDecision ? "需本人裁决" : "待验收"}
+              </span>
+              <span className="xs muted">任务当前处于待验收状态</span>
+            </div>
+            <p className="acceptance-notes">
+              {needsHumanDecision
+                ? "Router 已将本次验收升级给本人拍板。请核对上方证据与验收标准，给出验收通过或拒绝返工结论；也可先逐条处理上面的标准结果。"
+                : "Worker 提交完成不代表任务完成。本人可直接给出验收结论，或等待 Router 审查。"}
+            </p>
+            {completionUnreachable ? (
+              <p className="acceptance-notes">
+                证据暂不可达期间不可验收通过或拒绝返工；如必须调整，可取消任务或等待证据恢复。
+              </p>
+            ) : null}
+            {reviewError ? <ErrorState title="人工验收未完成" message={reviewError} /> : null}
+            <label className="acceptance-label" htmlFor={notesId}>
+              验收备注 / 返工说明
+            </label>
+            <textarea
+              id={notesId}
+              rows={3}
+              maxLength={2000}
+              placeholder="填写验收依据；拒绝返工时写明具体修改要求（留空则按差距自动返工）"
+              value={reviewNotes}
+              disabled={reviewBusy}
+              onChange={(event) => setReviewNotes(event.target.value)}
+            />
+            <div className="acceptance-item-meta">
+              <button
+                type="button"
+                disabled={reviewBusy || completionUnreachable}
+                onClick={() => submitHumanReview("accepted")}
+              >
+                {reviewBusy ? "提交中…" : "验收通过"}
+              </button>
+              <button
+                type="button"
+                disabled={reviewBusy || completionUnreachable}
+                onClick={() => submitHumanReview("rejected")}
+              >
+                拒绝并返工
+              </button>
+            </div>
+          </div>
+        </section>
+      ) : null}
 
       <section className="tasks-subsection" aria-label="决策请求">
         <h3>决策请求</h3>

@@ -27,7 +27,6 @@ import {
   MODEL_ANALYTICS_RANGES,
   isAcceptanceCriterionStatus,
   isAcceptanceMethod,
-  isOfflineCompletionResult,
   isRouterDecisionConfidence,
   isTaskDecisionRequestStatus,
   isRouterPrincipleScope,
@@ -49,7 +48,11 @@ import { KYSELY } from "../persistence/tokens";
 import { TaskService } from "../persistence/services/task-service";
 import { WorkerRegistryService } from "../workers/worker-registry.service";
 import { WorkerRuntimeService } from "../workers/worker-runtime.service";
-import { workerToolSpecs } from "./router-worker-tools";
+import { environmentToolSpecs, workerToolSpecs } from "./router-worker-tools";
+import {
+  ROUTER_ENVIRONMENT_TOOL_DEPS,
+  type RouterEnvironmentToolDeps,
+} from "./router-environment-tools";
 
 export interface RouterToolContext {
   conversationId: string;
@@ -104,6 +107,9 @@ export class RouterToolService {
     @Optional() private readonly profiles?: AgentProfileService,
     @Optional() private readonly decisionRequests?: DecisionRequestService,
     @Optional() private readonly routing?: AgentRoutingService,
+    @Optional()
+    @Inject(ROUTER_ENVIRONMENT_TOOL_DEPS)
+    private readonly environment?: RouterEnvironmentToolDeps,
   ) {
     this.tools = new Map(
       [
@@ -142,6 +148,7 @@ export class RouterToolService {
               ...(this.routing ? { routing: this.routing } : {}),
             })
           : []),
+        ...(this.environment ? environmentToolSpecs(this.environment) : []),
       ].map((spec) => [spec.definition.name, spec]),
     );
   }
@@ -545,7 +552,7 @@ export class RouterToolService {
       definition: {
         name: "create_task",
         description:
-          "Create a durable task for a project. If vmId is omitted, the project's primary VM is used (or the target Worker's VM when targetWorkerId is set). Prefer reusing an existing Worker after calling list_active_workers; pass targetWorkerId so only that Worker can claim the task (you can also use assign_task).",
+          "Create a durable task for a project. If vmId is omitted, the project's primary VM is used (or the target Worker's VM when targetWorkerId is set). Prefer reusing an existing Worker after calling list_active_workers; pass targetWorkerId so only that Worker can claim the task (you can also use assign_task). Pass criteria to persist concrete acceptance standards atomically with creation; otherwise baseline standards are generated before claim. Supplement later with set_acceptance_criteria (mode=append or replace before results).",
         parameters: {
           type: "object",
           properties: {
@@ -561,6 +568,23 @@ export class RouterToolService {
             dependsOn: { type: "array", items: { type: "string" } },
             parentTaskId: { type: "string" },
             idempotencyKey: { type: "string" },
+            criteria: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  statement: { type: "string" },
+                  method: {
+                    type: "string",
+                    enum: ["file", "process", "command", "screenshot", "human", "review"],
+                  },
+                  spec: { type: "object" },
+                  required: { type: "boolean" },
+                },
+                required: ["statement", "method"],
+                additionalProperties: false,
+              },
+            },
           },
           required: ["projectId", "objective"],
           additionalProperties: false,
@@ -569,6 +593,8 @@ export class RouterToolService {
       handler: async (args, context) => {
         const projectId = requiredString(args, "projectId", MAX_COMPACT_TEXT);
         const objective = requiredString(args, "objective", MAX_TEXT);
+        const criteria =
+          args.criteria === undefined ? undefined : parseAcceptanceCriteria(args.criteria);
         const requestedVmId = optionalString(args, "vmId");
         const targetWorkerId = optionalString(args, "targetWorkerId");
         const targetWorker = targetWorkerId ? await this.requireWorker(targetWorkerId) : undefined;
@@ -615,6 +641,7 @@ export class RouterToolService {
           ...(targetWorkerId ? { targetWorkerId } : {}),
           dependsOn,
           idempotencyKey,
+          ...(criteria ? { criteria } : {}),
         });
         if (targetWorkerId && result.task.status === "queued") {
           this.workers.requestTick?.();
@@ -634,7 +661,7 @@ export class RouterToolService {
       definition: {
         name: "assign_task",
         description:
-          "Create a task explicitly scoped to an existing Worker's project and VM. The Worker claims it when idle; this never bypasses the VM queue.",
+          "Create a task explicitly scoped to an existing Worker's project and VM. Pass criteria for concrete acceptance standards written atomically before queueing (otherwise baseline standards are generated at claim); supplement with set_acceptance_criteria. The Worker claims it when idle; this never bypasses the VM queue.",
         parameters: {
           type: "object",
           properties: {
@@ -642,6 +669,23 @@ export class RouterToolService {
             objective: { type: "string" },
             priority: { type: "number" },
             dependsOn: { type: "array", items: { type: "string" } },
+            criteria: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  statement: { type: "string" },
+                  method: {
+                    type: "string",
+                    enum: ["file", "process", "command", "screenshot", "human", "review"],
+                  },
+                  spec: { type: "object" },
+                  required: { type: "boolean" },
+                },
+                required: ["statement", "method"],
+                additionalProperties: false,
+              },
+            },
           },
           required: ["workerId", "objective"],
           additionalProperties: false,
@@ -652,6 +696,8 @@ export class RouterToolService {
         const objective = requiredString(args, "objective", MAX_TEXT);
         const dependsOn = optionalStringArray(args, "dependsOn");
         const priority = optionalNumber(args, "priority") ?? 0;
+        const criteria =
+          args.criteria === undefined ? undefined : parseAcceptanceCriteria(args.criteria);
         const result = await this.tasks.create({
           projectId: worker.projectId,
           vmId: worker.vmId,
@@ -661,6 +707,7 @@ export class RouterToolService {
           priority,
           targetWorkerId: worker.id,
           dependsOn,
+          ...(criteria ? { criteria } : {}),
           idempotencyKey: `router:${context.conversationId}:assign:${sha256(
             JSON.stringify({
               call: context.toolCallId ?? randomUUID(),
@@ -1004,11 +1051,12 @@ export class RouterToolService {
       definition: {
         name: "set_acceptance_criteria",
         description:
-          "Set or replace a task's acceptance criteria before dispatching implementation work, so completion is verified against concrete methods instead of a subjective impression.",
+          "Set or supplement a task's acceptance criteria so completion is verified against concrete methods. Default mode=replace replaces optional pending criteria only while no results or reviews exist and NEVER removes, downgrades or changes any existing required or human-method criterion (those must stay in criteria). Use mode=append to add concrete criteria without touching existing criteria or results. Human-method criteria must be verified by a human.",
         parameters: {
           type: "object",
           properties: {
             taskId: { type: "string" },
+            mode: { type: "string", enum: ["replace", "append"] },
             criteria: {
               type: "array",
               items: {
@@ -1033,8 +1081,15 @@ export class RouterToolService {
       },
       handler: async (args) => {
         const taskId = requiredString(args, "taskId", MAX_COMPACT_TEXT);
+        const mode = optionalString(args, "mode") ?? "replace";
+        if (mode !== "replace" && mode !== "append") {
+          throw new PersistenceError("validation_failed", "mode 必须是 replace 或 append");
+        }
         const criteria = parseAcceptanceCriteria(args.criteria);
-        const records = await this.requireAcceptance().setCriteria(taskId, criteria);
+        const records = await this.requireAcceptance().setCriteria(taskId, criteria, {
+          mode,
+          actor: "router",
+        });
         return { taskId, criteria: records.map(compactCriterion) };
       },
     };
@@ -1045,7 +1100,7 @@ export class RouterToolService {
       definition: {
         name: "record_acceptance_results",
         description:
-          "Record evidence-backed results for a task's acceptance criteria after checking the Worker's output. Mark each criterion passed, failed, waived or pending and attach supporting evidence.",
+          "Record evidence-backed results for a task's acceptance criteria after checking the Worker's output. Router may mark non-human criteria passed only with non-empty evidence, or failed/pending; Router cannot mark human-method criteria passed and cannot waive required or human-method criteria (those require a human decision).",
         parameters: {
           type: "object",
           properties: {
@@ -1071,7 +1126,9 @@ export class RouterToolService {
       handler: async (args) => {
         const taskId = requiredString(args, "taskId", MAX_COMPACT_TEXT);
         const results = parseAcceptanceResults(args.results);
-        const records = await this.requireAcceptance().recordResults(taskId, results);
+        const records = await this.requireAcceptance().recordResults(taskId, results, {
+          actor: "router",
+        });
         return { taskId, criteria: records.map(compactCriterion) };
       },
     };
@@ -1114,7 +1171,7 @@ export class RouterToolService {
       definition: {
         name: "review_task",
         description:
-          "Review a task against its acceptance criteria when it completes. Before accepted, record criterion results with record_acceptance_results so required criteria pass and offline host evidence is verified. On rejected, pass concrete gaps and a reworkInstruction: offline or blocked tasks are requeued with the rework instructions, while live non-offline tasks receive a follow-up.",
+          "Review an awaiting_acceptance task against its criteria and verified evidence (or reject an already-blocked task to requeue it). Before accepted, record criterion results with record_acceptance_results so required and human-verified criteria pass and host evidence is verified. On rejected, online and offline tasks are uniformly requeued atomically with persisted rework instructions (reworkInstruction, notes or gaps supply them). On needs_human, the task stays awaiting_acceptance and a human closes it in the acceptance UI/API. When completion evidence is unreachable, accepted and rejected are both refused so the task stays awaiting_acceptance while verification retries. Review, status transition and events commit in one transaction.",
         parameters: {
           type: "object",
           properties: {
@@ -1137,127 +1194,29 @@ export class RouterToolService {
         const gaps = optionalUnknownArray(args, "gaps", 20);
         const notes = optionalText(args, "notes", 2000);
         const reworkInstruction = optionalInstruction(args, "reworkInstruction", MAX_TEXT);
-        const currentTask = await this.tasks.get(taskId).catch(() => null);
-        if (verdict === "accepted") {
-          const criteria = await this.requireAcceptance().listCriteria(taskId);
-          const unmetRequired = criteria.filter(
-            (criterion) =>
-              criterion.required && criterion.status !== "passed" && criterion.status !== "waived",
-          );
-          if (unmetRequired.length > 0) {
-            const detail = unmetRequired
-              .map((criterion) => `${criterion.statement}（${criterion.status}）`)
-              .join("；")
-              .slice(0, 500);
-            throw new PersistenceError(
-              "conflict",
-              `必需验收标准尚未全部通过：${detail}；请先用 record_acceptance_results 记录核验结果，或给出 rejected`,
-            );
-          }
-          if (currentTask && isOfflineCompletionResult(currentTask.result)) {
-            const result = currentTask.result as typeof currentTask.result & {
-              unreachable?: boolean;
-            };
-            const evidence = Array.isArray(result.evidence) ? result.evidence : [];
-            const evidencePassed =
-              result.verified === true &&
-              evidence.length > 0 &&
-              evidence.every(
-                (item) =>
-                  typeof item === "object" &&
-                  item !== null &&
-                  (item as { verified?: unknown }).verified === true,
-              );
-            if (!evidencePassed) {
-              if (result.unreachable === true) {
-                throw new PersistenceError(
-                  "conflict",
-                  "离线完成证据暂不可达，宿主正在退避重试核验；请保持待验收稍后重试，或给出 rejected 并列出缺口",
-                );
-              }
-              throw new PersistenceError(
-                "conflict",
-                "离线完成证据未通过核验，不能验收通过；请给出 rejected 并列出缺口",
-              );
-            }
-          }
-        }
-        const review = await this.requireAcceptance().review(taskId, {
+        const settlement = await this.requireAcceptance().reviewAndSettle(this.tasks, taskId, {
           reviewer: "router",
           verdict: verdict as TaskReviewVerdict,
           ...(gaps !== undefined ? { gaps } : {}),
           ...(notes !== undefined ? { notes } : {}),
+          ...(reworkInstruction !== undefined ? { reworkInstruction } : {}),
         });
-        // A task waiting for acceptance is settled only by an explicit review.
-        if (currentTask?.status === "awaiting_acceptance") {
-          if (verdict === "accepted") {
-            await this.tasks.acceptTask(taskId);
-          } else if (verdict === "rejected") {
-            await this.tasks.rejectTask(taskId, notes ?? "验收未通过");
+        if (settlement.rework) {
+          // State, review and task.rework_requested are already durable; never
+          // turn a committed review into a tool failure if tick scheduling fails.
+          try {
+            this.workers.requestTick?.();
+          } catch {
+            // Worker heartbeat will still claim the queued task.
           }
         }
-        let rework: Record<string, unknown> | null = null;
-        let reworkHint: string | null = null;
-        let outcome: string = verdict === "accepted" ? "accepted" : verdict;
-        if (verdict === "rejected") {
-          const afterReviewTask = (await this.tasks.get(taskId).catch(() => null)) ?? currentTask;
-          const priorStatus = currentTask?.status ?? null;
-          const offlineCompletion = Boolean(
-            (afterReviewTask && isOfflineCompletionResult(afterReviewTask.result)) ||
-            (currentTask && isOfflineCompletionResult(currentTask.result)),
-          );
-          const useRequeue =
-            reworkInstruction !== undefined &&
-            afterReviewTask?.status === "blocked" &&
-            (offlineCompletion || priorStatus === "blocked" || !afterReviewTask.assignedWorkerId);
-          if (useRequeue && afterReviewTask && reworkInstruction) {
-            // Offline rejections and already-blocked tasks cannot take a Worker
-            // follow-up: requeue via requeue() with persisted rework instructions.
-            const requeued = await this.tasks.requeue(taskId, { reworkInstruction });
-            rework = {
-              disposition: "requeued",
-              taskId: requeued.id,
-              status: requeued.status,
-            };
-            outcome = "requeued";
-          } else if (reworkInstruction && afterReviewTask?.assignedWorkerId) {
-            const task = afterReviewTask;
-            try {
-              rework = await this.queueFollowUp(task, reworkInstruction);
-              outcome = "rework_follow_up";
-            } catch (error) {
-              if (!(error instanceof PersistenceError)) throw error;
-              const latest = await this.tasks.get(taskId).catch(() => null);
-              if (latest?.status !== "blocked") throw error;
-              const requeued = await this.tasks.requeue(taskId, { reworkInstruction });
-              rework = {
-                disposition: "requeued",
-                taskId: requeued.id,
-                status: requeued.status,
-              };
-              outcome = "requeued";
-            }
-          } else if (offlineCompletion && afterReviewTask?.status === "blocked") {
-            reworkHint =
-              "离线拒绝未提供 reworkInstruction，任务保持 blocked；请携带 reworkInstruction 再次调用 review_task 重新排队返工";
-          }
-        }
-        const settledTask = await this.tasks.get(taskId).catch(() => currentTask);
-        await this.tasks
-          .recordWorkerEvent(taskId, "task.review_completed", {
-            taskId,
-            projectId: settledTask?.projectId ?? currentTask?.projectId ?? null,
-            vmId: settledTask?.vmId ?? currentTask?.vmId ?? null,
-            workerId: settledTask?.assignedWorkerId ?? currentTask?.assignedWorkerId ?? null,
-            reviewId: review.id,
-            verdict,
-            outcome,
-            notes: review.notes,
-            gaps: review.gaps,
-            reworkInstruction: reworkInstruction ?? null,
-          })
-          .catch(() => undefined);
-        return { review: compactReview(review), rework, reworkHint };
+        return {
+          review: compactReview(settlement.review),
+          rework: settlement.rework,
+          reworkHint: settlement.reworkHint,
+          status: settlement.task.status,
+          task: compactTask(settlement.task),
+        };
       },
     };
   }

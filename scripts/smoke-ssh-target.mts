@@ -619,6 +619,10 @@ async function main(): Promise<void> {
         task?: { status?: string; latestSummary?: string; errorMessage?: string };
       }>(`/api/v1/tasks/${task1Id}`);
       const status = detail.body.task?.status ?? "";
+      if (status === "awaiting_acceptance") {
+        task1Status = status;
+        break;
+      }
       if (
         status === "completed" ||
         status === "blocked" ||
@@ -637,9 +641,42 @@ async function main(): Promise<void> {
     }
     assert.equal(
       task1Status,
-      "completed",
-      `任务1应在限时内 completed，当前 ${task1Status}\nCP LOG:\n${cpLog.slice(-8000)}`,
+      "awaiting_acceptance",
+      `任务1提交 task_complete 后应进入 awaiting_acceptance，当前 ${task1Status}\nCP LOG:\n${cpLog.slice(-8000)}`,
     );
+
+    // Unified online/offline acceptance: human verifies criteria and accepts via
+    // HTTP before the task becomes completed and dependents can unlock.
+    const acceptanceView = await api<{ criteria?: Array<{ id: string }> }>(
+      `/api/v1/tasks/${task1Id}/acceptance`,
+    );
+    const criteriaRows = acceptanceView.body.criteria ?? [];
+    assert.ok(criteriaRows.length > 0, "待验收任务应有验收标准");
+    const recordedResults = await post(`/api/v1/tasks/${task1Id}/acceptance/results`, {
+      results: criteriaRows.map((criterion) => ({
+        id: criterion.id,
+        status: "passed",
+        evidence: ["smoke 已核对远端证据与产物"],
+      })),
+    });
+    assert.ok(
+      recordedResults.status === 200 || recordedResults.status === 201,
+      JSON.stringify(recordedResults.body),
+    );
+    const humanReview = await post<{
+      review?: { reviewer?: string; verdict?: string };
+      task?: { status?: string };
+    }>(`/api/v1/tasks/${task1Id}/reviews`, {
+      verdict: "accepted",
+      notes: "smoke 人工验收通过",
+    });
+    assert.ok(
+      humanReview.status === 200 || humanReview.status === 201,
+      JSON.stringify(humanReview.body),
+    );
+    assert.equal(humanReview.body.review?.reviewer, "human");
+    assert.equal(humanReview.body.task?.status, "completed");
+    task1Status = humanReview.body.task.status;
     assert.ok(
       approvedActionTypes.includes("bash"),
       `应有 bash 审批记录，实际 ${approvedActionTypes.join(",")}`,
@@ -689,6 +726,10 @@ async function main(): Promise<void> {
 
     // 4. Human interactive terminal exclusive takeover over real SSH PTY.
     phase2Hang = true;
+    await waitForCondition(async () => {
+      const currentWorker = await api<{ status?: string }>(`/api/v1/workers/${workerId}`);
+      return currentWorker.body.status === "idle";
+    }, 30_000);
     const prompt2 = await post<{ taskId: string }>(
       `/api/v1/workers/${workerId}/prompt`,
       { text: "运行一个持续进程观察接管" },

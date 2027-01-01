@@ -11,12 +11,20 @@ import {
   detachActive,
   failWorker,
   markOfflineDisconnected,
+  normalizeOfflineBudgetMs,
+  offlineBudgetMs,
   offlineLeaseTtlMs,
   retryUnreachableOfflineVerifications,
   subscribeActive,
 } from "./lifecycle";
-import { ensureUserMessage, followUpWorker, markInputs } from "./messages";
-import { errorMessage, forEachWithConcurrency } from "./shared";
+import { handleDecisionResolvedOutbox, reconcileTaskDecisions } from "./decisions";
+import { ensureUserMessage, markInputs } from "./messages";
+import {
+  bestEffort,
+  decisionAlreadyRecorded,
+  errorMessage,
+  forEachWithConcurrency,
+} from "./shared";
 import type { OutboxMessage } from "../../persistence/repositories/outbox-repository";
 import type { ActiveWorker, WorkerRuntimeContext } from "./types";
 import type { StagedTaskAttachments } from "../../tasks/task-file.service";
@@ -360,6 +368,8 @@ async function claimAndRun(
     active.pausedAt = null;
     active.decisionPending = false;
     active.completionRequestId = null;
+    active.budgetExhausted = false;
+    active.completionRequestIds?.clear();
     active.lastLeaseRenewAt = Date.now();
     await Promise.all([
       ctx.tokens.bindTask(active.tokenId, claimed.id, executionAttempt),
@@ -378,6 +388,14 @@ async function claimAndRun(
           .where("vm_id", "=", worker.vmId)
           .executeTakeFirst()
       : undefined;
+    const isOfflineWorker = active.offline || worker.capabilitySet.includes("offline");
+    const cuaStartOptions = isOfflineWorker
+      ? { maxDurationMs: await offlineBudgetMs(ctx, worker.vmId), requiresObservation: false }
+      : isRemoteWorker
+        ? { maxDurationMs: remoteCfg?.max_duration_ms ?? 1_800_000, requiresObservation: false }
+        : isHeadlessWorker
+          ? { requiresObservation: false }
+          : {};
     await ctx.cua.startExecution(
       {
         taskId: claimed.id,
@@ -385,11 +403,7 @@ async function claimAndRun(
         vmId: worker.vmId,
         executionAttempt,
       },
-      isRemoteWorker
-        ? { maxDurationMs: remoteCfg?.max_duration_ms ?? 1_800_000, requiresObservation: false }
-        : isHeadlessWorker
-          ? { requiresObservation: false }
-          : {},
+      cuaStartOptions,
     );
     await ctx.workers.updateRuntime(worker.id, {
       status: "running",
@@ -791,7 +805,6 @@ type OfflineOutboxOutcome = "handled" | "busy" | "failed";
 const OFFLINE_OUTBOX_MAX_ATTEMPTS = 5;
 const OFFLINE_OUTBOX_PAGE_SIZE = 200;
 const OFFLINE_PENDING_MAX_AGE_MS = 30 * 60_000;
-const OFFLINE_STARTUP_DECISION_WINDOW_MS = 2 * 60 * 60_000;
 /** Active disconnected Workers are swept only after this grace period. */
 const OFFLINE_SWEEP_DISCONNECT_GRACE_MS = 15_000;
 
@@ -801,68 +814,6 @@ function isRelevantOfflineTopic(topic: string): boolean {
     topic === "ssh.offline_reconnected" ||
     topic === "task.decision_resolved"
   );
-}
-
-const DECISION_FOLLOW_UP_EVENT_TYPES: string[] = [
-  "worker.decision_follow_up",
-  "worker.decision_follow_up_skipped",
-];
-
-/**
- * True when the task already records a delivery or an explicit skip for this
- * decision, so a startup scan replaying the Outbox never delivers it twice.
- */
-async function decisionAlreadyRecorded(
-  ctx: WorkerRuntimeContext,
-  taskId: string,
-  decisionId: string | null,
-): Promise<boolean> {
-  if (!decisionId) return false;
-  const rows = await ctx.db
-    .selectFrom("task_events")
-    .select(["payload_json"])
-    .where("task_id", "=", taskId)
-    .where("type", "in", DECISION_FOLLOW_UP_EVENT_TYPES)
-    .execute();
-  for (const row of rows) {
-    try {
-      const payload = JSON.parse(row.payload_json) as { decisionId?: unknown };
-      if (payload.decisionId === decisionId) return true;
-    } catch {
-      // Ignore malformed historical payloads.
-    }
-  }
-  return false;
-}
-
-/** Records why a decision older than the restart window was not delivered. */
-async function recordRestartWindowExceeded(
-  ctx: WorkerRuntimeContext,
-  message: OutboxMessage,
-): Promise<void> {
-  const payload =
-    typeof message.payload === "object" && message.payload !== null
-      ? (message.payload as Record<string, unknown>)
-      : {};
-  const taskId = typeof payload.taskId === "string" ? payload.taskId : null;
-  const decisionId = typeof payload.decisionId === "string" ? payload.decisionId : null;
-  if (!taskId) {
-    ctx.logger.warn(`启动补扫丢弃超出重启窗口的决策事件（id=${message.id}）：缺少任务标识`);
-    return;
-  }
-  if (await decisionAlreadyRecorded(ctx, taskId, decisionId)) return;
-  await ctx.tasks
-    .recordWorkerEvent(taskId, "worker.decision_follow_up_skipped", {
-      decisionId,
-      requestId: typeof payload.requestId === "string" ? payload.requestId : null,
-      approve: payload.approve === true,
-      reason: "restart_window_exceeded",
-    })
-    .catch((error: unknown) => {
-      ctx.logger.warn(
-        `记录超出重启窗口的决策跳过事件失败（id=${message.id}）：${errorMessage(error)}`,
-      );
-    });
 }
 
 /**
@@ -884,15 +835,16 @@ async function backfillOfflineOutbox(ctx: WorkerRuntimeContext): Promise<void> {
     for (const message of page) {
       lastId = Math.max(lastId, message.id);
       const afterStartup = message.id > ctx.state.offlineStartupBoundaryId;
-      if (message.topic === "task.decision_resolved" && !afterStartup) {
-        const created = Date.parse(message.createdAt);
-        const recent =
-          Number.isFinite(created) && now - created <= OFFLINE_STARTUP_DECISION_WINDOW_MS;
-        if (!recent) {
-          // Older than the restart window: never replay a stale approval, but
-          // leave an audit event instead of dropping it silently.
-          await recordRestartWindowExceeded(ctx, message);
-          continue;
+      if (message.topic === "task.decision_resolved") {
+        if (!afterStartup) {
+          // Never drop a pre-start decision by age: dedupe against durable
+          // delivery records and re-enqueue only ones not delivered yet.
+          const payload = (
+            typeof message.payload === "object" && message.payload !== null ? message.payload : {}
+          ) as Record<string, unknown>;
+          const taskId = typeof payload.taskId === "string" ? payload.taskId : null;
+          const decisionId = typeof payload.decisionId === "string" ? payload.decisionId : null;
+          if (!taskId || (await decisionAlreadyRecorded(ctx, taskId, decisionId))) continue;
         }
       } else if (!afterStartup || !isRelevantOfflineTopic(message.topic)) {
         continue;
@@ -967,6 +919,7 @@ type OfflinePendingEntry = {
   message: OutboxMessage;
   attempts: number;
   firstSeenAt: number;
+  nextAttemptAt?: number;
 };
 
 async function processOfflinePending(ctx: WorkerRuntimeContext): Promise<void> {
@@ -974,6 +927,8 @@ async function processOfflinePending(ctx: WorkerRuntimeContext): Promise<void> {
   for (const [id, entry] of entries) {
     if (ctx.state.stopped) return;
     const { message } = entry;
+    const isDecision = message.topic === "task.decision_resolved";
+    if (entry.nextAttemptAt !== undefined && Date.now() < entry.nextAttemptAt) continue;
     let outcome: OfflineOutboxOutcome;
     try {
       outcome = await handleOfflineOutboxMessage(ctx, message);
@@ -986,18 +941,24 @@ async function processOfflinePending(ctx: WorkerRuntimeContext): Promise<void> {
       continue;
     }
     if (outcome === "busy") {
-      if (Date.now() - entry.firstSeenAt > OFFLINE_PENDING_MAX_AGE_MS) {
+      // Decisions are obligations to the host: never abandon a busy decision
+      // due to a 30-minute wall clock timeout while its task is still active.
+      if (!isDecision && Date.now() - entry.firstSeenAt > OFFLINE_PENDING_MAX_AGE_MS) {
         await abandonOfflinePending(ctx, entry, "pending_timeout");
       }
       continue;
     }
     entry.attempts += 1;
-    if (entry.attempts >= OFFLINE_OUTBOX_MAX_ATTEMPTS) {
+    if (!isDecision && entry.attempts >= OFFLINE_OUTBOX_MAX_ATTEMPTS) {
       await abandonOfflinePending(ctx, entry, "retry_exhausted");
       continue;
     }
+    if (isDecision) {
+      entry.nextAttemptAt =
+        Date.now() + Math.min(30_000, 500 * 2 ** Math.min(entry.attempts - 1, 6));
+    }
     ctx.logger.warn(
-      `处理 ${message.topic}（id=${message.id}）失败，第 ${entry.attempts} 次重试将在下个周期进行`,
+      `处理 ${message.topic}（id=${message.id}）失败，第 ${entry.attempts} 次重试已排期`,
     );
   }
 }
@@ -1034,7 +995,7 @@ async function handleOfflineOutboxMessage(
       ? (message.payload as Record<string, unknown>)
       : {};
   if (message.topic === "task.decision_resolved") {
-    return handleDecisionResolved(ctx, payload);
+    return handleDecisionResolvedOutbox(ctx, payload);
   }
   const targetId = payload.targetId;
   if (typeof targetId !== "string" || !targetId) return "handled";
@@ -1098,102 +1059,6 @@ async function handleOfflineReconnected(
   return outcome;
 }
 
-async function handleDecisionResolved(
-  ctx: WorkerRuntimeContext,
-  payload: Record<string, unknown>,
-): Promise<OfflineOutboxOutcome> {
-  const taskId = typeof payload.taskId === "string" ? payload.taskId : null;
-  const decisionId = typeof payload.decisionId === "string" ? payload.decisionId : null;
-  const requestId = typeof payload.requestId === "string" ? payload.requestId : null;
-  const approve = payload.approve === true;
-  const what = typeof payload.what === "string" ? payload.what : "";
-  if (!taskId) return "handled";
-  const task = await ctx.tasks.get(taskId).catch(() => null);
-  if (!task) {
-    ctx.logger.warn(`决策结果对应的任务不存在：${taskId}`);
-    return "handled";
-  }
-  if (await decisionAlreadyRecorded(ctx, taskId, decisionId)) {
-    // A previous host already delivered or explicitly skipped this decision;
-    // the startup scan may replay its Outbox row, so never deliver it twice.
-    return "handled";
-  }
-  let active: ActiveWorker | undefined;
-  let workerId: string | null = null;
-  for (const [id, candidate] of ctx.state.active) {
-    if (candidate.taskId === taskId) {
-      active = candidate;
-      workerId = id;
-      break;
-    }
-  }
-  const skip = async (reason: string): Promise<OfflineOutboxOutcome> => {
-    await ctx.tasks
-      .recordWorkerEvent(taskId, "worker.decision_follow_up_skipped", {
-        decisionId,
-        requestId,
-        approve,
-        reason,
-      })
-      .catch((error: unknown) => {
-        ctx.logger.warn(`记录决策 follow-up 跳过事件失败：${errorMessage(error)}`);
-      });
-    return "handled";
-  };
-  if (!active || !workerId || active.taskId !== taskId) {
-    if (!active) {
-      // A running/disconnected task with a still-assigned Worker is likely
-      // waiting for its session to reattach after a restart; keep the decision
-      // pending instead of dropping it.
-      const owner = await ctx.db
-        .selectFrom("workers")
-        .select("id")
-        .where("current_task_id", "=", taskId)
-        .where("archived_at", "is", null)
-        .executeTakeFirst()
-        .catch(() => undefined);
-      if (owner && ["running", "waiting_approval", "disconnected"].includes(task.status)) {
-        return "busy";
-      }
-    }
-    return skip("worker_not_connected");
-  }
-  if (active.disconnected || task.status === "disconnected") {
-    // The Worker is still unreachable; retry until it reconnects.
-    return "busy";
-  }
-  if (!["running", "waiting_approval"].includes(task.status)) {
-    active.decisionPending = false;
-    return skip(`task_${task.status}`);
-  }
-  const text = approve
-    ? `已批准执行：${what}。请在授权范围内继续。`
-    : `已拒绝执行：${what}。不要执行该动作；说明替代方案并等待下一步指示。`;
-  try {
-    const result = await followUpWorker(ctx, workerId, { text });
-    await ctx.tasks
-      .recordWorkerEvent(taskId, "worker.decision_follow_up", {
-        decisionId,
-        disposition: result.disposition,
-      })
-      .catch((error: unknown) => {
-        ctx.logger.warn(`记录决策 follow-up 投递事件失败：${errorMessage(error)}`);
-      });
-    active.decisionPending = false;
-    return "handled";
-  } catch (error) {
-    if (
-      error instanceof PersistenceError &&
-      ["conflict", "validation_failed", "not_found"].includes(error.code)
-    ) {
-      active.decisionPending = false;
-      return skip(error.message);
-    }
-    ctx.logger.warn(`决策结果投递失败：${errorMessage(error)}`);
-    return "failed";
-  }
-}
-
 async function sweepOfflineWorkers(ctx: WorkerRuntimeContext): Promise<void> {
   const rows = await ctx.db
     .selectFrom("workers")
@@ -1220,7 +1085,14 @@ async function sweepOfflineWorkers(ctx: WorkerRuntimeContext): Promise<void> {
       continue;
     }
     if (active) {
-      if (!active.disconnected) continue;
+      if (!active.disconnected) {
+        if (active.offline && active.taskId) {
+          await reconcileTaskDecisions(ctx, row.id, active).catch((error: unknown) => {
+            ctx.logger.warn(`离线决策对账失败（Worker ${row.id}）：${errorMessage(error)}`);
+          });
+        }
+        continue;
+      }
       if (
         active.disconnectedAt === null ||
         now - active.disconnectedAt < OFFLINE_SWEEP_DISCONNECT_GRACE_MS
@@ -1295,7 +1167,8 @@ async function reconcileOfflineWorkerInner(
   }
   await ctx.sshTargets.ensureRunning(worker.vmId);
   const bridge = await ctx.sshTargets.getWorkerBridgeInfo(worker.vmId);
-  const leaseTtlMs = offlineLeaseTtlMs(bridge.offlineBudgetMs);
+  const budgetMs = normalizeOfflineBudgetMs(bridge.offlineBudgetMs);
+  const leaseTtlMs = offlineLeaseTtlMs(budgetMs);
   let leaseId: string;
   try {
     const lease = await ctx.leases.acquire({
@@ -1336,6 +1209,15 @@ async function reconcileOfflineWorkerInner(
   // or decision pause must never land on a still-disconnected task.
   const current = await ctx.tasks.get(taskId).catch(() => null);
   if (current?.status === "disconnected") {
+    const attemptForDeadline =
+      active?.executionAttempt ?? worker.currentExecutionAttempt ?? current.attemptCount ?? 0;
+    if (attemptForDeadline > 0 && active?.pausedAt === null) {
+      // Disconnected wall-clock time must not make a resumed turn instantly
+      // expire against its pre-disconnect CUA deadline.
+      await bestEffort(ctx, "extend CUA deadline before reconnect resume", () =>
+        ctx.cua.extendDeadline(taskId, attemptForDeadline, budgetMs),
+      );
+    }
     await ctx.tasks.resumeFromDisconnected(taskId).catch((error: unknown) => {
       ctx.logger.warn(
         `离线 Worker ${workerId} 任务 ${taskId} 恢复运行失败：${errorMessage(error)}`,
@@ -1395,6 +1277,11 @@ async function reconcileOfflineWorkerInner(
     .then(async () => {
       try {
         await backfillJournal(ctx, workerId, target);
+        if (ctx.state.active.get(workerId) === target) {
+          await reconcileTaskDecisions(ctx, workerId, target).catch((error: unknown) => {
+            ctx.logger.error(`离线 Worker ${workerId} 决策补拉对账失败：${errorMessage(error)}`);
+          });
+        }
       } finally {
         if (ctx.state.active.get(workerId) === target) target.recovering = false;
       }

@@ -88,6 +88,11 @@ class FakeConnection implements WorkerGuestConnection {
   private listener: ((event: WorkerEngineEvent, eventId: number | null) => void) | null = null;
   private nextEventId = 1;
   private hold = false;
+  private turnActiveFlag = false;
+  readonly grantDecisionCalls: Array<{
+    requestId: string;
+    options?: { allowContinuation?: boolean };
+  }> = [];
   private turn: WorkerInput["turn"];
 
   constructor(
@@ -140,6 +145,7 @@ class FakeConnection implements WorkerGuestConnection {
     this.promptAttachments.push(input.attachments);
     this.promptTurns.push(input.turn);
     this.turn = input.turn;
+    this.turnActiveFlag = true;
     this.hold = this.holdNextPrompt || input.text.startsWith("[hold]");
     this.holdNextPrompt = false;
     this.emit({ type: "text_delta", delta: "working" });
@@ -189,7 +195,23 @@ class FakeConnection implements WorkerGuestConnection {
   async session(sessionId?: string): Promise<unknown> {
     this.sessionCalls += 1;
     if (this.sessionError) throw this.sessionError;
-    return { status: "active", ...(sessionId ? { sessionId } : {}) };
+    return {
+      status: "active",
+      turnActive: this.turnActiveFlag,
+      ...(sessionId ? { sessionId } : {}),
+    };
+  }
+
+  async grantDecision(
+    _sessionId: string,
+    requestId: string,
+    options?: { allowContinuation?: boolean },
+  ): Promise<{ granted: boolean; mode: string }> {
+    this.grantDecisionCalls.push({
+      requestId,
+      ...(options ? { options } : {}),
+    });
+    return { granted: true, mode: "action" };
   }
 
   subscribe(
@@ -219,6 +241,9 @@ class FakeConnection implements WorkerGuestConnection {
   }
 
   emit(event: WorkerEngineEvent, eventId?: number | null): void {
+    if (event.type === "turn_finished" || event.type === "session_ended") {
+      this.turnActiveFlag = false;
+    }
     this.listener?.(
       { ...event, ...(this.turn ? { turn: this.turn } : {}) },
       eventId === undefined ? this.nextEventId++ : eventId,
@@ -1860,7 +1885,9 @@ describe("WorkerRuntimeService agent profiles", () => {
 
 describe("WorkerRuntimeService cloud-offline mode", () => {
   type ExecResult = { code: number; stdout: string; stderr: string };
-  type PreflightOverrides = Partial<Record<"uid" | "sudo" | "dir" | "write", ExecResult>>;
+  type PreflightOverrides = Partial<
+    Record<"uid" | "groups" | "sudo" | "dir" | "write" | "outside", ExecResult>
+  >;
   const OFFLINE_FEATURES = ["workspace_broker", "model_proxy", "journal", "local_sink"];
   const OFFLINE_CAPS = ["remote_workspace", "shell", "filesystem", "offline"];
   const SECRET = "sk-offline-secret-123";
@@ -1868,6 +1895,9 @@ describe("WorkerRuntimeService cloud-offline mode", () => {
   function preflightExec(overrides: PreflightOverrides = {}): (command: string) => ExecResult {
     return (command) => {
       if (command === "id -u") return overrides.uid ?? { code: 0, stdout: "1000\n", stderr: "" };
+      if (command === "id -nG") {
+        return overrides.groups ?? { code: 0, stdout: "users\n", stderr: "" };
+      }
       if (command === "sudo -n true") {
         return overrides.sudo ?? { code: 1, stdout: "", stderr: "password required\n" };
       }
@@ -1876,6 +1906,9 @@ describe("WorkerRuntimeService cloud-offline mode", () => {
       }
       if (command.startsWith("test -w ")) {
         return overrides.write ?? { code: 0, stdout: "", stderr: "" };
+      }
+      if (command.startsWith("for p in ")) {
+        return overrides.outside ?? { code: 0, stdout: "", stderr: "" };
       }
       throw new Error(`unexpected preflight command: ${command}`);
     };
@@ -2080,10 +2113,13 @@ describe("WorkerRuntimeService cloud-offline mode", () => {
     });
     expect(commands).toEqual([
       "id -u",
+      "id -nG",
       "sudo -n true",
       "test -d '/home/worker/workspace'",
       "test -w '/home/worker/workspace'",
+      expect.stringMatching(/^for p in /),
     ]);
+    expect(connection.specs[0]?.mcpEnabled).toBe(false);
     expect(created.worker.capabilitySet).toEqual(OFFLINE_CAPS);
     const spec = connection.specs[0];
     expect(spec).toBeDefined();
@@ -2410,9 +2446,23 @@ describe("WorkerRuntimeService cloud-offline mode", () => {
 
   it.each([
     ["root user", { uid: { code: 0, stdout: "0\n", stderr: "" } }, "当前用户为 root"],
+    ["non-numeric uid", { uid: { code: 0, stdout: "abc\n", stderr: "" } }, "非数字 UID"],
+    ["shared nobody", { uid: { code: 0, stdout: "65534\n", stderr: "" } }, "nobody"],
+    ["sudo group", { groups: { code: 0, stdout: "users sudo\n", stderr: "" } }, "sudo/wheel"],
+    ["wheel group", { groups: { code: 0, stdout: "wheel\n", stderr: "" } }, "sudo/wheel"],
     ["passwordless sudo", { sudo: { code: 0, stdout: "", stderr: "" } }, "当前用户可免密 sudo"],
     ["missing workspace", { dir: { code: 1, stdout: "", stderr: "" } }, "工作目录不存在"],
     ["unwritable workspace", { write: { code: 1, stdout: "", stderr: "" } }, "工作目录不可写"],
+    [
+      "outside writable",
+      { outside: { code: 0, stdout: "/etc ", stderr: "" } },
+      "工作区外系统目录可写",
+    ],
+    [
+      "outside probe failed",
+      { outside: { code: 1, stdout: "", stderr: "" } },
+      "无法检查工作区外目录写权限",
+    ],
   ] as Array<[string, PreflightOverrides, string]>)(
     "refuses offline creation when preflight fails: %s",
     async (_label, overrides, detail) => {
@@ -3670,7 +3720,7 @@ describe("WorkerRuntimeService cloud-offline mode", () => {
     expect((await harness.tasks.get(taskId))?.status).toBe("running");
   });
 
-  it("sends rejection guidance when a pending decision is denied", async () => {
+  it("cancels the task and stops the Worker without a follow-up when a pending decision is rejected", async () => {
     const { ctx, harness, connection, profile } = await setupSsh({ offlineTickIntervalMs: 20 });
     const { workerId, taskId } = await startOfflineTask(ctx, harness, profile);
     connection.emit({
@@ -3689,36 +3739,114 @@ describe("WorkerRuntimeService cloud-offline mode", () => {
     );
     connection.emit({ type: "turn_finished" });
     await waitFor(
-      async () =>
-        (
-          await ctx.app.db
-            .selectFrom("task_events")
-            .select("id")
-            .where("task_id", "=", taskId)
-            .where("type", "=", "worker.turn_finished")
-            .execute()
-        ).length > 0,
+      async () => activeOf(harness, workerId)?.pausedAt !== null,
       "paused turn before denial",
     );
-    expect(activeOf(harness, workerId)?.pausedAt).not.toBeNull();
-    connection.holdNextPrompt = true;
-    await harness.outbox.append(
-      "task.decision_resolved",
-      {
-        taskId,
-        decisionId: "decision-deny-id",
-        requestId: "decision-deny",
-        approve: false,
-        what: "Delete database",
-        resolvedBy: "human",
-        note: null,
-      },
-      new Date().toISOString(),
+    const decision = await ctx.app.db
+      .selectFrom("task_decision_requests")
+      .selectAll()
+      .executeTakeFirstOrThrow();
+
+    await runtimeContext(harness).decisionRequests!.resolve(
+      decision.id,
+      { approve: false, note: "too risky" },
+      "human",
     );
-    await waitFor(() => connection.prompts.length === 2, "denied follow-up prompt");
-    expect(connection.prompts[1]).toContain("已拒绝执行：Delete database");
-    expect(connection.prompts[1]).toContain("不要执行该动作");
-    expect((await harness.tasks.get(taskId))?.status).toBe("running");
+    await waitFor(
+      async () => (await harness.tasks.get(taskId))?.status === "cancelled",
+      "task cancelled on decision rejection",
+    );
+    await waitFor(
+      async () => (await harness.workers.getWorker(workerId))?.status === "idle",
+      "worker idle after decision cancellation",
+    );
+    await delay(100);
+    expect(connection.prompts).toHaveLength(1);
+    expect(connection.followUpCalls).toHaveLength(0);
+    expect(activeOf(harness, workerId)?.taskId).toBeNull();
+    const cancelEvents = await ctx.app.db
+      .selectFrom("task_events")
+      .select("payload_json")
+      .where("task_id", "=", taskId)
+      .where("type", "=", "worker.decision_follow_up")
+      .execute();
+    expect(cancelEvents).toHaveLength(1);
+    expect(JSON.parse(cancelEvents[0]!.payload_json)).toMatchObject({
+      decisionId: decision.id,
+      approve: false,
+      disposition: "cancelled",
+    });
+    // Replaying the Outbox never re-cancels or re-delivers.
+    await tickOfflineOutbox(runtimeContext(harness));
+    const again = await ctx.app.db
+      .selectFrom("task_events")
+      .select("id")
+      .where("task_id", "=", taskId)
+      .where("type", "=", "worker.decision_follow_up")
+      .execute();
+    expect(again).toHaveLength(1);
+    expect(connection.prompts).toHaveLength(1);
+  });
+
+  it("cancels a rejected decision from DB reconciliation even when its Outbox row is gone", async () => {
+    const initial = new FakeConnection();
+    const { ctx, harness, connection, profile } = await setupSsh({
+      connection: initial,
+      offlineTickIntervalMs: 60_000,
+    });
+    const { workerId, taskId } = await startOfflineTask(ctx, harness, profile);
+    connection.emit({
+      type: "decision_requested",
+      request: {
+        requestId: "decision-reject-db",
+        what: "External post",
+        why: "Needed",
+        impact: "External side effect",
+      },
+    });
+    await waitFor(
+      async () =>
+        (await ctx.app.db.selectFrom("task_decision_requests").selectAll().execute()).length === 1,
+      "decision row before reject restart",
+    );
+    connection.emit({ type: "turn_finished" });
+    await waitFor(
+      () => activeOf(harness, workerId)?.pausedAt !== null,
+      "paused before reject restart",
+    );
+    const decision = await ctx.app.db
+      .selectFrom("task_decision_requests")
+      .selectAll()
+      .executeTakeFirstOrThrow();
+    // Resolve in DB while disconnected so no follow-up can run yet, then drop
+    // the Outbox event entirely to prove DB reconciliation still cancels.
+    await runtimeContext(harness).decisionRequests!.resolve(
+      decision.id,
+      { approve: false },
+      "human",
+    );
+    await ctx.app.db.deleteFrom("outbox").where("topic", "=", "task.decision_resolved").execute();
+    harness.service.onModuleDestroy();
+
+    const reconnected = new FakeConnection();
+    const restarted = await createHarness({
+      ctx,
+      connection: reconnected,
+      connectorFactory: () => reconnected,
+      sshTargets: makeBridge(preflightExec()).bridge,
+      offlineTickIntervalMs: 20,
+    });
+    active = restarted;
+    await waitFor(
+      async () => (await restarted.tasks.get(taskId))?.status === "cancelled",
+      "DB reconciliation cancels rejected task after restart",
+    );
+    await waitFor(
+      async () => (await restarted.workers.getWorker(workerId))?.status === "idle",
+      "worker idle after DB-driven cancellation",
+    );
+    expect(reconnected.prompts).toHaveLength(0);
+    expect(reconnected.followUpCalls).toHaveLength(0);
   });
 
   it("stops a paused offline turn when no host decision arrives before the timeout", async () => {
@@ -3987,7 +4115,7 @@ describe("WorkerRuntimeService cloud-offline mode", () => {
       decisionId: "decision-skipped-id",
       requestId: "decision-skipped",
       approve: true,
-      reason: "worker_not_connected",
+      reason: "task_blocked",
     });
     await waitFor(
       () => runtimeContext(harness).state.offlineOutboxCursor >= messageId,
@@ -4423,10 +4551,9 @@ describe("WorkerRuntimeService cloud-offline mode", () => {
     });
     active = restarted;
     await waitFor(
-      () => reconnected.followUpCalls.length === 1,
+      () => reconnected.prompts.some((text) => text.includes("已批准执行：Approve after restart")),
       "decision delivered from startup scan",
     );
-    expect(reconnected.followUpCalls[0]).toContain("已批准执行：Approve after restart");
     await waitFor(
       () => runtimeContext(restarted).state.offlinePending.size === 0,
       "pending table drained after startup delivery",
@@ -4471,14 +4598,29 @@ describe("WorkerRuntimeService cloud-offline mode", () => {
       .selectFrom("task_decision_requests")
       .selectAll()
       .executeTakeFirstOrThrow();
+    connection.emit({ type: "turn_finished" });
+    await waitFor(
+      async () =>
+        activeOf(harness, workerId)?.turnId === null &&
+        activeOf(harness, workerId)?.pausedAt !== null,
+      "paused before once delivery",
+    );
     await runtimeContext(harness).decisionRequests!.resolve(
       decision.id,
       { approve: true },
       "human",
     );
     await tickOfflineOutbox(runtimeContext(harness));
-    expect(connection.followUpCalls).toHaveLength(1);
-    expect(connection.followUpCalls[0]).toContain("已批准执行：Approve once");
+    await waitFor(() => connection.prompts.length >= 2, "prompt continuation delivered once");
+    await waitFor(async () => {
+      const rows = await ctx.app.db
+        .selectFrom("task_events")
+        .select("id")
+        .where("task_id", "=", taskId)
+        .where("type", "=", "worker.decision_follow_up")
+        .execute();
+      return rows.length === 1;
+    }, "decision_follow_up marker persisted");
     const deliveredEvents = await ctx.app.db
       .selectFrom("task_events")
       .select("payload_json")
@@ -4488,7 +4630,7 @@ describe("WorkerRuntimeService cloud-offline mode", () => {
     expect(deliveredEvents).toHaveLength(1);
     expect(JSON.parse(deliveredEvents[0]!.payload_json)).toMatchObject({
       decisionId: decision.id,
-      disposition: "queued",
+      disposition: "started",
     });
     harness.service.onModuleDestroy();
     let restarted: Harness | null = null;
@@ -4529,7 +4671,7 @@ describe("WorkerRuntimeService cloud-offline mode", () => {
     }
   });
 
-  it("records a skipped event for a decision older than the restart window", async () => {
+  it("delivers an undelivered pre-start decision older than 2 hours once and never redelivers across restarts", async () => {
     const initial = new FakeConnection();
     const { ctx, harness, connection, profile } = await setupSsh({
       connection: initial,
@@ -4537,7 +4679,7 @@ describe("WorkerRuntimeService cloud-offline mode", () => {
     });
     await waitFor(
       () => runtimeContext(harness).state.offlineOutboxBackfillDone,
-      "startup scan before expired decision test",
+      "startup scan before old decision test",
     );
     const { taskId } = await startOfflineTask(ctx, harness, profile);
     expect(connection.prompts).toHaveLength(1);
@@ -4545,17 +4687,19 @@ describe("WorkerRuntimeService cloud-offline mode", () => {
       "task.decision_resolved",
       {
         taskId,
-        decisionId: "decision-expired",
-        requestId: "decision-expired",
+        decisionId: "decision-old-undelivered",
+        requestId: "decision-old-undelivered",
         approve: true,
-        what: "Stale approval",
+        what: "Older approved action",
         resolvedBy: "human",
         note: null,
       },
       new Date(Date.now() - 3 * 60 * 60_000).toISOString(),
     );
     harness.service.onModuleDestroy();
+
     let restarted: Harness | null = null;
+    const promptCounts: number[] = [];
     for (let round = 0; round < 2; round += 1) {
       restarted?.service.onModuleDestroy();
       const reconnected = new FakeConnection();
@@ -4567,26 +4711,174 @@ describe("WorkerRuntimeService cloud-offline mode", () => {
         offlineTickIntervalMs: 20,
       });
       active = restarted;
-      await waitFor(
-        () =>
-          runtimeContext(restarted!).state.offlineOutboxBackfillDone &&
-          runtimeContext(restarted!).state.offlinePending.size === 0,
-        `expired decision startup scan round ${round + 1}`,
-      );
-      await delay(150);
-      expect(reconnected.followUpCalls).toHaveLength(0);
-      const skips = await ctx.app.db
-        .selectFrom("task_events")
-        .select("payload_json")
-        .where("task_id", "=", taskId)
-        .where("type", "=", "worker.decision_follow_up_skipped")
-        .execute();
-      expect(skips).toHaveLength(1);
-      expect(JSON.parse(skips[0]!.payload_json)).toMatchObject({
-        decisionId: "decision-expired",
-        reason: "restart_window_exceeded",
-      });
+      await waitFor(async () => {
+        await tickOfflineOutbox(runtimeContext(restarted!));
+        const rows = await ctx.app.db
+          .selectFrom("task_events")
+          .select("id")
+          .where("task_id", "=", taskId)
+          .where("type", "=", "worker.decision_follow_up")
+          .execute();
+        return rows.length === 1;
+      }, `old decision delivered once by round ${round}`);
+      await delay(100);
+      promptCounts.push(reconnected.prompts.length);
     }
+    expect(promptCounts[0]).toBeGreaterThanOrEqual(1);
+    expect(promptCounts[1]).toBe(0);
+    const deliveries = await ctx.app.db
+      .selectFrom("task_events")
+      .select("payload_json")
+      .where("task_id", "=", taskId)
+      .where("type", "=", "worker.decision_follow_up")
+      .execute();
+    expect(deliveries).toHaveLength(1);
+    expect(JSON.parse(deliveries[0]!.payload_json)).toMatchObject({
+      decisionId: "decision-old-undelivered",
+      approve: true,
+    });
+    const skips = await ctx.app.db
+      .selectFrom("task_events")
+      .select("id")
+      .where("task_id", "=", taskId)
+      .where("type", "=", "worker.decision_follow_up_skipped")
+      .execute();
+    expect(skips).toHaveLength(0);
+  });
+
+  it("never abandons a decision after repeated transient failures and keeps retrying until it lands", async () => {
+    const { ctx, harness, connection, profile } = await setupSsh({ offlineTickIntervalMs: 20 });
+    const { workerId, taskId } = await startOfflineTask(ctx, harness, profile);
+    connection.emit({
+      type: "decision_requested",
+      request: {
+        requestId: "decision-persistent",
+        what: "Ship release",
+        why: "Ready",
+        impact: "Publishes",
+      },
+    });
+    await waitFor(
+      async () =>
+        (await ctx.app.db.selectFrom("task_decision_requests").selectAll().execute()).length === 1,
+      "persistent decision row",
+    );
+    connection.emit({ type: "turn_finished" });
+    await waitFor(
+      () => activeOf(harness, workerId)?.pausedAt !== null,
+      "paused persistent decision",
+    );
+    const decision = await ctx.app.db
+      .selectFrom("task_decision_requests")
+      .selectAll()
+      .executeTakeFirstOrThrow();
+    connection.promptError = new Error("transient prompt failure");
+    await runtimeContext(harness).decisionRequests!.resolve(
+      decision.id,
+      { approve: true },
+      "human",
+    );
+    await waitFor(
+      () => runtimeContext(harness).state.offlinePending.size === 1,
+      "decision outbox pending",
+    );
+    for (let i = 0; i < 8; i += 1) {
+      for (const entry of runtimeContext(harness).state.offlinePending.values()) {
+        entry.nextAttemptAt = 0;
+      }
+      await tickOfflineOutbox(runtimeContext(harness));
+    }
+    expect(runtimeContext(harness).state.offlinePending.size).toBe(1);
+    const skips = await ctx.app.db
+      .selectFrom("task_events")
+      .select("id")
+      .where("task_id", "=", taskId)
+      .where("type", "=", "worker.decision_follow_up_skipped")
+      .execute();
+    expect(skips).toHaveLength(0);
+
+    connection.promptError = null;
+    for (const entry of runtimeContext(harness).state.offlinePending.values()) {
+      entry.nextAttemptAt = 0;
+    }
+    await tickOfflineOutbox(runtimeContext(harness));
+    await waitFor(
+      () => runtimeContext(harness).state.offlinePending.size === 0,
+      "delivered after recovery",
+    );
+    expect(connection.prompts.some((text) => text.includes("已批准执行：Ship release"))).toBe(true);
+    expect((await harness.tasks.get(taskId))?.status).toBe("running");
+  });
+
+  it("backfills kind=decision journal records even when SSE event records are missing", async () => {
+    const { ctx, harness, connection, profile } = await setupSsh({ offlineTickIntervalMs: 60_000 });
+    const { workerId, taskId } = await startOfflineTask(ctx, harness, profile);
+    const active = activeOf(harness, workerId)!;
+    const nextId = active.lastEventId + 1;
+    connection.journalRecords = [
+      {
+        id: nextId,
+        at: new Date().toISOString(),
+        sessionId: connection.sessionId,
+        kind: "decision",
+        data: {
+          requestId: "journal-only-decision",
+          what: "Push artifact",
+          why: "Need host approval",
+          impact: "Publishes artifact",
+        },
+      },
+    ];
+    // Trigger backfillJournal via stream_gap (eventId null = runtime-notified gap).
+    connection.emit({ type: "stream_gap", oldestEventId: nextId, latestEventId: nextId }, null);
+    await waitFor(
+      async () =>
+        (await ctx.app.db.selectFrom("task_decision_requests").selectAll().execute()).length === 1,
+      "decision row backfilled from kind=decision record",
+    );
+    await waitFor(
+      () => active.decisionPending === true,
+      "decisionPending after journal decision backfill",
+    );
+    const auditEvents = await ctx.app.db
+      .selectFrom("task_events")
+      .select("id")
+      .where("task_id", "=", taskId)
+      .where("type", "=", "worker.decision_requested")
+      .execute();
+    expect(auditEvents).toHaveLength(1);
+    expect((await harness.tasks.get(taskId))?.status).toBe("running");
+  });
+
+  it("handles offline budget exhaustion as a safe-point pause instead of blocking the task or ending session", async () => {
+    const { ctx, harness, connection, profile } = await setupSsh({ offlineTickIntervalMs: 60_000 });
+    const { workerId, taskId } = await startOfflineTask(ctx, harness, profile);
+    connection.emit({ type: "offline_budget_exhausted", budgetMs: 120_000 });
+    connection.emit({ type: "turn_finished" });
+    await waitFor(
+      async () => activeOf(harness, workerId)?.pausedAt !== null,
+      "paused after offline budget exhaustion",
+    );
+    const task = await harness.tasks.get(taskId);
+    expect(task?.status).toBe("running");
+    const active = activeOf(harness, workerId)!;
+    expect(active.turnId).toBeNull();
+    expect(active.budgetExhausted).toBe(true);
+    const rows = await ctx.app.db
+      .selectFrom("task_events")
+      .select("payload_json")
+      .where("task_id", "=", taskId)
+      .where("type", "=", "worker.turn_finished")
+      .execute();
+    const last = JSON.parse(rows.at(-1)!.payload_json) as Record<string, unknown>;
+    expect(last).toMatchObject({ reason: "offline_budget_exhausted", pausedForDecision: false });
+    const budgetEvents = await ctx.app.db
+      .selectFrom("task_events")
+      .select("id")
+      .where("task_id", "=", taskId)
+      .where("type", "=", "worker.offline_budget_exhausted")
+      .execute();
+    expect(budgetEvents).toHaveLength(1);
   });
 
   it("keeps a follow-up inside the running turn and finishes the turn at turn_finished", async () => {
@@ -4730,8 +5022,9 @@ describe("WorkerRuntimeService cloud-offline mode", () => {
     expect(pendingAfterFirst.size).toBe(1);
     expect([...pendingAfterFirst.values()][0]?.message.topic).toBe("task.decision_resolved");
     await tickOfflineOutbox(runtimeContext(harness));
-    expect(reconnected.followUpCalls).toHaveLength(1);
-    expect(reconnected.followUpCalls[0]).toContain("已批准执行：Continue running");
+    expect(reconnected.prompts.some((text) => text.includes("已批准执行：Continue running"))).toBe(
+      true,
+    );
     expect(activeOf(harness, workerId)?.decisionPending).toBe(false);
     expect(runtimeContext(harness).state.offlinePending.size).toBe(0);
     expect((await harness.tasks.get(taskId))?.status).toBe("running");

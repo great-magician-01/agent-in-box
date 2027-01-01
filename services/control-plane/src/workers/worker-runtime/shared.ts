@@ -146,3 +146,90 @@ export async function forEachWithConcurrency<T>(
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
+
+export function decisionDeliveryKey(taskId: string, decisionId: string): string {
+  return `${taskId}:${decisionId}`;
+}
+
+export function markDecisionDeliveredInMemory(
+  ctx: WorkerRuntimeContext,
+  taskId: string,
+  decisionId: string,
+): void {
+  const delivered = (ctx.state.decisionDeliveredKeys ??= new Set<string>());
+  delivered.delete(decisionDeliveryKey(taskId, decisionId));
+  delivered.add(decisionDeliveryKey(taskId, decisionId));
+  while (delivered.size > 10_000) {
+    const oldest = delivered.values().next().value;
+    if (typeof oldest !== "string") break;
+    delivered.delete(oldest);
+  }
+}
+
+/**
+ * True when a resolved decision was already delivered/cancelled (or permanently
+ * skipped for a settled task) so Outbox replay, journal backfill and startup DB
+ * reconciliation never deliver it twice. Transient skips never match here.
+ */
+export async function decisionAlreadyRecorded(
+  ctx: WorkerRuntimeContext,
+  taskId: string,
+  decisionId: string | null,
+): Promise<boolean> {
+  if (!decisionId) return false;
+  if (ctx.state.decisionDeliveredKeys?.has(decisionDeliveryKey(taskId, decisionId))) return true;
+  const rows = await ctx.db
+    .selectFrom("task_events")
+    .select(["type", "payload_json"])
+    .where("task_id", "=", taskId)
+    .where("type", "in", [
+      "worker.decision_follow_up",
+      "worker.turn_started",
+      "worker.decision_follow_up_skipped",
+    ])
+    .execute();
+  for (const row of rows) {
+    try {
+      const payload = JSON.parse(row.payload_json) as {
+        decisionId?: unknown;
+        reason?: unknown;
+      };
+      if (payload.decisionId !== decisionId) continue;
+      if (row.type === "worker.decision_follow_up" || row.type === "worker.turn_started")
+        return true;
+      if (
+        row.type === "worker.decision_follow_up_skipped" &&
+        typeof payload.reason === "string" &&
+        payload.reason.startsWith("task_")
+      ) {
+        return true;
+      }
+    } catch {
+      // Ignore malformed historical payloads.
+    }
+  }
+  return false;
+}
+
+/**
+ * True when the task has a resolved decision that has not yet been delivered.
+ * Used to keep an offline turn paused instead of failing the task while host
+ * continuation is still owed.
+ */
+export async function hasUndeliveredResolvedDecision(
+  ctx: WorkerRuntimeContext,
+  taskId: string,
+): Promise<boolean> {
+  const rows = await ctx.db
+    .selectFrom("task_decision_requests")
+    .select(["id", "status"])
+    .where("task_id", "=", taskId)
+    .where("status", "in", ["approved", "rejected"])
+    .orderBy("created_at", "asc")
+    .limit(20)
+    .execute();
+  for (const row of rows) {
+    if (!(await decisionAlreadyRecorded(ctx, taskId, row.id))) return true;
+  }
+  return false;
+}

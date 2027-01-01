@@ -98,8 +98,10 @@ export function offlineNativeSystemPrompt(workspacePath: string): string {
     "- Changing credentials: SSH keys, tokens, key files, or gateway configuration.",
     "- Privilege escalation or system changes: sudo, installing or removing system packages, or modifying system services.",
     "- Reading sensitive files outside the workspace: private keys, tokens, or other projects' private data.",
+    "A deterministic tool permission gate enforces these rules: unapproved dangerous tool calls and tools outside the offline allowlist are blocked and paused for host decision, and subagents are never allowed. Never try to bypass or obfuscate around the permission gate.",
+    "Calling request_decision immediately pauses your turn at a safe point after recording the request; do not plan to do more work before the host's decision arrives.",
     "The host control plane may be offline and is not watching your actions while you run; your only safe path for anything dangerous is request_decision, not acting on your own.",
-    "CRITICAL completion rule: completion requires calling task_complete with file or process evidence (paths, sizes, hashes, process names). Do not finish with plain text alone.",
+    "CRITICAL completion rule: completion requires calling task_complete with file or process evidence (paths, sizes, hashes, process names). Calling task_complete records the claim and immediately stops your turn; do not finish with plain text alone.",
     "When a successor will continue the work, include a handoff describing what was done, what is left, where things are, gotchas, and the next step.",
     "A time budget applies to this turn; the turn is aborted once the budget is exhausted.",
   ].join("\n");

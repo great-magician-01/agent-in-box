@@ -17,7 +17,13 @@ import type {
   WorkerArchiveRecord,
   WorkerRecord,
 } from "@agent-in-box/protocol";
-import { isTaskStatus, isVmPowerState, isWorkerStatus, OS_FAMILIES } from "@agent-in-box/protocol";
+import {
+  isRouterMessageSource,
+  isTaskStatus,
+  isVmPowerState,
+  isWorkerStatus,
+  OS_FAMILIES,
+} from "@agent-in-box/protocol";
 import type {
   ConversationsTable,
   HumanVerificationsTable,
@@ -324,6 +330,11 @@ export function toRouterMessageRecord(row: Selectable<RouterMessagesTable>): Rou
     conversationId: row.conversation_id,
     role: row.role === "assistant" ? "assistant" : "user",
     content: row.content,
+    source: isRouterMessageSource(row.source)
+      ? row.source
+      : row.role === "assistant"
+        ? "router"
+        : "human_user",
     createdAt: row.created_at,
   };
 }

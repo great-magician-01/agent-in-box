@@ -530,9 +530,28 @@ try {
 
   const routerTools = await api<RouterToolDefinition[]>("/api/v1/router/tools");
   assert.ok(routerTools.length > 0);
+  // Controlled environment management tools contain "execution" (matching /exec/),
+  // so allowlist them explicitly by exact name while still forbidding shell,
+  // supervisor, raw exec/spawn and host command names everywhere else.
+  const controlledEnvironmentToolNames = new Set([
+    "list_execution_targets",
+    "inspect_execution_target",
+    "prepare_execution_target",
+    "create_managed_vm",
+    "connect_saved_ssh_target",
+    "ensure_project_workspace",
+    "check_execution_readiness",
+  ]);
+  for (const expected of controlledEnvironmentToolNames) {
+    assert.ok(
+      routerTools.some((tool) => tool.name === expected),
+      `missing controlled environment Router tool: ${expected}`,
+    );
+  }
   for (const tool of routerTools) {
     assert.equal(
-      /(shell|exec|spawn|supervisor|vm_input|keystroke|mouse|host_command)/i.test(tool.name),
+      /(shell|spawn|supervisor|vm_input|keystroke|mouse|host_command)/i.test(tool.name) ||
+        (/exec/i.test(tool.name) && !controlledEnvironmentToolNames.has(tool.name)),
       false,
       `unexpected privileged Router tool: ${tool.name}`,
     );

@@ -147,6 +147,20 @@ export class WorkerRpcClient {
     });
   }
 
+  /** Host-only grant of a resolved decision to the runtime's permission gate. */
+  grantDecision(
+    sessionId: string,
+    requestId: string,
+    options: { allowContinuation?: boolean } = {},
+  ): Promise<{ granted: boolean; mode?: "action" | "continuation" }> {
+    return this.request("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/grant-decision`, {
+      requestId,
+      ...(options.allowContinuation !== undefined
+        ? { allowContinuation: options.allowContinuation }
+        : {}),
+    });
+  }
+
   close(sessionId: string): Promise<void> {
     return this.request("DELETE", `/v1/sessions/${encodeURIComponent(sessionId)}`);
   }

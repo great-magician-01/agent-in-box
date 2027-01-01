@@ -116,7 +116,7 @@ body .principles-page > .card {
   gap: 12px;
 }
 
-/* ---------- 任务验收（详情只读） ---------- */
+/* ---------- 任务验收与人工验收闭环 ---------- */
 
 .acceptance-tab {
   display: grid;

@@ -124,6 +124,7 @@ interface ClaudeSession {
   configDirectory: string;
   tempDirectory: string;
   mcpConfigPath: string;
+  settingsPath: string;
   workspacePath: string;
   closing: boolean;
   failed: boolean;
@@ -134,6 +135,8 @@ interface ClaudeSession {
   held: QueuedInput[];
   abortState: AbortState | null;
   restarting: Promise<void> | null;
+  /** Detached process kill still in flight; cleanupSession awaits it. */
+  killInFlight: Promise<void> | null;
   toolNames: Map<string, string>;
   textBuffer: string;
   lastAssistantText: string;
@@ -414,6 +417,7 @@ export class ClaudeCodeEngine implements WorkerEngine {
     } catch (error) {
       await this.abortLaunch(session);
       await rm(session.mcpConfigPath, { force: true }).catch(() => undefined);
+      await rm(session.settingsPath, { force: true }).catch(() => undefined);
       throw error;
     }
   }
@@ -510,6 +514,7 @@ export class ClaudeCodeEngine implements WorkerEngine {
     const configDirectory = path.join(directory, "claude");
     const tempDirectory = path.join(directory, "tmp");
     const mcpConfigPath = path.join(directory, "mcp-offline.json");
+    const settingsPath = path.join(directory, "claude-offline-settings.json");
     await mkdir(directory, { recursive: true, mode: 0o700 });
     await mkdir(homeDirectory, { recursive: true, mode: 0o700 });
     await mkdir(configDirectory, { recursive: true, mode: 0o700 });
@@ -556,6 +561,7 @@ export class ClaudeCodeEngine implements WorkerEngine {
       configDirectory,
       tempDirectory,
       mcpConfigPath,
+      settingsPath,
       workspacePath: spec.workspacePath,
       closing: false,
       failed: false,
@@ -565,6 +571,7 @@ export class ClaudeCodeEngine implements WorkerEngine {
       held: [],
       abortState: null,
       restarting: null,
+      killInFlight: null,
       toolNames: new Map(),
       textBuffer: "",
       lastAssistantText: "",
@@ -600,10 +607,19 @@ export class ClaudeCodeEngine implements WorkerEngine {
     if (!isRegularFile(mcpServerPath)) {
       throw new Error(`缺少离线 MCP 服务脚本：${mcpServerPath}`);
     }
+    // Permission enforcement depends on the PreToolUse hook running through the
+    // same offline bridge script. If Node or the script is unusable we refuse
+    // to start rather than falling back to an unprotected/bypassed session.
+    const nodeBinary = this.options.nodeBinary ?? process.execPath;
+    if (!nodeBinary || !path.isAbsolute(nodeBinary) || !isRegularFile(nodeBinary)) {
+      throw new Error(
+        `Claude Code 权限防线不可用：Node 可执行文件无效（${nodeBinary}），拒绝无保护启动`,
+      );
+    }
     await writeJsonPrivate(session.mcpConfigPath, {
       mcpServers: {
         [OFFLINE_MCP_SERVER_NAME]: {
-          command: this.options.nodeBinary ?? process.execPath,
+          command: nodeBinary,
           args: [mcpServerPath],
           env: {
             AGENT_IN_BOX_LOCAL_SINK_URL: sink.baseUrl,
@@ -611,6 +627,22 @@ export class ClaudeCodeEngine implements WorkerEngine {
             AGENT_IN_BOX_WORKER_ID: session.workerId,
           },
         },
+      },
+    });
+    await writeJsonPrivate(session.settingsPath, {
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: "*",
+            hooks: [
+              {
+                type: "command",
+                command: `${quoteHookArg(nodeBinary)} --no-warnings ${quoteHookArg(mcpServerPath)} --permission-hook`,
+                timeout: 10,
+              },
+            ],
+          },
+        ],
       },
     });
 
@@ -632,9 +664,13 @@ export class ClaudeCodeEngine implements WorkerEngine {
       broker.model,
       ...(resumeRef ? ["--resume", resumeRef] : ["--session-id", session.cliSessionId]),
       "--permission-mode",
-      "bypassPermissions",
+      "manual",
       "--permission-prompts",
       "none",
+      "--setting-sources",
+      "",
+      "--settings",
+      session.settingsPath,
     ];
     const env = buildClaudeEnvironment({
       baseEnv: process.env,
@@ -857,6 +893,30 @@ export class ClaudeCodeEngine implements WorkerEngine {
         this.clearInitWatchdog(session);
       }
       const type = typeof event.record.type === "string" ? event.record.type : "";
+      if (type === "control_request" && isRecord(event.record.request)) {
+        if (
+          event.record.request.subtype === "can_use_tool" &&
+          typeof event.record.request_id === "string"
+        ) {
+          // Defense in depth: --permission-prompts none should prevent any
+          // interactive prompt, but if one ever arrives, deny it explicitly
+          // instead of auto-approving or leaving the CLI hanging.
+          void process
+            .writeLine({
+              type: "control_response",
+              response: {
+                subtype: "success",
+                request_id: event.record.request_id,
+                response: {
+                  behavior: "deny",
+                  message: "Claude Code 权限请求未获离线权限防线显式放行，已拒绝。",
+                },
+              },
+            })
+            .catch(() => undefined);
+        }
+        return;
+      }
       if (type === "result") {
         this.handleResultRecord(session, event.record);
         return;
@@ -864,10 +924,26 @@ export class ClaudeCodeEngine implements WorkerEngine {
       const turn = session.activeCliTurn?.hostTurn ?? undefined;
       const mapped = this.mapRecord(session, event.record);
       if (mapped.some((item) => item.type === "session_failed")) {
+        const permissionModeViolation = mapped.some(
+          (item) => item.type === "session_failed" && item.message.includes("权限模式"),
+        );
         session.failed = true;
         session.activeCliTurn = null;
         session.currentTurn = null;
         session.held = [];
+        if (permissionModeViolation) {
+          // Never let a CLI that reports an unprotected permission mode keep
+          // running tools after reporting session_failed.
+          this.clearInitWatchdog(session);
+          session.process = null;
+          for (const item of mapped) {
+            this.emit(session, item.turn || !turn ? item : { ...item, turn });
+          }
+          session.killInFlight = process
+            .killTreeAndWait(this.abortTimeoutMs)
+            .catch(() => undefined);
+          return;
+        }
       }
       for (const item of mapped) {
         const withTurn = item.turn || !turn ? item : { ...item, turn };
@@ -1322,6 +1398,11 @@ export class ClaudeCodeEngine implements WorkerEngine {
       }
       session.process = null;
       await rm(session.mcpConfigPath, { force: true }).catch(() => undefined);
+      await rm(session.settingsPath, { force: true }).catch(() => undefined);
+    }
+    if (session.killInFlight) {
+      await session.killInFlight;
+      session.killInFlight = null;
     }
   }
 
@@ -1373,6 +1454,7 @@ export class ClaudeCodeEngine implements WorkerEngine {
     } catch (error) {
       await this.abortLaunch(session);
       await rm(session.mcpConfigPath, { force: true }).catch(() => undefined);
+      await rm(session.settingsPath, { force: true }).catch(() => undefined);
       throw error;
     }
     const handle = this.registerSession(session, true);
@@ -1542,6 +1624,10 @@ function validateInitRecord(
   const reported = typeof record.session_id === "string" ? record.session_id : "";
   if (reported !== expectedSessionId) {
     return `Claude Code 返回了不匹配的会话标识：${reported || "(空)"}`;
+  }
+  const permissionMode = typeof record.permissionMode === "string" ? record.permissionMode : "";
+  if (permissionMode !== "default" && permissionMode !== "manual") {
+    return `Claude Code 权限模式不安全（permissionMode=${permissionMode || "(空)"}），禁止绕过权限防线运行`;
   }
   const servers = Array.isArray(record.mcp_servers) ? record.mcp_servers : [];
   const server = servers.find((entry) => isRecord(entry) && entry.name === OFFLINE_MCP_SERVER_NAME);
@@ -1743,6 +1829,11 @@ async function writeJsonPrivate(file: string, value: unknown): Promise<void> {
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
   await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
   await rename(temporary, file);
+}
+
+function quoteHookArg(value: string): string {
+  if (process.platform === "win32") return `"${value.replace(/"/g, '\\"')}"`;
+  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 function delay(milliseconds: number): Promise<void> {

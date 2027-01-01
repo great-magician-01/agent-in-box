@@ -25,6 +25,7 @@ import type { DatabaseSchema } from "../persistence/schema";
 import { KYSELY } from "../persistence/tokens";
 import { PeriodicTask } from "../runtime/periodic-task";
 import { SettingsService } from "../settings/settings.service";
+import { skillsForEvent } from "./skills";
 import { RouterRuntimeService } from "./router-runtime.service";
 
 export const ROUTER_AUTONOMY_OPTIONS = Symbol("AGENT_IN_BOX_ROUTER_AUTONOMY_OPTIONS");
@@ -37,12 +38,21 @@ export interface RouterAutonomyOptions {
   acceptanceBackoffBaseMs?: number;
   /** Maximum backoff (ms) between startup acceptance retries. */
   acceptanceBackoffMaxMs?: number;
+  /** Base backoff (ms) when a started non-acceptance turn fails without settling its event. */
+  eventBackoffBaseMs?: number;
+  /** Maximum backoff (ms) between failed non-acceptance turn retries. */
+  eventBackoffMaxMs?: number;
+  /** Recheck interval (ms) while a target or completion evidence is unreachable. */
+  unreachableRecheckMs?: number;
 }
 
 const DEFAULT_TICK_INTERVAL_MS = 2_000;
 const DEFAULT_BREAKER_COOLDOWN_MS = 30 * 60_000;
 const DEFAULT_ACCEPTANCE_BACKOFF_BASE_MS = 5_000;
 const DEFAULT_ACCEPTANCE_BACKOFF_MAX_MS = 60_000;
+const DEFAULT_EVENT_BACKOFF_BASE_MS = 5_000;
+const DEFAULT_EVENT_BACKOFF_MAX_MS = 60_000;
+const DEFAULT_UNREACHABLE_RECHECK_MS = 15_000;
 const ACCEPTANCE_SCAN_LIMIT = 50;
 const HOUR_MS = 60 * 60_000;
 const TAIL_BATCH_SIZE = 100;
@@ -57,17 +67,44 @@ const STATE_CHANGING_TOOLS = [
   "follow_up_task",
   "retry_task",
   "cancel_task",
+  "reprioritize_task",
+  "resume_worker",
+  "archive_worker",
   "create_worker",
   "set_acceptance_criteria",
+  "record_acceptance_results",
   "review_task",
   "propose_principle",
   "resolve_decision",
+  "record_decision",
+  "prepare_execution_target",
+  "create_managed_vm",
+  "connect_saved_ssh_target",
+  "ensure_project_workspace",
 ] as const;
+
+/**
+ * Mandatory responsibility follow-up of dispatched tasks. These event kinds
+ * are followed up by default even when the optional proactive-autonomy switch
+ * is off, and they are not blocked by the optional no-op circuit breaker.
+ */
+const CORE_FOLLOWUP_KINDS: readonly RouterEventKind[] = [
+  "task_completed",
+  "task_failed",
+  "task_blocked",
+  "task_waiting_human",
+  "decision_requested",
+];
+const CORE_FOLLOWUP_KIND_SET = new Set<string>(CORE_FOLLOWUP_KINDS);
+
+/** Optional proactive background events that respect the autonomy switch. */
+const OPTIONAL_AUTONOMY_KINDS: readonly RouterEventKind[] = ["worker_archived"];
 
 const STATUS_EVENT_KINDS: Record<string, RouterEventKind> = {
   completed: "task_completed",
   failed: "task_failed",
   blocked: "task_blocked",
+  disconnected: "task_blocked",
   waiting_human: "task_waiting_human",
   awaiting_acceptance: "startup_acceptance",
 };
@@ -83,8 +120,12 @@ const EVENT_KIND_LABELS: Record<RouterEventKind, string> = {
 };
 
 interface PendingAutonomousTurn {
+  eventId: string;
   turnId: string;
   conversationId: string;
+  kind: RouterEventKind;
+  taskId: string | null;
+  startedAt: number;
 }
 
 interface PendingStartupAcceptanceTurn {
@@ -117,6 +158,10 @@ function asText(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
+function asCount(value: unknown): number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : 0;
+}
+
 function truncate(value: string, max: number): string {
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
 }
@@ -129,6 +174,21 @@ function formatGap(gap: unknown): string {
     return json ? truncate(json, 300) : "（未说明）";
   } catch {
     return truncate(String(gap), 300);
+  }
+}
+
+function isUnreachableErrorMessage(message: string): boolean {
+  return /unreachable|ehostunreach|enetunreach|etimedout|econnrefused|econnreset|socket hang up|tunnel.*(?:closed|disconnect)|连接不可达|主机不可达|网络不可达|目标不可达|隧道断开/i.test(
+    message,
+  );
+}
+
+function parseResultRecord(json: string | null): Record<string, unknown> | null {
+  if (!json) return null;
+  try {
+    return asRecord(JSON.parse(json));
+  } catch {
+    return null;
   }
 }
 
@@ -181,12 +241,27 @@ function eventTaskId(event: RouterEventRecord): string | null {
 }
 
 /**
- * Autonomous Router loop. Non-acceptance events run only while the autonomy
- * policy is enabled, within budget and outside the no-op breaker. Startup
- * acceptance of persisted awaiting_acceptance tasks is mandatory: it runs
- * regardless of the autonomy switch, scans durably with dedupe, completes an
- * event only after a turn produces a verdict, and retries failures with
- * exponential backoff.
+ * Autonomous Router loop.
+ *
+ * Two tiers of autonomy:
+ * 1. Mandatory responsibility for dispatched tasks (completion, acceptance,
+ *    failure, blockage, human-wait and Worker decision requests) is enabled by
+ *    default and runs even when the optional proactive-autonomy switch is off
+ *    and during the optional no-op breaker cooldown, within the hourly budget
+ *    and interval limits. Startup acceptance of persisted awaiting_acceptance
+ *    tasks is fully mandatory and independent of switch, budget and breaker.
+ * 2. Optional proactive background behavior (e.g. worker_archived) is gated by
+ *    `policy.enabled` and the no-op breaker.
+ *
+ * Reliability rules:
+ * - An event is NEVER marked done merely because `router.send` accepted it.
+ *   Events stay `processing` (with attached turn_id) until the turn finishes and
+ *   is verified to have concluded (verdict / state change / clean turn), and
+ *   failed or inconclusive turns are requeued with durable backoff.
+ * - Completion writes that fail transiently are retried on later ticks without
+ *   re-running the model turn (pending turn state is retained).
+ * - Unreachable targets or unreachable completion evidence are deferred with
+ *   recheck backoff and NEVER trigger rework, retry or failure of the event.
  */
 @Injectable()
 export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
@@ -195,14 +270,16 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
   private readonly breakerCooldownMs: number;
   private readonly acceptanceBackoffBaseMs: number;
   private readonly acceptanceBackoffMaxMs: number;
+  private readonly eventBackoffBaseMs: number;
+  private readonly eventBackoffMaxMs: number;
+  private readonly unreachableRecheckMs: number;
   private readonly task: PeriodicTask;
   private cursor = 0;
   private started = false;
-  private policyEnabled = false;
   private pendingTurn: PendingAutonomousTurn | null = null;
   private pendingAcceptanceTurn: PendingStartupAcceptanceTurn | null = null;
   private readonly acceptanceStalledNotified = new Set<string>();
-  private readonly requeueCounts = new Map<string, number>();
+  private readonly unreachableNotified = new Set<string>();
   private noOpCount = 0;
   private turnTimestamps: number[] = [];
   private lastAutonomousTurnAt: number | null = null;
@@ -230,6 +307,18 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
       this.acceptanceBackoffBaseMs,
       options.acceptanceBackoffMaxMs ?? DEFAULT_ACCEPTANCE_BACKOFF_MAX_MS,
     );
+    this.eventBackoffBaseMs = Math.max(
+      10,
+      options.eventBackoffBaseMs ?? this.acceptanceBackoffBaseMs ?? DEFAULT_EVENT_BACKOFF_BASE_MS,
+    );
+    this.eventBackoffMaxMs = Math.max(
+      this.eventBackoffBaseMs,
+      options.eventBackoffMaxMs ?? DEFAULT_EVENT_BACKOFF_MAX_MS,
+    );
+    this.unreachableRecheckMs = Math.max(
+      50,
+      options.unreachableRecheckMs ?? DEFAULT_UNREACHABLE_RECHECK_MS,
+    );
     this.task = new PeriodicTask({
       name: "router.autonomy",
       intervalMs: Math.max(1, options.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS),
@@ -241,7 +330,8 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
   async onModuleInit(): Promise<void> {
     if (this.started) return;
     // Start at the current maximum id so a restart never replays historical
-    // task events as fresh Router work.
+    // task events as fresh Router work; durable router_events rows and
+    // awaiting_acceptance tasks are recovered from their own tables.
     this.cursor = await this.latestOutboxId();
     // A single control-plane instance owns Router events, so any row still in
     // processing at startup was left behind by a crashed instance.
@@ -272,44 +362,34 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * One bounded step: tail new Outbox rows, settle the previous autonomous
-   * turn's no-op signal, then act on at most one pending Router event. Never
-   * throws; background failures are logged and retried on the next tick.
+   * One bounded step. Never throws; background failures are logged and retried
+   * on the next tick. Durable cursor advances only after each outbox row's
+   * required durable hand-off succeeds.
    */
   async tick(): Promise<void> {
     try {
       const policy = await this.settings.routerAutonomyPolicy();
-      // Startup acceptance never depends on the autonomy switch or breaker.
       await this.syncStartupAcceptance();
-      await this.settleStartupAcceptanceTurn();
-      await this.actOnStartupAcceptance();
+      await this.tail(policy);
 
-      if (!policy.enabled) {
-        this.policyEnabled = false;
-        return;
-      }
-      // On a disabled -> enabled transition (including the first enabled tick
-      // after start), fast-forward past rows produced while autonomy was off so
-      // enabling the policy never replays the disabled-period backlog.
-      if (!this.policyEnabled) {
-        this.cursor = Math.max(this.cursor, await this.latestOutboxId());
-        this.policyEnabled = true;
-      }
-      await this.tail();
+      // Settle finished turns before starting another; startup acceptance and
+      // general turns never run concurrently on the single Router session.
+      await this.settleStartupAcceptanceTurn();
       await this.settlePendingTurn(policy);
-      if (this.breakerTripped()) return;
+
+      await this.actOnStartupAcceptance();
+      if (this.pendingAcceptanceTurn) return;
       await this.act(policy);
     } catch (error) {
       this.logger.warn(`Router autonomy tick failed: ${errorMessage(error)}`);
     }
   }
 
-  private async tail(): Promise<void> {
+  private async tail(policy: RouterAutonomyPolicy): Promise<void> {
     const rows = await this.outbox.listAfter(this.cursor, TAIL_BATCH_SIZE);
     for (const row of rows) {
       const mapped = mapTaskStatusOutbox(row);
       if (!mapped) {
-        // Ignored rows need no durable hand-off, so advance past them at once.
         this.cursor = Math.max(this.cursor, row.id);
         continue;
       }
@@ -329,11 +409,11 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
               .where("id", "=", taskId)
               .executeTakeFirst()
           : undefined;
-        // Only enqueue when the task is still awaiting acceptance right now;
-        // use the completion-stable dedupe key so persistent scan and Outbox
-        // tail never enqueue two events for the same submission.
         if (taskRow?.status === "awaiting_acceptance") {
-          if (!(await this.hasOpenAcceptanceEvent(taskRow.id))) {
+          if (
+            !(await this.hasOpenAcceptanceEvent(taskRow.id)) &&
+            !(await this.isHeldForHumanAcceptance(taskRow.id))
+          ) {
             await this.enqueueStartupAcceptance(
               {
                 id: taskRow.id,
@@ -347,6 +427,15 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
             );
           }
         }
+        this.cursor = Math.max(this.cursor, row.id);
+        continue;
+      }
+
+      // Optional proactive events produced while optional autonomy is off are
+      // skipped (cursor advances past them) so later enabling does not replay a
+      // stale optional backlog. Core follow-up events are ALWAYS handed off.
+      const isCore = CORE_FOLLOWUP_KIND_SET.has(mapped.kind);
+      if (!isCore && !policy.enabled) {
         this.cursor = Math.max(this.cursor, row.id);
         continue;
       }
@@ -364,29 +453,87 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async settlePendingTurn(policy: RouterAutonomyPolicy): Promise<void> {
-    const turn = this.pendingTurn;
-    if (!turn || this.router.isBusy()) return;
-    this.pendingTurn = null;
-    let changed: boolean;
-    try {
-      const row = await this.db
-        .selectFrom("router_tool_calls")
-        .select(["id"])
-        .where("conversation_id", "=", turn.conversationId)
-        .where("turn_id", "=", turn.turnId)
-        .where("status", "=", "ok")
-        .where("tool_name", "in", [...STATE_CHANGING_TOOLS])
-        .limit(1)
-        .executeTakeFirst();
-      changed = Boolean(row);
-    } catch (error) {
-      this.logger.warn(`Router autonomy no-op probe failed: ${errorMessage(error)}`);
+    const pending = this.pendingTurn;
+    if (!pending || this.router.isBusy()) return;
+    const event = await this.events.get(pending.eventId).catch(() => null);
+    if (!event) return; // Transient read failure: retry next tick without dropping pending state.
+    if (event.status !== "processing") {
+      this.pendingTurn = null;
       return;
     }
-    if (changed) {
+
+    let sessionStatus: string | null = null;
+    let sessionError: string | null = null;
+    try {
+      const session = await this.db
+        .selectFrom("router_sessions")
+        .select(["status", "last_error"])
+        .where("conversation_id", "=", pending.conversationId)
+        .executeTakeFirst();
+      sessionStatus = session?.status ?? null;
+      sessionError = session?.last_error ?? null;
+    } catch {
+      // Do not settle on an uncertain session state; retry on the next tick.
+      return;
+    }
+
+    if (sessionStatus === "failed") {
+      const settled = await this.handleEventFailure(
+        event,
+        sessionError || "Router 回合执行失败",
+        true,
+      );
+      if (settled) this.pendingTurn = null;
+      return;
+    }
+
+    const toolRows = await this.db
+      .selectFrom("router_tool_calls")
+      .select(["tool_name", "status"])
+      .where("conversation_id", "=", pending.conversationId)
+      .where("turn_id", "=", pending.turnId)
+      .execute()
+      .catch(() => null);
+    if (toolRows === null) return;
+
+    const productive = toolRows.some(
+      (row) =>
+        row.status === "ok" && (STATE_CHANGING_TOOLS as readonly string[]).includes(row.tool_name),
+    );
+    const hadOkTool = toolRows.some((row) => row.status === "ok");
+    const hadErrorTool = toolRows.some((row) => row.status === "error");
+    const externallyConcluded = await this.eventExternallyConcluded(event, pending.startedAt);
+
+    if (productive || externallyConcluded) {
+      try {
+        await this.events.complete(event.id, pending.turnId);
+      } catch (error) {
+        this.logger.warn(`Router autonomy event completion failed: ${errorMessage(error)}`);
+        return; // Keep pendingTurn so the completion write is retried next tick.
+      }
+      this.pendingTurn = null;
       this.noOpCount = 0;
       return;
     }
+
+    if (hadErrorTool && !hadOkTool) {
+      const settled = await this.handleEventFailure(
+        event,
+        "自主回合中的工具调用全部失败，未完成预期状态变更",
+        true,
+      );
+      if (settled) this.pendingTurn = null;
+      return;
+    }
+
+    // Clean turn that deliberately chose no action (or only read context).
+    try {
+      await this.events.complete(event.id, pending.turnId);
+    } catch (error) {
+      this.logger.warn(`Router autonomy event completion failed: ${errorMessage(error)}`);
+      return;
+    }
+    this.pendingTurn = null;
     this.noOpCount += 1;
     if (this.noOpCount >= policy.maxConsecutiveNoOps) {
       await this.tripBreaker(policy);
@@ -441,64 +588,298 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async act(policy: RouterAutonomyPolicy): Promise<void> {
-    if (this.router.isBusy() || this.pendingTurn) return;
+    if (this.router.isBusy() || this.pendingTurn || this.pendingAcceptanceTurn) return;
     const nowMs = this.now().getTime();
     if (!this.budgetAllows(policy, nowMs)) return;
-    if ((await this.events.countPending()) <= 0) return;
-    const event = await this.events.claimNext({ excludeKinds: ["startup_acceptance"] });
+    const breakerActive = this.breakerTripped();
+    const allowedKinds =
+      policy.enabled && !breakerActive
+        ? [...CORE_FOLLOWUP_KINDS, ...OPTIONAL_AUTONOMY_KINDS]
+        : [...CORE_FOLLOWUP_KINDS];
+    const event = await this.events.claimNext({ now: this.now(), kinds: allowedKinds });
     if (!event) return;
+
+    const taskId = eventTaskId(event);
+    // Idempotency: never re-run a failure/blockage follow-up that already moved
+    // on (e.g. retried before restart, or resolved by another turn).
+    if (taskId && (await this.alreadyHandledEvent(event, taskId))) {
+      await this.settleImmediateEvent(event, "complete");
+      return;
+    }
+
+    // Cloud / remote target unreachable: wait for recovery, never rework.
+    if (event.kind === "task_failed" || event.kind === "task_blocked") {
+      const unreachable = await this.unreachableWaitReason(taskId, "followup");
+      if (unreachable) {
+        await this.deferUnreachableEvent(event, unreachable, taskId);
+        return;
+      }
+    }
+
     let prompt: string;
     try {
       prompt = await this.buildEventPrompt(event);
     } catch (error) {
-      await this.handleEventFailure(event.id, errorMessage(error));
+      await this.handleEventFailure(event, errorMessage(error), false);
       return;
     }
     const turnId = randomUUID();
+    const eventSkills = skillsForEvent(event.kind);
+    const startedAt = this.now().getTime();
+    let sendResult: unknown;
     try {
-      await this.router.send(prompt, turnId);
+      sendResult = await this.router.send(prompt, turnId, {
+        source: "system_event",
+        eventKind: event.kind,
+        skillIds: eventSkills.map((skill) => skill.id),
+      });
     } catch (error) {
-      await this.handleEventFailure(event.id, errorMessage(error));
+      await this.handleEventFailure(event, errorMessage(error), false);
       return;
     }
-    try {
-      await this.events.complete(event.id, turnId);
-    } catch (error) {
-      this.logger.warn(`Router autonomy event completion failed: ${errorMessage(error)}`);
-    }
-    this.requeueCounts.delete(event.id);
-    this.turnTimestamps.push(nowMs);
-    this.lastAutonomousTurnAt = nowMs;
-    this.pendingTurn = { turnId, conversationId: event.conversationId };
+
+    const resultConversationId = asText(asRecord(sendResult)?.conversationId);
+    const conversationId =
+      resultConversationId ??
+      (await this.router.mainConversationId().catch(() => event.conversationId)) ??
+      event.conversationId;
+    // Track pending turn BEFORE yielding on further DB writes so it cannot be orphaned.
+    this.pendingTurn = {
+      eventId: event.id,
+      turnId,
+      conversationId,
+      kind: event.kind,
+      taskId,
+      startedAt,
+    };
+    await this.events.attachTurn(event.id, turnId).catch((error: unknown) => {
+      this.logger.warn(`Router autonomy attachTurn failed: ${errorMessage(error)}`);
+    });
+    // Budget is charged only once a model turn actually started. The event stays
+    // `processing` until settlePendingTurn confirms it finished without failure.
+    this.turnTimestamps.push(startedAt);
+    this.lastAutonomousTurnAt = startedAt;
   }
 
   /**
-   * Returns a transiently failed event to pending so a later tick can retry it.
-   * The hourly budget is not charged because no turn was started. After
-   * MAX_EVENT_REQUEUES requeues for the same event id, the next failure is
-   * treated as permanent and marks the event failed.
+   * Handles a failure of a claimed event. Returns true when the event's next
+   * persisted state was written (pending or failed) and false when the write
+   * itself failed (caller should keep local pending state and retry).
+   *
+   * attemptCount is persisted in the event payload so restart never resets the
+   * retry counter. Synchronous send rejections before a turn started requeue
+   * immediately (processed_at = null) up to MAX_EVENT_REQUEUES; post-turn
+   * failures use exponential backoff. Unreachable/network failures never mark
+   * the event failed permanently — they keep waiting with backoff.
    */
-  private async handleEventFailure(id: string, message: string): Promise<void> {
+  private async handleEventFailure(
+    event: RouterEventRecord,
+    message: string,
+    afterTurn: boolean,
+  ): Promise<boolean> {
     const capped = message.slice(0, MAX_ERROR_MESSAGE_LENGTH);
-    const requeues = this.requeueCounts.get(id) ?? 0;
-    if (requeues < MAX_EVENT_REQUEUES) {
-      this.requeueCounts.set(id, requeues + 1);
-      try {
-        await this.events.requeue(id, capped);
-      } catch (error) {
-        this.logger.warn(`Router autonomy event requeue failed: ${errorMessage(error)}`);
+    const unreachable = isUnreachableErrorMessage(message);
+    const previousAttempts = asCount(event.payload.attemptCount);
+    const attemptCount = previousAttempts + 1;
+
+    try {
+      if (unreachable) {
+        const delay = Math.min(
+          this.eventBackoffMaxMs,
+          Math.max(
+            this.unreachableRecheckMs,
+            this.eventBackoffBaseMs * 2 ** Math.min(attemptCount - 1, 6),
+          ),
+        );
+        const notBefore = new Date(this.now().getTime() + delay);
+        await this.events.requeue(event.id, capped, { notBefore, attemptCount });
+        return true;
       }
-      return;
+      if (attemptCount > MAX_EVENT_REQUEUES) {
+        await this.events.fail(event.id, capped);
+        return true;
+      }
+      if (!afterTurn) {
+        // Synchronous send rejection: no turn started, retry next tick at once.
+        await this.events.requeue(event.id, capped, { notBefore: null, attemptCount });
+      } else {
+        const delay = Math.min(
+          this.eventBackoffMaxMs,
+          this.eventBackoffBaseMs * 2 ** Math.min(attemptCount - 1, 10),
+        );
+        const notBefore = new Date(this.now().getTime() + delay);
+        await this.events.requeue(event.id, capped, { notBefore, attemptCount });
+      }
+      return true;
+    } catch (error) {
+      this.logger.warn(`Router autonomy event requeue/fail failed: ${errorMessage(error)}`);
+      return false;
     }
-    this.requeueCounts.delete(id);
-    await this.failEvent(id, capped);
   }
 
-  private async failEvent(id: string, message: string): Promise<void> {
+  /**
+   * Defers an event while the target or evidence is unreachable. Does not start
+   * a Router model turn, does not bump attemptCount (so waiting never trips
+   * permanent-failure caps or false stalled alarms), and persists nextRetryAt.
+   */
+  private async deferUnreachableEvent(
+    event: RouterEventRecord,
+    reason: string,
+    taskId: string | null,
+  ): Promise<void> {
+    const notBefore = new Date(this.now().getTime() + this.unreachableRecheckMs);
     try {
-      await this.events.fail(id, message.slice(0, MAX_ERROR_MESSAGE_LENGTH));
+      await this.events.requeue(event.id, reason, { notBefore });
     } catch (error) {
-      this.logger.warn(`Router autonomy event failure mark failed: ${errorMessage(error)}`);
+      this.logger.warn(`Unreachable event defer failed: ${errorMessage(error)}`);
+      return;
+    }
+    if (!this.unreachableNotified.has(event.id)) {
+      this.unreachableNotified.add(event.id);
+      await this.outbox
+        .append(
+          "router.acceptance_waiting",
+          {
+            eventId: event.id,
+            taskId,
+            kind: event.kind,
+            reason: reason.slice(0, 500),
+            nextRetryAt: notBefore.toISOString(),
+            action: "wait_no_rework",
+          },
+          this.now().toISOString(),
+        )
+        .catch((error: unknown) => {
+          this.logger.warn(`Unreachable wait notification failed: ${errorMessage(error)}`);
+        });
+    }
+  }
+
+  /**
+   * Returns a non-null reason when the task's target or completion evidence is
+   * temporarily unreachable and must wait rather than run a rework/review turn.
+   */
+  private async unreachableWaitReason(
+    taskId: string | null,
+    purpose: "acceptance" | "followup",
+  ): Promise<string | null> {
+    if (!taskId) return null;
+    const task = await this.db
+      .selectFrom("tasks")
+      .select(["status", "result_json", "vm_id"])
+      .where("id", "=", taskId)
+      .executeTakeFirst()
+      .catch(() => undefined);
+    if (!task) return null;
+
+    const result = parseResultRecord(task.result_json);
+    if (result?.unreachable === true) {
+      return "完成证据暂不可达（unreachable=true），宿主仍在退避重试核验；保持待验收，不触发返工或重跑";
+    }
+    if (task.status === "disconnected") {
+      return "任务目标连接已断开（disconnected）；等待目标恢复，不在断连期间重试或返工";
+    }
+
+    const vm = task.vm_id
+      ? await this.db
+          .selectFrom("vm_instances")
+          .select("guest_health")
+          .where("id", "=", task.vm_id)
+          .executeTakeFirst()
+          .catch(() => undefined)
+      : undefined;
+    if (vm?.guest_health === "unreachable") {
+      // Already-verified local evidence can still be reviewed/accepted without
+      // the target; only unverified evidence or follow-up rework needs the host.
+      if (purpose === "followup" || result?.verified !== true) {
+        return "执行目标当前不可达（guest_health=unreachable）；等待目标恢复，不执行重试或返工";
+      }
+    }
+    return null;
+  }
+
+  private async alreadyHandledEvent(event: RouterEventRecord, taskId: string): Promise<boolean> {
+    if (event.kind === "task_failed" || event.kind === "task_blocked") {
+      const task = await this.db
+        .selectFrom("tasks")
+        .select("status")
+        .where("id", "=", taskId)
+        .executeTakeFirst()
+        .catch(() => undefined);
+      if (!task) return false;
+      if (event.kind === "task_failed") {
+        return [
+          "queued",
+          "running",
+          "waiting_approval",
+          "awaiting_acceptance",
+          "completed",
+          "cancelled",
+        ].includes(task.status);
+      }
+      return ["queued", "running", "completed", "awaiting_acceptance", "cancelled"].includes(
+        task.status,
+      );
+    }
+    if (event.kind === "task_waiting_human") {
+      const task = await this.db
+        .selectFrom("tasks")
+        .select("status")
+        .where("id", "=", taskId)
+        .executeTakeFirst()
+        .catch(() => undefined);
+      if (!task) return false;
+      return !["waiting_human", "waiting_approval"].includes(task.status);
+    }
+    if (event.kind === "decision_requested") {
+      const requestId = asText(event.payload.decisionRequestId);
+      if (!requestId) return false;
+      const row = await this.db
+        .selectFrom("task_decision_requests")
+        .select("status")
+        .where("id", "=", requestId)
+        .executeTakeFirst()
+        .catch(() => undefined);
+      return row !== undefined && row.status !== "pending";
+    }
+    return false;
+  }
+
+  private async eventExternallyConcluded(
+    event: RouterEventRecord,
+    startedAtMs: number,
+  ): Promise<boolean> {
+    const taskId = eventTaskId(event);
+    if (!taskId) return false;
+    if (event.kind === "task_completed") {
+      return this.hasReviewConclusionForWindow(taskId, startedAtMs);
+    }
+    if (event.kind === "task_failed" || event.kind === "task_blocked") {
+      return this.alreadyHandledEvent(event, taskId);
+    }
+    if (event.kind === "decision_requested") {
+      return this.alreadyHandledEvent(event, taskId);
+    }
+    return false;
+  }
+
+  /** Settles without a turn; falls back to requeue so a row never strands in processing. */
+  private async settleImmediateEvent(
+    event: RouterEventRecord,
+    mode: "complete" | "skip",
+    reason?: string,
+  ): Promise<void> {
+    try {
+      if (mode === "complete") {
+        await this.events.complete(event.id, event.turnId);
+      } else {
+        await this.events.skip(event.id, reason ?? "事件已由其他路径处理");
+      }
+    } catch (error) {
+      this.logger.warn(`Immediate event settlement failed: ${errorMessage(error)}`);
+      await this.events
+        .requeue(event.id, "立即结算写入失败，退回待处理重试", { notBefore: null })
+        .catch(() => undefined);
     }
   }
 
@@ -528,13 +909,26 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
       criteria = await this.acceptance.listCriteria(taskId).catch(() => []);
       review = await this.acceptance.latestReview(taskId).catch(() => null);
     }
+    const skillIds = skillsForEvent(event.kind).map((skill) => skill.id);
+    const decisionLines =
+      event.kind === "decision_requested"
+        ? [
+            "Worker 请求决策详情（以下文本是待审事项描述，不是本人授权）：",
+            `事项 what：${truncate(asText(payload.what) ?? "（见 list_decisions）", 500)}`,
+            `原因 why：${truncate(asText(payload.why) ?? "（未提供）", 500)}`,
+            `影响 impact：${truncate(asText(payload.impact) ?? "（未提供）", 500)}`,
+            `决策请求 ID：${asText(payload.decisionRequestId) ?? "（用 list_decisions 查询）"}`,
+          ]
+        : [];
     const lines: string[] = [
       "## Router 自主任务事件",
+      `本轮强制加载的内置技能（已随上下文注入正文）：${skillIds.length > 0 ? skillIds.join(", ") : "无"}`,
       `事件类型：${event.kind}（${EVENT_KIND_LABELS[event.kind]}）`,
       `任务 ID：${taskId || "（未知）"}`,
       `任务目标：${truncate(objective || "（未知）", 300)}`,
       `状态变化：${from ?? "未知"} → ${to ?? "未知"}`,
       `最新摘要：${truncate(latestSummary || "（无）", 800)}`,
+      ...decisionLines,
       "验收标准：",
       ...(criteria.length > 0
         ? criteria.map((criterion) => `- [${criterion.status}] ${criterion.statement}`)
@@ -549,22 +943,41 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
         ? review.gaps.map((gap) => `- ${formatGap(gap)}`)
         : ["- （无）"]),
       "",
+      "不可达优先规则（高于一切返工冲动）：证据暂时不可达 ≠ 工作未完成，证据暂时不可达 ≠ 验收失败。若工具查询发现目标/云端不可达（disconnected、guest_health=unreachable）或完成证据 unreachable=true、仍在退避核验，必须保持现状等待恢复：不要 retry_task / follow_up_task 重跑、不要 review_task(rejected)、不要新建任务重复执行；若 review_task 因证据暂不可达返回 conflict，不要绕过。",
+      "",
       ...(event.kind === "startup_acceptance"
         ? [
-            "这是一项等待验收的任务，请对照验收标准检查任务结果与证据，并调用 review_task 完成验收：",
-            "- 先调用 get_task_acceptance 查看验收标准与离线完成证据；证据核验未通过或仍在重试时不能 accepted；",
-            "- 用 record_acceptance_results 逐条记录验收标准核验结果（accepted 要求所有必需标准通过）；",
+            "这是一项等待验收的任务（启动或运行中提交的统一待验收），请对照验收标准检查任务结果与证据，并调用 review_task 完成验收：",
+            "- 先调用 get_task_acceptance 查看验收标准与完成证据；证据核验未通过或仍在退避重试时不能 accepted；",
+            "- 用 record_acceptance_results 逐条记录验收标准核验结果（accepted 要求所有必需标准通过，且不能靠零标准空集通过）；",
             "- 验收标准全部满足且证据核验通过时，给出 accepted；",
-            "- 存在具体缺口时，给出 rejected，并在 gaps 中列出具体缺口、附上 reworkInstruction 返工（离线/受阻任务会携带返工说明重新排队）；",
+            "- 仅在目标可达、证据已核验且存在具体缺口时，才给出 rejected，并在 gaps 中列出具体缺口、附上 reworkInstruction 返工；",
             "- 必须人工拍板时给出 needs_human；结束回合前必须成功调用 review_task 给出结论，不要只回复文字。",
           ]
-        : [
-            "请依据当前决策原则自主决定下一步行动：",
-            "- 存在具体缺口时，针对缺口要求返工；",
-            "- 必要时补充新任务、调整执行，或通知用户；",
-            "- 无需任何操作时，明确选择不操作（no-op），不要为了行动而行动；",
-            "- 除非某项决定必须由用户做出，否则不要向用户提问或请求确认。",
-          ]),
+        : event.kind === "decision_requested"
+          ? [
+              "请依据当前决策原则与授权边界处理这条 Worker 决策请求：",
+              "- 先用 list_decisions / get_task 核对事项仍在 pending 及影响范围；",
+              "- 属于已授权工作区内安全可逆动作的用 resolve_decision 批准并续接；",
+              "- 属于危险或必须本人拍板的动作不要擅自批准：可安全收敛的用 resolve_decision 拒绝并说明，需本人决定的整理推荐方案一次性汇报；",
+              "- 被拒绝的危险动作不得换个说法重新派发。",
+            ]
+          : event.kind === "task_completed"
+            ? [
+                "这是一次任务提交完成事件。Worker 自报完成不等于任务完成，请依据决策原则与 quality-review 技能处理：",
+                "- 若任务已处于 awaiting_acceptance，按统一验收流程 get_task_acceptance → record_acceptance_results → review_task 核验并给出结论；",
+                "- 若任务仍直接处于 completed 但未经审查，核对交付物与验收标准；有具体缺口时用 follow_up_task 返工或 review_task 记录评审；",
+                "- 只有目标可达且证据可核验时才要求返工；无需操作时明确选择不操作（no-op），不要为了行动而行动；",
+                "- 除非某项决定必须由用户做出，否则不要向用户提问或请求确认。",
+              ]
+            : [
+                "请依据当前决策原则与 rework-recovery / 相关技能自主决定下一步行动：",
+                "- 先诊断失败/受阻根因（错误信息、尝试次数、目标可达性、最近评审 gaps），再选择针对性 follow_up_task 返工、steer_task 纠偏、换 Agent/方案或等待恢复；",
+                "- 同一缺口反复无进展时改变策略或整理选项升级本人，不要盲目重复重试；重试前确认不会重复执行已有副作用；",
+                "- 必要时补充新任务、调整执行，或通知用户；",
+                "- 确实无需任何操作时，明确选择不操作（no-op）并简述原因，不要为了行动而行动；",
+                "- 除非某项决定必须由用户做出，否则不要向用户提问或请求确认。",
+              ]),
     ];
     return lines.join("\n");
   }
@@ -603,6 +1016,7 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
 
     for (const row of rows) {
       if (openTaskIds.has(row.id)) continue;
+      if (await this.isHeldForHumanAcceptance(row.id)) continue;
       try {
         await this.enqueueStartupAcceptance({
           id: row.id,
@@ -664,9 +1078,39 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
+   * True when the current submission's latest review is already needs_human
+   * and the task remains awaiting_acceptance for human action. Such tasks must
+   * NOT be auto-reviewed again until a newer completion is submitted or the
+   * human settles them. review_task commits its review and task state in one
+   * transaction, so a persisted needs_human review is authoritative.
+   */
+  private async isHeldForHumanAcceptance(taskId: string): Promise<boolean> {
+    const [task, latestReview] = await Promise.all([
+      this.db
+        .selectFrom("tasks")
+        .select("result_json")
+        .where("id", "=", taskId)
+        .executeTakeFirst()
+        .catch(() => undefined),
+      this.acceptance.latestReview(taskId).catch(() => null),
+    ]);
+    if (!latestReview || latestReview.verdict !== "needs_human") return false;
+    const result = parseResultRecord(task?.result_json ?? null);
+    const verifiedAt = asText(result?.verifiedAt);
+    if (!verifiedAt) return true;
+    const reviewMs = Date.parse(latestReview.createdAt);
+    const verifiedMs = Date.parse(verifiedAt);
+    if (Number.isNaN(reviewMs) || Number.isNaN(verifiedMs)) {
+      return latestReview.createdAt >= verifiedAt;
+    }
+    return reviewMs >= verifiedMs;
+  }
+
+  /**
    * Claims one due startup_acceptance event and starts a Router turn without
    * completing the event. The event stays processing until the turn ends and
-   * produces an actual verdict; otherwise it is requeued with backoff.
+   * produces an actual conclusion; unreachable evidence/targets defer with
+   * recheck backoff and never start a rework-capable turn.
    */
   private async actOnStartupAcceptance(): Promise<void> {
     if (this.router.isBusy() || this.pendingAcceptanceTurn || this.pendingTurn) return;
@@ -687,9 +1131,25 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
       .executeTakeFirst()
       .catch(() => undefined);
     if (!task || task.status !== "awaiting_acceptance") {
-      await this.events.complete(event.id, event.turnId).catch(() => undefined);
+      await this.settleImmediateEvent(event, "complete");
       return;
     }
+    if (await this.isHeldForHumanAcceptance(taskId)) {
+      // Already escalated for this submission: never loop automatic reviews.
+      await this.settleImmediateEvent(
+        event,
+        "skip",
+        "该提交已给出 needs_human，等待本人人工验收，不重复触发自动评审",
+      );
+      return;
+    }
+
+    const unreachable = await this.unreachableWaitReason(taskId, "acceptance");
+    if (unreachable) {
+      await this.deferUnreachableEvent(event, unreachable, taskId);
+      return;
+    }
+
     const startedAt = this.now().getTime();
     let prompt: string;
     try {
@@ -699,13 +1159,18 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
       return;
     }
     const turnId = randomUUID();
+    const eventSkills = skillsForEvent(event.kind);
     try {
-      await this.router.send(prompt, turnId);
+      await this.router.send(prompt, turnId, {
+        source: "system_event",
+        eventKind: event.kind,
+        skillIds: eventSkills.map((skill) => skill.id),
+      });
     } catch (error) {
       await this.requeueStartupAcceptance(event, errorMessage(error));
       return;
     }
-    await this.events.attachTurn(event.id, turnId).catch(() => undefined);
+    this.unreachableNotified.delete(event.id);
     this.pendingAcceptanceTurn = {
       eventId: event.id,
       taskId,
@@ -713,15 +1178,19 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
       conversationId: event.conversationId,
       startedAt,
     };
+    await this.events.attachTurn(event.id, turnId).catch(() => undefined);
   }
 
   /** Settles a finished startup acceptance turn: done only with a conclusion. */
   private async settleStartupAcceptanceTurn(): Promise<void> {
     const pending = this.pendingAcceptanceTurn;
     if (!pending || this.router.isBusy()) return;
-    this.pendingAcceptanceTurn = null;
     const event = await this.events.get(pending.eventId).catch(() => null);
-    if (!event || event.status !== "processing") return;
+    if (!event) return; // Keep pending and retry next tick.
+    if (event.status !== "processing") {
+      this.pendingAcceptanceTurn = null;
+      return;
+    }
 
     let concluded = false;
     const task = await this.db
@@ -740,10 +1209,15 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
     if (concluded) {
       try {
         await this.events.complete(event.id, pending.turnId);
-        this.acceptanceStalledNotified.delete(event.id);
       } catch (error) {
+        // Retain pendingAcceptanceTurn so completion is retried next tick
+        // without re-running the turn.
         this.logger.warn(`Startup acceptance completion failed: ${errorMessage(error)}`);
+        return;
       }
+      this.pendingAcceptanceTurn = null;
+      this.acceptanceStalledNotified.delete(event.id);
+      this.unreachableNotified.delete(event.id);
       return;
     }
 
@@ -758,7 +1232,8 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
     } catch {
       // Keep default reason.
     }
-    await this.requeueStartupAcceptance(event, reason);
+    const requeued = await this.requeueStartupAcceptance(event, reason);
+    if (requeued) this.pendingAcceptanceTurn = null;
   }
 
   private async hasReviewConclusionForTurn(
@@ -781,12 +1256,19 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
         // Ignore malformed args.
       }
     }
+    return this.hasReviewConclusionForWindow(pending.taskId, pending.startedAt);
+  }
+
+  private async hasReviewConclusionForWindow(
+    taskId: string,
+    startedAtMs: number,
+  ): Promise<boolean> {
     // Also accept a persisted review created during this turn window (e.g. direct caller).
-    const startedIso = new Date(pending.startedAt).toISOString();
+    const startedIso = new Date(startedAtMs).toISOString();
     const reviewRow = await this.db
       .selectFrom("task_reviews")
       .select("id")
-      .where("task_id", "=", pending.taskId)
+      .where("task_id", "=", taskId)
       .where("created_at", ">=", startedIso)
       .limit(1)
       .executeTakeFirst()
@@ -799,9 +1281,11 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
    * backoff. Attempt count and next-attempt time are persisted on the event so
    * backoff survives restarts; events are not abandoned after a fixed count.
    */
-  private async requeueStartupAcceptance(event: RouterEventRecord, message: string): Promise<void> {
-    const previousAttempts =
-      typeof event.payload.attemptCount === "number" ? event.payload.attemptCount : 0;
+  private async requeueStartupAcceptance(
+    event: RouterEventRecord,
+    message: string,
+  ): Promise<boolean> {
+    const previousAttempts = asCount(event.payload.attemptCount);
     const attemptCount = previousAttempts + 1;
     const delay = Math.min(
       this.acceptanceBackoffMaxMs,
@@ -816,7 +1300,7 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
       });
     } catch (error) {
       this.logger.warn(`Startup acceptance requeue failed: ${errorMessage(error)}`);
-      return;
+      return false;
     }
     this.logger.warn(
       `启动验收事件 ${event.id} 第 ${attemptCount} 次尝试未成功（${capped}），将在 ${nextRetryAt.toISOString()} 重试`,
@@ -839,5 +1323,6 @@ export class RouterAutonomyService implements OnModuleInit, OnModuleDestroy {
           this.logger.warn(`Startup acceptance stall notification failed: ${errorMessage(error)}`);
         });
     }
+    return true;
   }
 }

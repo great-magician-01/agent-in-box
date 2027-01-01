@@ -12,8 +12,10 @@ import type { CreateTaskInput } from "../../persistence/services/task-service";
 import { nowIso } from "../../persistence/time";
 import { validatePromptText } from "../worker-runtime.policy";
 import { claimWorkerOnce } from "./claim";
+import { offlineBudgetMs } from "./lifecycle";
 import {
   assertExpectedExecution,
+  bestEffort,
   currentTurn,
   errorMessage,
   requireWorker,
@@ -110,6 +112,7 @@ export async function followUpWorker(
   workerId: string,
   input: WorkerPromptRequest,
   expected?: WorkerExecutionExpectation,
+  meta?: { turnId?: string; decisionId?: string },
 ): Promise<WorkerSteerResult> {
   const worker = await requireWorker(ctx, workerId);
   const active = ctx.state.active.get(workerId);
@@ -117,6 +120,9 @@ export async function followUpWorker(
   assertExpectedExecution(active, expected);
   const taskId = active.taskId;
   const text = validatePromptText(input?.text);
+  if (active.finishing) {
+    throw new PersistenceError("conflict", "Worker 上一回合仍在收尾，请稍后重试");
+  }
   if (taskId && !active.turnId) {
     // The session is idle between turns (for example paused waiting for a host
     // decision). followUp with a turn is rejected on an idle session while an
@@ -126,42 +132,66 @@ export async function followUpWorker(
     if (executionAttempt === null) {
       throw new PersistenceError("conflict", "Worker 当前任务缺少执行代际，无法开始新回合");
     }
-    const turnId = randomUUID();
+    const turnId = meta?.turnId ?? randomUUID();
     const previous = {
       turnId: active.turnId,
       decisionPending: active.decisionPending,
       pausedAt: active.pausedAt,
+      budgetExhausted: active.budgetExhausted ?? false,
     };
     active.turnId = turnId;
     active.decisionPending = false;
     active.pausedAt = null;
+    active.budgetExhausted = false;
     try {
       await active.connection.prompt(active.sessionId, {
         text,
         turn: { turnId, taskId, executionAttempt },
       });
     } catch (error) {
-      active.turnId = previous.turnId;
-      active.decisionPending = previous.decisionPending;
-      active.pausedAt = previous.pausedAt;
+      // A transport timeout after the remote accepted the prompt must not roll
+      // back turn identity: rolling back would cause the next retry to send a
+      // second prompt into an already-running turn. Keep turnId so the caller
+      // probes remote turnActive before retrying.
+      if (!isRetryableTransportError(error)) {
+        active.turnId = previous.turnId;
+        active.decisionPending = previous.decisionPending;
+        active.pausedAt = previous.pausedAt;
+        active.budgetExhausted = previous.budgetExhausted;
+      }
       await ctx.tasks
         .recordWorkerEvent(taskId, "worker.turn_start_failed", {
           workerId,
           turnId,
           executionAttempt,
+          ...(isRetryableTransportError(error) ? { uncertain: true } : {}),
           error: errorMessage(error),
         })
         .catch(() => undefined);
       throw error;
     }
-    await ctx.tasks.recordWorkerEvent(taskId, "worker.turn_started", {
-      workerId,
-      turnId,
-      executionAttempt,
-    });
-    await ctx.cua.extendDeadline(taskId, executionAttempt, ctx.decisionPauseTimeoutMs);
-    await recordInput(ctx, workerId, "follow_up", text, "handled");
-    await appendMessage(ctx, worker, taskId, "user", "follow_up", text);
+    // The remote turn is now running: post-prompt bookkeeping failures must
+    // never propagate as prompt failures (which would trigger a duplicate prompt).
+    await bestEffort(ctx, "record decision/turn started event", () =>
+      ctx.tasks.recordWorkerEvent(taskId, "worker.turn_started", {
+        workerId,
+        turnId,
+        executionAttempt,
+        ...(meta?.decisionId ? { decisionId: meta.decisionId } : {}),
+      }),
+    );
+    const extensionMs = active.offline
+      ? await offlineBudgetMs(ctx, worker.vmId).catch(() => ctx.decisionPauseTimeoutMs)
+      : ctx.decisionPauseTimeoutMs;
+    await bestEffort(ctx, "extend CUA deadline after follow-up", () =>
+      ctx.cua.extendDeadline(taskId, executionAttempt, extensionMs),
+    );
+    await bestEffort(ctx, "record follow-up input", () =>
+      recordInput(ctx, workerId, "follow_up", text, "handled"),
+    );
+    await bestEffort(ctx, "append follow-up message", () =>
+      appendMessage(ctx, worker, taskId, "user", "follow_up", text),
+    );
     return { disposition: "started", taskId };
   }
   const turn = currentTurn(active);
@@ -175,6 +205,14 @@ export async function followUpWorker(
     await ctx.tasks.recordWorkerEvent(taskId, "worker.follow_up", { disposition });
   }
   return { disposition, taskId };
+}
+
+function isRetryableTransportError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { retryable?: unknown }).retryable === true
+  );
 }
 
 export async function listMessages(

@@ -44,6 +44,13 @@ export const MAX_ROUTER_AUTONOMY_NO_OPS = 10;
 export const MIN_ROUTER_AUTONOMY_INTERVAL_MS = 5_000;
 export const MAX_ROUTER_AUTONOMY_INTERVAL_MS = 3_600_000;
 
+/**
+ * Optional proactive exploration / background autonomy stays opt-in (off by
+ * default) because the user has not authorized open-ended exploration.
+ * Mandatory responsibility for dispatched tasks (completion, failure,
+ * blockage and acceptance) is enforced independently of this switch in
+ * RouterAutonomyService and remains enabled by default within budget.
+ */
 export const DEFAULT_ROUTER_AUTONOMY_POLICY: RouterAutonomyPolicy = {
   enabled: false,
   maxTurnsPerHour: 6,

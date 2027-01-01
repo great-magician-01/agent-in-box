@@ -14,6 +14,14 @@ import type { AgentRoutingService } from "../agents/agent-routing.service";
 import { PersistenceError } from "../persistence/errors";
 import type { WorkerRuntimeService } from "../workers/worker-runtime.service";
 
+export {
+  environmentToolSpecs,
+  ROUTER_ENVIRONMENT_TOOL_DEPS,
+  ROUTER_ENVIRONMENT_TOOL_NAMES,
+  ROUTER_STATE_CHANGING_ENVIRONMENT_TOOLS,
+  type RouterEnvironmentToolDeps,
+} from "./router-environment-tools";
+
 export interface RouterWorkerToolContext {
   conversationId: string;
   turnId?: string;

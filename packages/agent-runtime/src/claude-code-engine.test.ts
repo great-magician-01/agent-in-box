@@ -51,6 +51,7 @@ interface CommandRecord {
   type: string;
   text?: string;
   subtype?: string;
+  behavior?: string;
 }
 
 async function readCommands(file: string): Promise<CommandRecord[]> {
@@ -310,12 +311,17 @@ describe("ClaudeCodeEngine", () => {
       "--session-id",
       session.sessionId,
       "--permission-mode",
-      "bypassPermissions",
+      "manual",
       "--permission-prompts",
       "none",
+      "--setting-sources",
+      "",
+      "--settings",
     ]) {
       expect(args).toContain(expected);
     }
+    expect(args).not.toContain("bypassPermissions");
+    expect(args).not.toContain("--dangerously-skip-permissions");
     const mcpPath = args[args.indexOf("--mcp-config") + 1];
     expect(mcpPath).toBeTruthy();
     const offline = argsRaw.mcpConfig.mcpServers.offline!;
@@ -350,8 +356,97 @@ describe("ClaudeCodeEngine", () => {
 
     const configPath = path.join(sessionRoot, "worker-1", "mcp-offline.json");
     expect(await readFile(configPath, "utf8")).toContain("sink-token");
+    const settingsPath = path.join(sessionRoot, "worker-1", "claude-offline-settings.json");
+    expect(args[args.indexOf("--settings") + 1]).toBe(settingsPath);
+    const settings = JSON.parse(await readFile(settingsPath, "utf8")) as {
+      hooks: {
+        PreToolUse: Array<{
+          matcher: string;
+          hooks: Array<{ type: string; command: string; timeout: number }>;
+        }>;
+      };
+    };
+    const preToolUse = settings.hooks.PreToolUse[0]!;
+    expect(preToolUse.matcher).toBe("*");
+    expect(preToolUse.hooks[0]!.command).toContain(offlineMcpServerPath);
+    expect(preToolUse.hooks[0]!.command).toContain("--permission-hook");
+    expect(preToolUse.hooks[0]!.timeout).toBe(10);
     await engine.close(session.sessionId);
     await expect(access(configPath)).rejects.toBeTruthy();
+    await expect(access(settingsPath)).rejects.toBeTruthy();
+  });
+
+  it("refuses to start Claude Code when the permission hook runtime is unusable", async () => {
+    const broken = makeEngine({}, { nodeBinary: path.join(root, "nonexistent-node-binary") });
+    try {
+      await expect(broken.startSession(baseSpec("worker-bad-node"))).rejects.toThrow(
+        /权限防线不可用/,
+      );
+      await expect(
+        access(path.join(sessionRoot, "worker-bad-node", "mcp-offline.json")),
+      ).rejects.toBeTruthy();
+      await expect(
+        access(path.join(sessionRoot, "worker-bad-node", "claude-offline-settings.json")),
+      ).rejects.toBeTruthy();
+    } finally {
+      await broken.dispose();
+    }
+  });
+
+  it("refuses to run when Claude reports an unprotected permission mode at init", async () => {
+    const eager = makeEngine({ FAKE_CLAUDE_PERMISSION_MODE: "bypassPermissions" });
+    try {
+      await expect(eager.startSession(baseSpec("worker-bypass-init"))).rejects.toThrow(/权限模式/);
+      await expect(
+        access(path.join(sessionRoot, "worker-bypass-init", "mcp-offline.json")),
+      ).rejects.toBeTruthy();
+    } finally {
+      await eager.dispose();
+    }
+
+    const lazy = makeEngine({
+      FAKE_CLAUDE_LAZY_INIT: "1",
+      FAKE_CLAUDE_PERMISSION_MODE: "bypassPermissions",
+    });
+    try {
+      const session = await lazy.startSession(baseSpec("worker-bypass-lazy"));
+      const collected = collect(lazy, session.sessionId);
+      await lazy.prompt(session.sessionId, { text: "go" });
+      await collected.waitFor((events) => events.some((event) => event.type === "session_failed"));
+      expect(sessionFailures(collected.events)[0]?.message).toMatch(/权限模式/);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(collected.events.some((event) => event.type === "session_ended")).toBe(false);
+      await expect(lazy.prompt(session.sessionId, { text: "again" })).rejects.toThrow(
+        "Claude Code 会话已失败",
+      );
+      collected.stop();
+    } finally {
+      await lazy.dispose();
+    }
+  });
+
+  it("explicitly denies unexpected can_use_tool control requests", async () => {
+    const asking = makeEngine({ FAKE_CLAUDE_ASK_PERMISSION: "1" });
+    try {
+      const session = await asking.startSession(baseSpec("worker-can-use-tool"));
+      await asking.prompt(session.sessionId, { text: "run" });
+      const deadline = Date.now() + 5000;
+      for (;;) {
+        const commands = await readCommands(commandLog);
+        if (
+          commands.some(
+            (record) => record.type === "control_response" && record.behavior === "deny",
+          )
+        ) {
+          break;
+        }
+        if (Date.now() > deadline) throw new Error("missing denied control_response");
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      await asking.close(session.sessionId);
+    } finally {
+      await asking.dispose();
+    }
   });
 
   it("maps partial text, tool events, permission denials and turn context", async () => {

@@ -442,6 +442,8 @@ export interface RouterMessagesTable {
   conversation_id: string;
   role: string;
   content: string;
+  /** Persisted provenance; defaults to human_user for legacy inserts. */
+  source: Generated<string>;
   created_at: string;
 }
 

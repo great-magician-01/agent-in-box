@@ -79,7 +79,7 @@ function emitInit() {
     session_id: reportedSessionId,
     mcp_servers: mcpServersForInit(),
     model: argValue("--model"),
-    permissionMode: argValue("--permission-mode"),
+    permissionMode: process.env.FAKE_CLAUDE_PERMISSION_MODE || argValue("--permission-mode"),
   };
   // The real CLI emits a status record right after init; writing both lines in
   // one chunk also exercises the engine's replay path.
@@ -334,7 +334,23 @@ process.stdin.on("data", (chunk) => {
         hasImages: Array.isArray(content) && content.some((item) => item && item.type === "image"),
       });
       queue.push(text);
+      if (process.env.FAKE_CLAUDE_ASK_PERMISSION === "1") {
+        write({
+          type: "control_request",
+          request_id: "perm-ask-1",
+          request: {
+            subtype: "can_use_tool",
+            tool_name: "Bash",
+            input: { command: "git push origin main" },
+          },
+        });
+      }
       processNext();
+    } else if (message.type === "control_response") {
+      logCommand({
+        type: "control_response",
+        behavior: message.response?.response?.behavior ?? "",
+      });
     } else if (message.type === "control_request") {
       logCommand({ type: "control_request", subtype: message.request?.subtype });
       if (message.request?.subtype === "interrupt") handleInterrupt(message.request_id);

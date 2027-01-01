@@ -24,6 +24,8 @@ import type {
   ModelSelectionSource,
   RouterConfigUpdate,
   RouterMessageRecord,
+  RouterMessageSource,
+  RouterPrincipleRecord,
   RouterSendResult,
   RouterStatus,
   RouterToolCallRecord,
@@ -44,6 +46,8 @@ import { SettingsService } from "../settings/settings.service";
 import { DecisionRequestService } from "../governance/decision-request.service";
 import { PrincipleService } from "../governance/principle.service";
 import { buildRouterSystemPrompt } from "./router-prompt";
+import { learnFromHumanUserMessage } from "./router-preference-learning";
+import { buildLoadedSkillsSection, isRouterSkillId, selectTurnSkills } from "./skills";
 import { RouterToolBrokerService } from "./router-tool-broker.service";
 import { RouterToolService } from "./router-tool.service";
 import { routerExtensionSource } from "./router-extension";
@@ -51,11 +55,13 @@ import { preflightRouterRuntime } from "./router-runtime.preflight";
 import {
   DEFAULT_SYSTEM_PROMPT,
   createRouterSessionSpec,
+  formatTurnSourceNotice,
   normalizeStatus,
   parseArgsPrefix,
   parseJson,
   priorConversationSummary as formatPriorConversationSummary,
   selectRouterSelection,
+  validateRouterMessageSource,
   validateRouterText,
 } from "./router-runtime.policy";
 
@@ -81,6 +87,15 @@ export interface RouterRuntimeOptions {
   connectionFactory?: (input: RouterConnectionFactoryInput) => WorkerEngine;
 }
 
+export interface RouterSendOptions {
+  /** Persisted message provenance. Defaults to human_user; autonomy passes system_event. */
+  source?: RouterMessageSource;
+  /** Trusted built-in skill IDs to load on this turn (strict allowlist, never host paths). */
+  skillIds?: readonly string[];
+  /** Lifecycle event kind whose mandatory skills are force-loaded by the program. */
+  eventKind?: string | null;
+}
+
 interface ActiveRouter {
   engine: WorkerEngine;
   sessionId: string;
@@ -93,6 +108,8 @@ interface ActiveRouter {
   turnTimer: NodeJS.Timeout | null;
   /** Current Router/Bot turn, echoed in message and status events. */
   turnId: string | null;
+  /** Signature of the active principles baked into this process's system prompt. */
+  principlesKey: string;
   /** Detaches this session engine's listener when the session is replaced. */
   unsubscribe: () => void;
 }
@@ -121,6 +138,7 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
   });
   private stopped = false;
   private turnInFlight = false;
+  private lastTurnPrinciplesKey: string | null = null;
 
   constructor(
     @Inject(KYSELY) private readonly db: Kysely<DatabaseSchema>,
@@ -312,12 +330,36 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     }));
   }
 
-  async send(textInput: unknown, turnIdInput?: string | null): Promise<RouterSendResult> {
+  async send(
+    textInput: unknown,
+    turnIdInput?: string | null,
+    options?: RouterSendOptions,
+  ): Promise<RouterSendResult> {
     const text = validateRouterText(textInput);
     const requestedTurn = typeof turnIdInput === "string" ? turnIdInput.trim() : "";
     if (requestedTurn && !/^[A-Za-z0-9._:-]{1,200}$/.test(requestedTurn)) {
       throw new PersistenceError("validation_failed", "Router turnId 格式无效");
     }
+    const source = validateRouterMessageSource(options?.source);
+    const explicitSkillIds = options?.skillIds ?? [];
+    if (
+      !Array.isArray(explicitSkillIds) ||
+      explicitSkillIds.some((id) => typeof id !== "string" || !isRouterSkillId(id))
+    ) {
+      throw new PersistenceError("validation_failed", "包含未知或不受信任的 Router 内置技能 ID");
+    }
+    const eventKind =
+      typeof options?.eventKind === "string" && options.eventKind.trim()
+        ? options.eventKind.trim().slice(0, 80)
+        : null;
+    // Resolve skills before mutating session state: strict allowlist only.
+    const turnSkills = selectTurnSkills({
+      text,
+      source,
+      eventKind,
+      skillIds: explicitSkillIds,
+    });
+
     const turnId = requestedTurn || randomUUID();
     const conversationId = await this.ensureConversation();
     const current = await this.requireSessionRow(conversationId);
@@ -327,7 +369,24 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     this.turnInFlight = true;
     let active: ActiveRouter | null = null;
     try {
-      const userMessage = await this.appendMessage(conversationId, "user", text, turnId);
+      const activePrinciples = await this.principles.activeForPrompt().catch(() => []);
+      const principlesKey = principlesSignature(activePrinciples);
+      const previousTurnPrinciplesKey = this.lastTurnPrinciplesKey;
+      // A running Pi process receives --system-prompt only at launch. When
+      // principles were approved, edited or deprecated, reload the native
+      // session with an updated system prompt instead of serving stale rules.
+      if (this.active && this.active.principlesKey !== principlesKey) {
+        await this.recycleSessionForPrinciplesRefresh(conversationId, this.active);
+      }
+
+      const messageRole: "user" | "assistant" = source === "router" ? "assistant" : "user";
+      const userMessage = await this.appendMessage(
+        conversationId,
+        messageRole,
+        text,
+        turnId,
+        source,
+      );
       await this.db
         .updateTable("router_sessions")
         .set({
@@ -360,7 +419,55 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
         this.turnTimeoutMs,
       );
       session.turnTimer.unref();
-      await session.engine.prompt(session.sessionId, { text });
+
+      const promptBlocks = [
+        formatTurnSourceNotice(source, eventKind),
+        buildLoadedSkillsSection(turnSkills),
+      ].filter((block) => block.length > 0);
+      if (
+        (previousTurnPrinciplesKey !== null && previousTurnPrinciplesKey !== principlesKey) ||
+        session.principlesKey !== principlesKey
+      ) {
+        promptBlocks.push(buildPrinciplesRefreshBlock(activePrinciples));
+      }
+      session.principlesKey = principlesKey;
+      this.lastTurnPrinciplesKey = principlesKey;
+      const engineText = promptBlocks.length > 0 ? `${promptBlocks.join("\n\n")}\n\n${text}` : text;
+
+      await session.engine.prompt(session.sessionId, { text: engineText });
+
+      if (turnSkills.length > 0) {
+        await this.outbox
+          .append(
+            "router.skills_loaded",
+            {
+              conversationId,
+              messageId: userMessage.id,
+              turnId,
+              source,
+              skills: turnSkills.map((skill) => ({ id: skill.id, version: skill.version })),
+            },
+            nowIso(),
+          )
+          .catch((error: unknown) => {
+            this.logger.warn(`Router skill audit append failed: ${errorMessage(error)}`);
+          });
+      }
+      if (source === "human_user") {
+        const learned = await learnFromHumanUserMessage(this.principles, {
+          text,
+          messageId: userMessage.id,
+          turnId,
+        }).catch((error: unknown) => {
+          this.logger.warn(`Router preference learning failed: ${errorMessage(error)}`);
+          return null;
+        });
+        if (learned && learned.proposed.length > 0) {
+          this.logger.log(
+            `Proposed ${learned.proposed.length} candidate preference principle(s) from human message ${userMessage.id}`,
+          );
+        }
+      }
       return {
         conversationId,
         status: "running",
@@ -507,11 +614,13 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     const recovered = await this.priorConversationSummary(conversationId);
     const pendingAcceptance = await this.pendingAcceptanceTasks().catch(() => []);
     const pendingDecisions = await this.pendingDecisionRequests().catch(() => []);
+    const activePrinciples = await this.principles.activeForPrompt().catch(() => []);
     const systemPrompt = buildRouterSystemPrompt({
       base: DEFAULT_SYSTEM_PROMPT,
-      principles: await this.principles.activeForPrompt().catch(() => []),
+      principles: activePrinciples,
       pendingAcceptance,
       pendingDecisions,
+      includeSkillCatalog: true,
       recovered,
     });
     const spec = this.sessionSpec(
@@ -580,6 +689,7 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
       lastTool: null,
       turnTimer: null,
       turnId: null,
+      principlesKey: principlesSignature(activePrinciples),
       unsubscribe: () => undefined,
     };
     active.unsubscribe = this.subscribe(active, conversationId, engine, handle);
@@ -834,18 +944,42 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
   /**
    * A fresh Router session cannot restore hidden model context. Re-inject a
    * bounded transcript summary so the user can continue without pretending it
-   * was a lossless native resume.
+   * was a lossless native resume. Non-human sources are labelled explicitly so
+   * automated events are never replayed as user utterances.
    */
   private async priorConversationSummary(conversationId: string): Promise<string> {
     const rows = await this.db
       .selectFrom("router_messages")
-      .select(["role", "content"])
+      .select(["role", "content", "source"])
       .where("conversation_id", "=", conversationId)
       .orderBy("created_at", "desc")
       .orderBy("id", "desc")
       .limit(12)
       .execute();
     return formatPriorConversationSummary(rows);
+  }
+
+  /**
+   * Reloads the idle native Pi session so its launch-time `--system-prompt`
+   * carries the current active principles. Keeps `session_ref` so native
+   * history is resumed rather than discarded.
+   */
+  private async recycleSessionForPrinciplesRefresh(
+    conversationId: string,
+    active: ActiveRouter,
+  ): Promise<void> {
+    if (this.active !== active) return;
+    this.active = null;
+    active.unsubscribe();
+    if (active.turnTimer) {
+      clearTimeout(active.turnTimer);
+      active.turnTimer = null;
+    }
+    await active.engine.dispose?.().catch(() => undefined);
+    await this.tokens
+      .revokeRouter(active.modelTokenId, "router_principles_refresh")
+      .catch(() => undefined);
+    this.logger.log(`Router principles changed; refreshing session context for ${conversationId}`);
   }
 
   private sessionSpec(
@@ -990,9 +1124,12 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     role: "user" | "assistant",
     content: string,
     turnId?: string | null,
+    source?: RouterMessageSource,
   ): Promise<RouterMessageRecord> {
     const now = nowIso();
     const id = randomUUID();
+    const resolvedSource: RouterMessageSource =
+      source ?? (role === "assistant" ? "router" : "human_user");
     await this.db.transaction().execute(async (trx) => {
       await trx
         .insertInto("router_messages")
@@ -1001,6 +1138,7 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
           conversation_id: conversationId,
           role,
           content: content.slice(0, 100_000),
+          source: resolvedSource,
           created_at: now,
         })
         .execute();
@@ -1012,11 +1150,60 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     });
     await this.outbox.append(
       "router.message",
-      { conversationId, messageId: id, role, ...(turnId ? { turnId } : {}) },
+      {
+        conversationId,
+        messageId: id,
+        role,
+        source: resolvedSource,
+        ...(turnId ? { turnId } : {}),
+      },
       now,
     );
-    return { id, conversationId, role, content: content.slice(0, 100_000), createdAt: now };
+    return {
+      id,
+      conversationId,
+      role,
+      content: content.slice(0, 100_000),
+      source: resolvedSource,
+      createdAt: now,
+    };
   }
+}
+
+function principlesSignature(
+  principles: readonly Pick<
+    RouterPrincipleRecord,
+    "id" | "version" | "priority" | "title" | "statement"
+  >[],
+): string {
+  const canonical = principles.map((item) => [
+    item.id,
+    item.version,
+    item.priority,
+    item.title,
+    item.statement,
+  ]);
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
+const PRINCIPLES_REFRESH_MAX_CHARS = 3_000;
+
+function buildPrinciplesRefreshBlock(principles: readonly RouterPrincipleRecord[]): string {
+  const lines: string[] = [
+    "## 最新生效决策原则（覆盖此前快照）",
+    "决策原则自本会话上次快照后已更新，以下清单为本轮及后续决策的最新依据；如与早期上下文冲突，以本清单为准。",
+  ];
+  let used = lines.join("\n").length;
+  for (const principle of principles) {
+    const line = `- [${principle.id}] ${principle.title}：${principle.statement}`;
+    if (used + line.length + 1 > PRINCIPLES_REFRESH_MAX_CHARS) break;
+    lines.push(line);
+    used += line.length + 1;
+  }
+  if (principles.length === 0) {
+    lines.push("- （当前没有生效中的自定义原则）");
+  }
+  return lines.join("\n");
 }
 
 function hash(token: string): string {

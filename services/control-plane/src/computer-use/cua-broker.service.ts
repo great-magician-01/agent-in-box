@@ -230,6 +230,7 @@ function completionInput(body: Record<string, unknown>): CuaCompleteRequest {
     ...(Array.isArray(body.artifacts)
       ? { artifacts: body.artifacts as NonNullable<CuaCompleteRequest["artifacts"]> }
       : {}),
+    ...(typeof body.requestId === "string" ? { requestId: body.requestId } : {}),
     // Passed through unvalidated; the completion handler validates the shape.
     ...(body.handoff !== undefined ? { handoff: body.handoff } : {}),
   };

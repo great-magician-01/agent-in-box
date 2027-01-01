@@ -84,6 +84,15 @@ async function startControlPlane(): Promise<void> {
         AGENT_IN_BOX_SUPERVISOR_URL: `http://127.0.0.1:${supervisorPort}`,
         AGENT_IN_BOX_GUEST_LOOPBACK_HOST: "127.0.0.1",
         AGENT_IN_BOX_SUPERVISOR_TOKEN_FILE: path.join(temporary, "supervisor-acl.token"),
+        // Task events can wake Router independently of the Worker fixture.
+        AGENT_IN_BOX_ROUTER_PI_BINARY: process.execPath,
+        AGENT_IN_BOX_ROUTER_PI_ARGS: JSON.stringify([
+          path.join(repository, "packages/agent-runtime/src/testing/fake-pi.mjs"),
+        ]),
+        AGENT_IN_BOX_ROUTER_BROKER_PORT: String(await freePort()),
+        AGENT_IN_BOX_WORKSPACE_BROKER_PORT: String(await freePort()),
+        AGENT_IN_BOX_PLUGIN_DEV_PORT: String(await freePort()),
+        AGENT_IN_BOX_PROVISIONING_PORT: String(await freePort()),
         AGENT_IN_BOX_MODEL_BROKER_PORT: String(modelBrokerPort),
         AGENT_IN_BOX_CUA_BROKER_PORT: String(cuaBrokerPort),
         AGENT_IN_BOX_CUA_BROKER_GUEST_URL: `http://127.0.0.1:${cuaBrokerPort}`,

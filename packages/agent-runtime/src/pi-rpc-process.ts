@@ -47,10 +47,12 @@ export class PiRpcProcess {
     });
     this.child = child;
 
-    child.on("error", (error) => {
+    const onFailure = (error: Error) => {
       this.exitError = error;
       this.rejectAll(error);
-    });
+    };
+    child.on("error", onFailure);
+    child.stdin.on("error", onFailure);
     child.on("exit", (code, signal) => {
       this.exitError = new Error(`Pi RPC exited with code=${code} signal=${signal ?? "none"}`);
       this.rejectAll(this.exitError);
@@ -143,16 +145,18 @@ export class PiRpcProcess {
     });
     const record = JSON.stringify({ id, type, ...fields }) + "\n";
     try {
-      await new Promise<void>((resolve, reject) => {
+      // Observe both promises immediately: spawn can fail before the write callback.
+      const written = new Promise<void>((resolve, reject) => {
         stdin.write(record, (error) => (error ? reject(error) : resolve()));
       });
+      const [response] = await Promise.all([promise, written]);
+      return response;
     } catch (error) {
       const entry = this.pending.get(id);
       if (entry) clearTimeout(entry.timer);
       this.pending.delete(id);
       throw error;
     }
-    return promise;
   }
 
   onEvent(listener: (event: Record<string, unknown>) => void): () => void {
@@ -196,13 +200,14 @@ export class PiRpcProcess {
     if (!child) return;
     this.closing = true;
     const exited = new Promise<void>((resolve) => {
-      if (child.exitCode !== null || child.signalCode !== null) {
+      if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
         resolve();
         return;
       }
       child.once("exit", () => resolve());
     });
-    const stillRunning = (): boolean => child.exitCode === null && child.signalCode === null;
+    const stillRunning = (): boolean =>
+      child.pid !== undefined && child.exitCode === null && child.signalCode === null;
     child.stdin?.end();
     await Promise.race([exited, delay(3000)]);
     if (stillRunning()) {

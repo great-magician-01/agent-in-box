@@ -451,6 +451,11 @@ async function main(): Promise<void> {
         dataRoot: path.join(temporary, "data"),
         configDirectory,
         extra: {
+          // Task events can wake Router independently of the Worker fixture.
+          AGENT_IN_BOX_ROUTER_PI_BINARY: process.execPath,
+          AGENT_IN_BOX_ROUTER_PI_ARGS: JSON.stringify([
+            path.join(repository, "packages/agent-runtime/src/testing/fake-pi.mjs"),
+          ]),
           AGENT_IN_BOX_MODEL_BROKER_PORT: String(modelBrokerPort),
           AGENT_IN_BOX_CUA_BROKER_PORT: String(cuaBrokerPort),
           AGENT_IN_BOX_WORKSPACE_BROKER_PORT: String(workspaceBrokerPort),

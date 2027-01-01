@@ -6,6 +6,7 @@ import net from "node:net";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import type { WorkerView } from "@agent-in-box/protocol";
 import WebSocket from "ws";
 import { smokeAuthHeaders } from "./smoke-auth.mjs";
 import {
@@ -732,8 +733,9 @@ async function main(): Promise<void> {
     // 4. Human interactive terminal exclusive takeover over real SSH PTY.
     phase2Hang = true;
     await waitForCondition(async () => {
-      const currentWorker = await api<{ status?: string }>(`/api/v1/workers/${workerId}`);
-      return currentWorker.body.status === "idle";
+      const currentWorker = await api<WorkerView>(`/api/v1/workers/${workerId}`);
+      assert.equal(currentWorker.status, 200, "查询 Worker 状态失败");
+      return currentWorker.body.worker.status === "idle";
     }, 30_000);
     const prompt2 = await post<{ taskId: string }>(
       `/api/v1/workers/${workerId}/prompt`,

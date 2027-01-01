@@ -199,6 +199,29 @@ describe("Worker RPC cloud-offline foundation", () => {
     await client.close(resumed.sessionId);
   });
 
+  it("passes modelDirect metadata through the loopback proxy spec", async () => {
+    await client.startSession({
+      ...spec(root),
+      modelDirect: {
+        baseUrl: "https://gateway.example/v1",
+        api: "openai-completions",
+        provider: "acme",
+        model: "acme-meta",
+        credential: "gateway-secret",
+        name: "Acme Meta",
+        contextWindow: 262_144,
+        maxTokens: 32_768,
+      },
+    });
+    expect(engine.startedSpecs[0]?.modelBroker).toMatchObject({
+      provider: "acme",
+      model: "acme-meta",
+      name: "Acme Meta",
+      contextWindow: 262_144,
+      maxTokens: 32_768,
+    });
+  });
+
   it("rejects invalid modelDirect specs and the modelDirect/modelBroker combination", async () => {
     const validDirect = {
       baseUrl: "https://gateway.example/v1",
@@ -223,6 +246,18 @@ describe("Worker RPC cloud-offline foundation", () => {
       { ...validDirect, reasoning: "yes" },
       { ...validDirect, input: ["audio"] },
       { ...validDirect, input: [] },
+      { ...validDirect, name: 42 },
+      { ...validDirect, name: "x".repeat(201) },
+      { ...validDirect, contextWindow: 0 },
+      { ...validDirect, contextWindow: -100 },
+      { ...validDirect, contextWindow: 1.25 },
+      { ...validDirect, contextWindow: Number.MAX_SAFE_INTEGER + 1 },
+      { ...validDirect, contextWindow: "128000" },
+      { ...validDirect, maxTokens: 0 },
+      { ...validDirect, maxTokens: -1 },
+      { ...validDirect, maxTokens: 2.5 },
+      { ...validDirect, maxTokens: Number.POSITIVE_INFINITY },
+      { ...validDirect, contextWindow: 8_192, maxTokens: 8_193 },
     ];
     for (const modelDirect of invalidDirects) {
       await expect(

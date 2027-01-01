@@ -235,6 +235,149 @@ describe("Worker RPC", () => {
     }
     await expect(client.session("fake-session")).rejects.toMatchObject({ status: 404 });
   });
+
+  it("writes full model metadata to Pi models.json for RPC modelBroker sessions", async () => {
+    const started = await client.startSession({
+      ...spec(root),
+      modelBroker: {
+        baseUrl: "http://127.0.0.1:17613/v1/",
+        token: "broker-token-abc",
+        provider: "mock",
+        model: "mock-cua",
+        api: "openai-completions",
+        name: "Mock Vision CUA",
+        input: ["text", "image"],
+        reasoning: true,
+        contextWindow: 200_000,
+        maxTokens: 16_384,
+      },
+    });
+    const raw = await readFile(
+      path.join(root, "sessions", "worker-1", "home", ".pi", "agent", "models.json"),
+      "utf8",
+    );
+    const models = JSON.parse(raw) as {
+      providers: Record<
+        string,
+        { baseUrl: string; api: string; apiKey: string; models: Record<string, unknown>[] }
+      >;
+    };
+    expect(models.providers.mock).toEqual({
+      baseUrl: "http://127.0.0.1:17613/v1",
+      api: "openai-completions",
+      apiKey: "broker-token-abc",
+      models: [
+        {
+          id: "mock-cua",
+          name: "Mock Vision CUA",
+          input: ["text", "image"],
+          reasoning: true,
+          contextWindow: 200_000,
+          maxTokens: 16_384,
+        },
+      ],
+    });
+    await client.close(started.sessionId);
+  });
+
+  it("writes Pi defaults to models.json when optional model metadata is omitted", async () => {
+    await client.startSession({
+      ...spec(root),
+      modelBroker: {
+        baseUrl: "http://127.0.0.1:17613",
+        token: "broker-token-def",
+        provider: "mock",
+        model: "mock-plain",
+        api: "openai-completions",
+      },
+    });
+    const raw = await readFile(
+      path.join(root, "sessions", "worker-1", "home", ".pi", "agent", "models.json"),
+      "utf8",
+    );
+    const models = JSON.parse(raw) as {
+      providers: { mock: { models: Record<string, unknown>[] } };
+    };
+    expect(models.providers.mock.models).toEqual([
+      {
+        id: "mock-plain",
+        name: "mock-plain",
+        input: ["text", "image"],
+        reasoning: false,
+      },
+    ]);
+  });
+
+  it("writes model metadata to models.json for modelDirect via loopback proxy without leaking credentials", async () => {
+    const credential = "upstream-gateway-secret-key";
+    await client.startSession({
+      ...spec(root),
+      modelDirect: {
+        baseUrl: "https://gateway.example/v1",
+        api: "anthropic-messages",
+        provider: "acme",
+        model: "acme-direct",
+        credential,
+        name: "Acme Direct",
+        input: ["text"],
+        reasoning: true,
+        contextWindow: 131_072,
+        maxTokens: 8_192,
+      },
+    });
+    const raw = await readFile(
+      path.join(root, "sessions", "worker-1", "home", ".pi", "agent", "models.json"),
+      "utf8",
+    );
+    expect(raw).not.toContain(credential);
+    const models = JSON.parse(raw) as {
+      providers: Record<
+        string,
+        { baseUrl: string; api: string; apiKey: string; models: Record<string, unknown>[] }
+      >;
+    };
+    const provider = models.providers.acme!;
+    expect(provider.baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    expect(provider.baseUrl).not.toContain("gateway.example");
+    expect(provider.apiKey).toBeTruthy();
+    expect(provider.apiKey).not.toBe(credential);
+    expect(provider.models).toEqual([
+      {
+        id: "acme-direct",
+        name: "Acme Direct",
+        input: ["text"],
+        reasoning: true,
+        contextWindow: 131_072,
+        maxTokens: 8_192,
+      },
+    ]);
+  });
+
+  it("rejects invalid contextWindow or maxTokens over RPC without writing models.json", async () => {
+    const baseBroker = {
+      baseUrl: "http://127.0.0.1:17613",
+      token: "broker-token",
+      provider: "mock",
+      model: "mock-cua",
+      api: "openai-completions" as const,
+    };
+    for (const patch of [
+      { contextWindow: 0 },
+      { contextWindow: -1 },
+      { contextWindow: 1.5 },
+      { contextWindow: Number.MAX_SAFE_INTEGER + 1 },
+      { maxTokens: 0 },
+      { maxTokens: Number.NaN },
+      { contextWindow: 4_096, maxTokens: 4_097 },
+    ]) {
+      await expect(
+        client.startSession({
+          ...spec(root),
+          modelBroker: { ...baseBroker, ...patch },
+        } as unknown as WorkerSessionSpec),
+      ).rejects.toMatchObject({ status: 400, code: "bad_request" });
+    }
+  });
 });
 
 describe("Worker RPC archive generations", () => {

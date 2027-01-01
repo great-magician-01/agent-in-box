@@ -228,6 +228,43 @@ describe("RouterRuntimeService", () => {
     expect(extension?.tool_token_hash).toHaveLength(64);
   });
 
+  it("passes persisted model name, input, reasoning and token limits to the Router engine", async () => {
+    const harness = await createHarness();
+    const settings = new SettingsService(harness.ctx.app.db);
+    const providers = new ModelProviderService(harness.ctx.app.db, settings);
+    await providers.upsert("limits", {
+      baseUrl: "https://limits.example.test/v1",
+      api: "openai-completions",
+      credentialProviderId: "limits",
+      models: [
+        {
+          id: "limits-model",
+          name: "Limits Model",
+          input: ["text"],
+          reasoning: true,
+          contextWindow: 131_072,
+          maxTokens: 8_192,
+        },
+      ],
+      enabled: true,
+    });
+    await harness.service.configure({ providerId: "limits", model: "limits-model" });
+    await harness.service.send("Use limits model");
+    await waitFor(
+      async () => (await harness.service.view()).status === "idle",
+      "router idle after limits turn",
+    );
+    expect(harness.engine.specs.at(-1)?.modelBroker).toMatchObject({
+      provider: "limits",
+      model: "limits-model",
+      name: "Limits Model",
+      input: ["text"],
+      reasoning: true,
+      contextWindow: 131_072,
+      maxTokens: 8_192,
+    });
+  });
+
   it("switches the Router model only when idle and starts a fresh session", async () => {
     const harness = await createHarness();
     const settings = new SettingsService(harness.ctx.app.db);

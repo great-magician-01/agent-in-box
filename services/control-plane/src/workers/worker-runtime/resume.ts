@@ -7,6 +7,7 @@ import {
 } from "@agent-in-box/agent-runtime";
 import type {
   AgentProfileRecord,
+  ModelDefinition,
   VmEdition,
   WorkerArchiveRecord,
   WorkerRecord,
@@ -24,6 +25,7 @@ import {
   developmentSystemPrompt,
   headlessSystemPrompt,
   modelInputs,
+  modelSpecMetadata,
   normalizeResumeMode,
   remoteWorkspaceSystemPrompt,
   resumeBrief,
@@ -220,6 +222,7 @@ export async function resumeWorker(
             }
           : null,
         { profile, memoryAdmission },
+        model.model,
       ),
     );
     if (development) {
@@ -617,6 +620,7 @@ function sessionSpec(
     profile?: AgentProfileRecord | undefined;
     memoryAdmission: WorkerMemoryAdmissionSpec;
   },
+  modelMetadata: Pick<ModelDefinition, "name" | "contextWindow" | "maxTokens"> = {},
 ): WorkerSessionSpec {
   const isRemote = Boolean(remoteBroker) || worker.capabilitySet.includes("remote_workspace");
   const capabilities = workerSessionCapabilities({
@@ -650,6 +654,7 @@ function sessionSpec(
       api: providerApi,
       reasoning,
       input: [...inputModalities],
+      ...modelSpecMetadata(modelMetadata),
     },
     ...(isRemote && remoteBroker && cuaToken
       ? { workspaceBroker: { baseUrl: remoteBroker.workspaceBaseUrl, token: cuaToken } }

@@ -14,6 +14,13 @@ export interface ModelDefinition {
    * Computer Use Worker can always see the screenshots returned by vm_* tools.
    */
   input?: ModelInputModality[];
+  /** Context window in tokens; positive safe integer when set. Pi default when omitted. */
+  contextWindow?: number;
+  /**
+   * Maximum output tokens; positive safe integer when set and never greater than
+   * contextWindow when both are declared. Pi default when omitted.
+   */
+  maxTokens?: number;
 }
 
 /**

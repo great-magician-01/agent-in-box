@@ -19,6 +19,7 @@ import {
   type WorkerSessionSpec,
   type WorkerTurnContext,
 } from "./index";
+import { validModelTokenLimits } from "./model-limits";
 import { PiRpcProcess } from "./pi-rpc-process";
 
 export interface PiWorkerEngineOptions {
@@ -328,6 +329,15 @@ export class PiWorkerEngine implements WorkerEngine {
     if (!broker.token || broker.token.length > 4096 || !broker.model || broker.model.length > 200) {
       throw new Error("Invalid Model Broker session configuration");
     }
+    if (
+      broker.name !== undefined &&
+      (typeof broker.name !== "string" || broker.name.length > 200)
+    ) {
+      throw new Error("Invalid Model Broker model name");
+    }
+    if (!validModelTokenLimits(broker.contextWindow, broker.maxTokens)) {
+      throw new Error("Invalid Model Broker contextWindow or maxTokens");
+    }
     const directory = path.join(homeDirectory, ".pi", "agent");
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const models = {
@@ -340,9 +350,13 @@ export class PiWorkerEngine implements WorkerEngine {
           models: [
             {
               id: broker.model,
-              name: broker.model,
+              name: broker.name || broker.model,
               input: broker.input ?? ["text", "image"],
               reasoning: broker.reasoning === true,
+              ...(broker.contextWindow !== undefined
+                ? { contextWindow: broker.contextWindow }
+                : {}),
+              ...(broker.maxTokens !== undefined ? { maxTokens: broker.maxTokens } : {}),
             },
           ],
         },

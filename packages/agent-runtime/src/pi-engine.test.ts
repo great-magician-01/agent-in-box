@@ -471,4 +471,68 @@ describe("PiWorkerEngine", () => {
     expect(envRecord.workspaceAllowImages).toBe("0");
     await engine.close(session.sessionId);
   });
+
+  it("writes partial token limits and rejects invalid ones before spawning Pi", async () => {
+    const base = {
+      projectId: "project-1",
+      vmId: "vm-1",
+      workspacePath: root,
+      engineType: "pi-rpc",
+      systemPrompt: "",
+      capabilities: ["shell" as const],
+    };
+    const readModels = async (workerId: string) => {
+      const raw = await readFile(
+        path.join(root, workerId, "home", ".pi", "agent", "models.json"),
+        "utf8",
+      );
+      return JSON.parse(raw) as {
+        providers: { mock: { models: Record<string, unknown>[] } };
+      };
+    };
+
+    const session = await engine.startSession({
+      ...base,
+      workerId: "worker-partial-limits",
+      modelBroker: {
+        baseUrl: "http://127.0.0.1:17613",
+        token: "tok",
+        provider: "mock",
+        model: "partial",
+        api: "openai-completions",
+        maxTokens: 4_096,
+      },
+    });
+    const entry = (await readModels("worker-partial-limits")).providers.mock.models[0];
+    expect(entry).toEqual({
+      id: "partial",
+      name: "partial",
+      input: ["text", "image"],
+      reasoning: false,
+      maxTokens: 4_096,
+    });
+    await engine.close(session.sessionId);
+
+    for (const patch of [
+      { contextWindow: 0 },
+      { maxTokens: -1 },
+      { contextWindow: 4_096, maxTokens: 8_192 },
+      { contextWindow: 1.5 },
+    ]) {
+      await expect(
+        engine.startSession({
+          ...base,
+          workerId: "worker-invalid-limits",
+          modelBroker: {
+            baseUrl: "http://127.0.0.1:17613",
+            token: "tok",
+            provider: "mock",
+            model: "partial",
+            api: "openai-completions",
+            ...patch,
+          },
+        }),
+      ).rejects.toThrow(/contextWindow or maxTokens/);
+    }
+  });
 });

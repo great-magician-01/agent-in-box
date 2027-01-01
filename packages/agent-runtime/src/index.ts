@@ -25,9 +25,15 @@ export interface WorkerModelBrokerSpec {
   provider: string;
   model: string;
   api: WorkerModelApi;
+  /** Display name in Pi models.json; defaults to model id when omitted. */
+  name?: string;
   reasoning?: boolean;
   /** Declared Pi model input modalities; text+image when omitted. */
   input?: readonly ("text" | "image")[];
+  /** Pi contextWindow in tokens; omitted lets Pi use its own default. */
+  contextWindow?: number;
+  /** Pi maxTokens in tokens; omitted lets Pi use its own default. */
+  maxTokens?: number;
 }
 
 /**
@@ -43,8 +49,11 @@ export interface WorkerModelDirectSpec {
   model: string;
   /** Gateway credential (main key or scoped sub-key). Held in this process's memory only. */
   credential: string;
+  name?: string;
   reasoning?: boolean;
   input?: readonly ("text" | "image")[];
+  contextWindow?: number;
+  maxTokens?: number;
 }
 
 /** Abort a session that has no host subscriber for longer than budgetMs. */
@@ -305,6 +314,7 @@ export {
   type ModelProxyConfigInput,
   type ModelProxyInput,
 } from "./model-proxy";
+export { validModelTokenLimits } from "./model-limits";
 export {
   SessionJournal,
   type SessionJournalInput,

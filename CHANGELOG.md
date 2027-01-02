@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.9.0](https://github.com/great-magician-01/agent-in-box/compare/v0.8.0...v0.9.0) (2027-01-02)
+
+
+### Features
+
+* **ux:** make long turns visible, harden approvals and unify first-run flows ([577c60f](https://github.com/great-magician-01/agent-in-box/commit/577c60f8983c7c09a4e31bfec59d62831f75d595))
+* **ux:** make long turns visible, harden approvals and unify first-run flows ([7009d48](https://github.com/great-magician-01/agent-in-box/commit/7009d48d380cfc7e36670cfe584ac389b56ad8e8))
+
+
+### Bug Fixes
+
+* **desktop:** check for updates through system networking ([862e1c4](https://github.com/great-magician-01/agent-in-box/commit/862e1c4b4da9980f2299d3aa5e075b878ca5dfe6))
+* **desktop:** check for updates through system networking ([999d827](https://github.com/great-magician-01/agent-in-box/commit/999d827399e21a29e09ffa192f42acf4024e8d7c))
+
 ## [0.8.0](https://github.com/great-magician-01/agent-in-box/compare/v0.7.0...v0.8.0) (2027-01-01)
 
 

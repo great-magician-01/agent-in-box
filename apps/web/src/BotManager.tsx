@@ -198,7 +198,10 @@ export function BotManager({ bridge }: BotManagerProps): React.JSX.Element {
   // Polling pauses while the tab is hidden, refreshes once on return, and
   // coalesces event/in-flight triggers through the shared hook.
   const { refresh } = usePolling(() => reload(true), { intervalMs: 5000 });
-  useEffect(() => subscribeTaskEvents(() => refresh()), [refresh]);
+  useEffect(
+    () => subscribeTaskEvents(() => refresh(), undefined, { excludeTopics: ["activity"] }),
+    [refresh],
+  );
 
   async function run(action: () => Promise<void>, scope: BotErrorScope): Promise<void> {
     setBusy(true);

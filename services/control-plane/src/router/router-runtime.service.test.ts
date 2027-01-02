@@ -593,4 +593,105 @@ describe("RouterRuntimeService", () => {
     expect(harness.engine.prompts.at(-1)).toContain("最新生效决策原则");
     expect(harness.engine.prompts.at(-1)).toContain("Second turn after approval");
   });
+
+  it("exposes live turn activity with partial text and lastTool, and clears it after finish and abort", async () => {
+    const harness = await createHarness();
+    await harness.service.send("[hold] Draft a plan");
+
+    await waitFor(
+      async () => (await harness.service.view()).activity?.partialText === "Router reply",
+      "router activity text",
+    );
+    const running = await harness.service.view();
+    expect(running.activity).toMatchObject({
+      turnId: expect.any(String),
+      lastTool: null,
+      partialText: "Router reply",
+      partialTextTruncated: false,
+    });
+    expect(Number.isFinite(Date.parse(running.activity!.startedAt))).toBe(true);
+
+    harness.engine.emit({ type: "tool_started", toolName: "create_task", input: {} });
+    await waitFor(
+      async () => (await harness.service.view()).activity?.lastTool === "create_task",
+      "router tool in flight",
+    );
+    harness.engine.emit({ type: "text_delta", delta: " — checking" });
+    await waitFor(
+      async () =>
+        (await harness.service.view()).activity?.partialText === "Router reply — checking",
+      "router activity delta",
+    );
+    harness.engine.emit({
+      type: "tool_finished",
+      toolName: "create_task",
+      output: {},
+      isError: false,
+    });
+    await waitFor(
+      async () => (await harness.service.view()).activity?.lastTool === null,
+      "router tool finished",
+    );
+
+    // partialText keeps the tail capped at 8,000 characters.
+    harness.engine.emit({ type: "text_delta", delta: `${"x".repeat(8_500)}TAIL` });
+    await waitFor(
+      async () => (await harness.service.view()).activity?.partialTextTruncated === true,
+      "router partial text truncated",
+    );
+    const truncated = (await harness.service.view()).activity!;
+    expect(truncated.partialText).toHaveLength(8_000);
+    expect(truncated.partialText.endsWith("TAIL")).toBe(true);
+
+    harness.engine.emit({ type: "turn_finished" });
+    await waitFor(
+      async () => (await harness.service.view()).status === "idle",
+      "router idle after finish",
+    );
+    expect((await harness.service.view()).activity ?? null).toBeNull();
+
+    await harness.service.send("[hold] Abort me");
+    await waitFor(
+      async () => (await harness.service.view()).activity?.partialText === "Router reply",
+      "router activity before abort",
+    );
+    const aborted = await harness.service.abort();
+    expect(aborted.activity ?? null).toBeNull();
+    expect(aborted.status).not.toBe("running");
+  });
+
+  it("throttles router activity hints during a delta burst and flushes the trailing hint", async () => {
+    const harness = await createHarness();
+    const countHints = async (): Promise<number> => {
+      const row = await harness.ctx.app.db
+        .selectFrom("outbox")
+        .select((builder) => builder.fn.countAll<number>().as("count"))
+        .where("topic", "=", "activity")
+        .executeTakeFirstOrThrow();
+      return Number(row.count ?? 0);
+    };
+    await harness.service.send("[hold] Burst");
+    await waitFor(async () => (await countHints()) >= 1, "leading router hint");
+    const beforeBurst = await countHints();
+
+    for (let index = 0; index < 200; index += 1) {
+      harness.engine.emit({ type: "text_delta", delta: ` token-${index}` });
+    }
+    await waitFor(async () => (await countHints()) > beforeBurst, "trailing router hint");
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const duringBurst = (await countHints()) - beforeBurst;
+    expect(duringBurst).toBeGreaterThanOrEqual(1);
+    expect(duringBurst).toBeLessThanOrEqual(4);
+    expect(await countHints()).toBeLessThan(20);
+    expect((await harness.service.view()).activity?.partialText).toContain("token-199");
+
+    harness.engine.emit({ type: "turn_finished" });
+    await waitFor(
+      async () => (await harness.service.view()).status === "idle",
+      "router idle after burst",
+    );
+    const settled = await countHints();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(await countHints()).toBe(settled);
+  });
 });

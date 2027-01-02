@@ -1,3 +1,5 @@
+import { desktopBridge } from "./desktop";
+
 export type ThemePreference = "system" | "light" | "dark";
 
 const STORAGE_KEY = "agent-in-box:theme";
@@ -24,6 +26,15 @@ export function applyThemePreference(preference: ThemePreference): void {
     }
   } catch {
     // Non-browser environment; nothing to apply.
+  }
+  try {
+    // Keep native chrome (title bar, window background) in step with the page.
+    // Optional so older shells and the browser are unaffected.
+    void desktopBridge()
+      ?.theme?.set?.(preference)
+      ?.catch(() => undefined);
+  } catch {
+    // Older shell without the theme channel; native chrome keeps its own theme.
   }
 }
 

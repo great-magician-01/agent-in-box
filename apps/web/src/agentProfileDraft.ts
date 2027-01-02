@@ -67,14 +67,14 @@ const CAPABILITY_PATTERN = /^[a-z][a-z0-9_]*$/;
 
 /** Shown when a direct profile's sub-key reference fails isAgentCredentialRef. */
 export const AGENT_CREDENTIAL_REF_ERROR =
-  "子密钥引用 ID 须以小写字母或数字开头，只包含小写字母、数字、下划线和短横线，最长 40 个字符";
+  "子密钥名称须以小写字母或数字开头，只包含小写字母、数字、下划线和短横线，最长 40 个字符";
 
 /** Direct profiles must target their own gateway and model so the sub-key can never leak elsewhere. */
-export const AGENT_DIRECT_MODEL_ERROR = "直连档案必须选择自己的网关与模型";
+export const AGENT_DIRECT_MODEL_ERROR = "直连模式必须选择自己的网关与模型";
 
 /** Unauthenticated gateways only support tunnel mode in v1; direct profiles must never hand out keys. */
 export const AGENT_DIRECT_NONE_CREDENTIAL_ERROR =
-  "无鉴权（credentialCapability=none）网关首版只支持隧道模式，禁止保存直连档案，也不会读取或交出任何密钥；请改用隧道（控制平面代理凭据）";
+  "这个网关不需要密钥，不能用于直连：云端 Worker 必须自带密钥才能调用模型，本机也不会读取或交出任何密钥。请改用经由本机转发的连接方式。";
 
 /** Suggests a fresh sub-key reference id; the value is a lookup key, never a secret. */
 export function suggestAgentCredentialRef(): string {

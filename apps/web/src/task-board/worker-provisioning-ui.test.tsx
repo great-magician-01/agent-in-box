@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   ProjectDetail,
@@ -9,6 +9,7 @@ import type {
   TaskDetail,
   TaskEventRecord,
   TaskRecord,
+  VmInstanceRecord,
   WorkerRecord,
 } from "@agent-in-box/protocol";
 import { api } from "../api";
@@ -280,6 +281,8 @@ describe("OverviewTab Worker progress, retry and approval entry points", () => {
     );
     expect(screen.getByText("允许写入共享配置")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /批准决策/ }));
+    expect(onResolveDecision).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: /确认批准/ }));
     expect(onResolveDecision).toHaveBeenCalledWith("dec-1", true, undefined);
   });
 
@@ -469,5 +472,221 @@ describe("TaskBoard create flow feedback and idempotent draft submission", () =>
     });
     fireEvent.click(screen.getByRole("button", { name: "创建并自动准备 Worker" }));
     expect(await screen.findByText("任务已创建，但 Worker 准备失败")).toBeTruthy();
+  });
+});
+
+describe("TaskBoard empty state, worker labels and URL-backed view state", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    // jsdom does not implement scrollIntoView, which the Select listbox uses.
+    Element.prototype.scrollIntoView = vi.fn();
+    window.history.replaceState(null, "", "#/tasks");
+  });
+
+  afterEach(() => {
+    cleanup();
+    window.history.replaceState(null, "", "#/tasks");
+  });
+
+  function projectRecord(id = "project-1", name = "默认项目") {
+    return {
+      id,
+      name,
+      description: "",
+      defaultVmBindingId: "binding-1",
+      workspaceConfig: { defaultGuestWorkspacePath: "/home/worker/workspace" },
+      agentConfig: { mcpEnabled: false },
+      archivedAt: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+  }
+
+  function vmRecord(): VmInstanceRecord {
+    return {
+      id: "vm-1",
+      name: "默认 Linux VM",
+      imageId: null,
+      osFamily: "linux",
+      cpuCount: 2,
+      memoryBytes: 1024,
+      diskBytes: 1024,
+      storageRoot: "/var/lib/vm",
+      powerState: "running",
+      guestHealth: "healthy",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      lastStartedAt: null,
+      provisioning: { state: "none", message: null, startedAt: null },
+    } as unknown as VmInstanceRecord;
+  }
+
+  function snapshot(overrides: Partial<TaskBoardSnapshot> = {}): TaskBoardSnapshot {
+    return {
+      tasks: [],
+      projects: [],
+      vms: [],
+      workers: [],
+      snapshotAt: "2026-01-01T00:00:00.000Z",
+      eventCursor: 0,
+      ...overrides,
+    };
+  }
+
+  function projectDetailFor(project = projectRecord()): ProjectDetail {
+    return {
+      project,
+      bindings: [
+        {
+          binding: {
+            id: "binding-1",
+            projectId: project.id,
+            vmId: "vm-1",
+            guestWorkspacePath: "/home/worker/workspace",
+            isPrimary: true,
+            createdAt: "2026-01-01T00:00:00.000Z",
+          },
+          vm: {
+            id: "vm-1",
+            name: "默认 Linux VM",
+            targetKind: "vm",
+            powerState: "running",
+            osFamily: "linux",
+          },
+          sharedProjects: [],
+          sharedActiveTaskCount: 0,
+          activeWorkers: [],
+          queueDepth: 0,
+        },
+      ],
+      conversations: [],
+      activities: [],
+      artifacts: [],
+    } as unknown as ProjectDetail;
+  }
+
+  function renderBoard(options: {
+    board: TaskBoardSnapshot;
+    selectedProject?: ProjectDetail | null;
+    selectedTaskId?: string | null;
+    onOpenProject?: (projectId: string) => void;
+  }) {
+    const task = options.board.tasks.find((item) => item.id === options.selectedTaskId) ?? null;
+    return render(
+      <ToastProvider>
+        <TaskBoard
+          board={options.board}
+          boardError={null}
+          selectedProject={options.selectedProject ?? null}
+          taskDetail={task ? detailFor(task) : null}
+          taskDetailError={null}
+          selectedTaskId={options.selectedTaskId ?? null}
+          revision={0}
+          onSelectTask={vi.fn()}
+          onSelectProject={vi.fn()}
+          onOpenProject={options.onOpenProject ?? vi.fn()}
+          onOpenConversation={vi.fn()}
+          onChanged={async () => undefined}
+          onRetryBoard={vi.fn()}
+          onRetryTaskDetail={vi.fn()}
+        />
+      </ToastProvider>,
+    );
+  }
+
+  it("shows a primary create-project action and a visible disabled reason when there are no projects", () => {
+    const onOpenProject = vi.fn();
+    renderBoard({ board: snapshot(), onOpenProject });
+    const createProject = screen.getByRole("button", { name: "创建项目" });
+    expect(createProject.className).toContain("primary");
+    const headerCreate = screen.getByRole("button", { name: "新建任务" }) as HTMLButtonElement;
+    expect(headerCreate.disabled).toBe(true);
+    expect(headerCreate.getAttribute("title")).toBeNull();
+    expect(screen.getByText("还没有项目，请先创建项目")).toBeTruthy();
+    fireEvent.click(createProject);
+    expect(onOpenProject).toHaveBeenCalledWith("");
+  });
+
+  it("offers creating a task from the empty state when projects exist", async () => {
+    vi.spyOn(api, "inbox").mockResolvedValue({ items: [] } as never);
+    const project = projectRecord();
+    renderBoard({
+      board: snapshot({ projects: [project] }),
+      selectedProject: projectDetailFor(project),
+    });
+    const emptyBody = document.querySelector(".tasks-empty-body");
+    expect(emptyBody).not.toBeNull();
+    const emptyCreate = within(emptyBody as HTMLElement).getByRole("button", {
+      name: "新建任务",
+    }) as HTMLButtonElement;
+    expect(emptyCreate.disabled).toBe(false);
+    fireEvent.click(emptyCreate);
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+  });
+
+  it("names workers from conversation titles and short ids with no positional numbers", async () => {
+    vi.spyOn(api, "taskDecisions").mockResolvedValue([]);
+    const task = boardTask({
+      id: "task-a",
+      assignedWorkerId: "ab12cd34",
+      objective: "整理竞品资料",
+    });
+    const board = snapshot({
+      tasks: [task],
+      projects: [projectRecord()],
+      vms: [vmRecord()],
+      workers: [
+        workerRecord({ id: "ab12cd34", conversationId: "conv-a", status: "running" }),
+        workerRecord({ id: "zx98uv76", conversationId: "conv-b", status: "running" }),
+      ],
+      conversationTitles: { "conv-a": "整理竞品资料" },
+    });
+    const { container } = renderBoard({ board, selectedTaskId: "task-a" });
+    expect(container.textContent).not.toMatch(/Worker-\d/);
+    expect(screen.getAllByText("整理竞品资料 · ab12c").length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByLabelText("按 Worker 筛选"));
+    const listbox = await screen.findByRole("listbox");
+    expect(within(listbox).getByRole("option", { name: "整理竞品资料 · ab12c" })).toBeTruthy();
+    expect(within(listbox).getByRole("option", { name: "新会话 · zx98u" })).toBeTruthy();
+  });
+
+  it("restores filters and the detail tab from the hash query and writes changes with replaceState", async () => {
+    const task = boardTask({
+      id: "task-a",
+      assignedWorkerId: "ab12cd34",
+      objective: "整理报表",
+      status: "queued",
+    });
+    const board = snapshot({
+      tasks: [task],
+      projects: [projectRecord()],
+      vms: [vmRecord()],
+      workers: [workerRecord({ id: "ab12cd34", conversationId: "conv-a", status: "running" })],
+      conversationTitles: { "conv-a": "整理竞品资料" },
+    });
+    window.history.replaceState(
+      null,
+      "",
+      "#/tasks/task-a?project=project-1&vm=vm-1&worker=ab12cd34&scope=queued&search=报表&tab=artifacts",
+    );
+    const pushState = vi.spyOn(window.history, "pushState");
+    renderBoard({ board, selectedTaskId: "task-a" });
+
+    const projectTrigger = screen.getByLabelText("按项目筛选");
+    expect(projectTrigger.textContent).toContain("默认项目");
+    expect(screen.getByLabelText("按虚拟机筛选").textContent).toContain("默认 Linux VM");
+    expect(screen.getByLabelText("按 Worker 筛选").textContent).toContain("整理竞品资料 · ab12c");
+    expect((screen.getByLabelText("搜索任务目标") as HTMLInputElement).value).toBe("报表");
+    expect(screen.getByRole("button", { name: /^排队/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("tab", { name: "产物" }).getAttribute("aria-selected")).toBe("true");
+
+    fireEvent.click(projectTrigger);
+    const listbox = await screen.findByRole("listbox");
+    fireEvent.click(within(listbox).getByRole("option", { name: "全部项目" }));
+    expect(window.location.hash.startsWith("#/tasks/task-a?")).toBe(true);
+    expect(window.location.hash).not.toContain("project=");
+    expect(window.location.hash).toContain("scope=queued");
+    expect(window.location.hash).toContain("tab=artifacts");
+    expect(pushState).not.toHaveBeenCalled();
   });
 });

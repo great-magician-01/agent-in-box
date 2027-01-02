@@ -1,0 +1,8 @@
+/* 侧栏会话行：会话名 + 弱化的短 ID，以及待审批/待处理状态。 */
+
+body .workspace-sidebar .side-item .sid {
+  flex: none;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}

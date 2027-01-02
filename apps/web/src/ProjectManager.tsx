@@ -237,10 +237,14 @@ export function ProjectManager({
                 正在更新连接…
               </span>
             ) : null}
-            <button type="button" className="primary" onClick={openCreate}>
-              <Plus aria-hidden="true" />
-              新建项目
-            </button>
+            {/* The empty list owns the single primary action; a second one in
+                the header would compete with it. */}
+            {projects.length > 0 || loading ? (
+              <button type="button" className="primary" onClick={openCreate}>
+                <Plus aria-hidden="true" />
+                新建项目
+              </button>
+            ) : null}
           </>
         }
       />
@@ -251,6 +255,7 @@ export function ProjectManager({
           loading={loading}
           selectedProjectId={selectedProjectId}
           selectProjectItem={selectProjectItem}
+          onCreate={openCreate}
         />
 
         <div className="proj-detail col fixed" id="project-detail">
@@ -265,7 +270,7 @@ export function ProjectManager({
               <ErrorState message={errorText} onRetry={retry} />
             ) : loading ? (
               <LoadingState label="正在读取项目…" />
-            ) : (
+            ) : projects.length === 0 ? null : (
               <EmptyState
                 icon={<FolderOpen aria-hidden="true" />}
                 title="选择一个项目"

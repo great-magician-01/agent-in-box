@@ -1,0 +1,4 @@
+/* .onb-step sets display: grid, which would otherwise override [hidden]. */
+body .onb-step[hidden] {
+  display: none;
+}

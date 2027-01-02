@@ -958,7 +958,7 @@ body .vm-page .vm-form-error {
   height: 32px;
   border-radius: 10px;
   background: var(--warn);
-  color: #ffffff;
+  color: var(--on-warn);
   flex: none;
 }
 
@@ -1058,7 +1058,7 @@ body .vm-page .vm-form-error {
   height: 26px;
   border-radius: 50%;
   background: var(--warn);
-  color: #ffffff;
+  color: var(--on-warn);
   font-size: 12px;
   font-weight: 650;
 }

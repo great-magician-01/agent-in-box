@@ -10,7 +10,14 @@ const FOCUSABLE =
  */
 const modalStack: symbol[] = [];
 
-export function useModalFocus<T extends HTMLElement>(active: boolean, onClose: () => void) {
+type ModalInitialFocus = "dialog-close" | "panel";
+
+function useModalBehavior<T extends HTMLElement>(
+  active: boolean,
+  onClose: (() => void) | null,
+  initialFocus: ModalInitialFocus,
+  inertRoot: boolean,
+) {
   const panelRef = useRef<T | null>(null);
   const closeRef = useRef(onClose);
 
@@ -30,6 +37,10 @@ export function useModalFocus<T extends HTMLElement>(active: boolean, onClose: (
         (element) => element.getClientRects().length > 0 && element.tabIndex >= 0,
       );
     const frame = requestAnimationFrame(() => {
+      if (initialFocus === "panel") {
+        panel.focus();
+        return;
+      }
       (
         panel.querySelector<HTMLElement>("[data-dialog-close]:not(:disabled)") ??
         controls()[0] ??
@@ -39,6 +50,8 @@ export function useModalFocus<T extends HTMLElement>(active: boolean, onClose: (
     function onKeyDown(event: KeyboardEvent): void {
       if (!isTopmost()) return;
       if (event.key === "Escape") {
+        // Trap-only modals keep Escape for their content (e.g. the SSH PTY).
+        if (!closeRef.current) return;
         event.preventDefault();
         event.stopPropagation();
         closeRef.current();
@@ -60,14 +73,35 @@ export function useModalFocus<T extends HTMLElement>(active: boolean, onClose: (
       }
     }
     document.addEventListener("keydown", onKeyDown);
+    const root = inertRoot ? document.getElementById("root") : null;
+    if (root) root.setAttribute("inert", "");
     return () => {
       const index = modalStack.lastIndexOf(token);
       if (index >= 0) modalStack.splice(index, 1);
       cancelAnimationFrame(frame);
       document.removeEventListener("keydown", onKeyDown);
+      if (root) root.removeAttribute("inert");
       previous?.focus();
     };
-  }, [active]);
+  }, [active, initialFocus, inertRoot]);
 
   return panelRef;
+}
+
+export function useModalFocus<T extends HTMLElement>(active: boolean, onClose: () => void) {
+  return useModalBehavior<T>(active, onClose, "dialog-close", false);
+}
+
+/**
+ * Trap-only variant for surfaces that own Escape (the SSH terminal forwards
+ * Esc to the remote PTY): Tab / Shift+Tab stay inside the panel while it is
+ * topmost, the panel itself takes initial focus, and closing restores focus.
+ * Pass `inertRoot` when the modal is portaled outside `#root` so the
+ * background application is unreachable while it is open.
+ */
+export function useModalFocusTrap<T extends HTMLElement>(
+  active: boolean,
+  options?: { inertRoot?: boolean },
+) {
+  return useModalBehavior<T>(active, null, "panel", options?.inertRoot === true);
 }

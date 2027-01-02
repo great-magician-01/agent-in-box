@@ -6,6 +6,11 @@ import { errorMessage } from "../errorMessage";
 import { formatBytes } from "../format";
 import { RESOURCE_PRESSURE_LABELS, type QuickStartState } from "./types";
 
+/** Zero bytes reads better as a plain 0 than "0 B" in the resource summary. */
+function formatMemory(bytes: number): string {
+  return bytes === 0 ? "0" : formatBytes(bytes);
+}
+
 export function VmResourceBar({
   resources,
   resourcesError,
@@ -31,13 +36,13 @@ export function VmResourceBar({
       <span className="rb-item">
         内存预算{" "}
         <b>
-          {formatBytes(resources.allocatedMemoryBytes)} /{" "}
-          {formatBytes(resources.effectiveBudgetBytes)}
+          {formatMemory(resources.allocatedMemoryBytes)} /{" "}
+          {formatMemory(resources.effectiveBudgetBytes)}
         </b>
       </span>
       <span className="rb-sep" aria-hidden="true" />
       <span className="rb-item">
-        宿主可用 <b>{formatBytes(resources.freeMemoryBytes)}</b>
+        宿主可用 <b>{formatMemory(resources.freeMemoryBytes)}</b>
       </span>
       <span className="rb-sep" aria-hidden="true" />
       <span className="rb-item">
@@ -64,7 +69,13 @@ export function VmResourceBar({
         </span>
       )}
       <span className="spacer" />
-      <span className="muted xs">策略在「设置 → 资源策略」调整</span>
+      <span className="muted xs">
+        策略在{" "}
+        <a className="link" href="#/settings/runtime">
+          设置 → 运行环境
+        </a>{" "}
+        调整
+      </span>
     </div>
   ) : null;
 }
@@ -74,16 +85,21 @@ export function VmQuickStartBanner({
   quickVm,
   quickConsoleAllowed,
   supervisorAvailable,
-  triggerQuickCreate,
+  retryQuickStart,
+  cancelQuickStart,
+  quickCancelBusy = false,
   showConsole,
 }: {
   quickStart: QuickStartState;
   quickVm: VmInstanceView | null;
   quickConsoleAllowed: boolean;
   supervisorAvailable: boolean;
-  triggerQuickCreate(): void;
+  retryQuickStart(): void;
+  cancelQuickStart(): void;
+  quickCancelBusy?: boolean;
   showConsole(view: VmInstanceView): void;
 }): React.JSX.Element {
+  const quickActive = quickStart.stage !== "ready" && quickStart.stage !== "failed";
   const quickTone =
     quickStart.stage === "ready" ? "ok" : quickStart.stage === "failed" ? "bad" : "";
   const QuickIcon =
@@ -110,13 +126,24 @@ export function VmQuickStartBanner({
         <strong>{quickTitle}</strong>
         <p>{quickStart.message}</p>
       </div>
-      {(quickVm || quickStart.stage === "failed") && (
+      {(quickVm || quickStart.stage === "failed" || quickActive) && (
         <div className="vm-quick-actions">
+          {quickActive && (
+            <button
+              type="button"
+              className="secondary sm"
+              onClick={cancelQuickStart}
+              disabled={quickCancelBusy}
+              aria-busy={quickCancelBusy}
+            >
+              {quickCancelBusy ? "正在取消…" : "取消准备"}
+            </button>
+          )}
           {quickStart.stage === "failed" && (
             <button
               type="button"
               className="secondary sm"
-              onClick={() => triggerQuickCreate()}
+              onClick={retryQuickStart}
               disabled={!supervisorAvailable}
             >
               <RefreshCw aria-hidden="true" />

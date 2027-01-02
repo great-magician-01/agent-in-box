@@ -135,11 +135,16 @@ export async function followUpWorker(
     const turnId = meta?.turnId ?? randomUUID();
     const previous = {
       turnId: active.turnId,
+      turnStartedAt: active.turnStartedAt,
+      lastTool: active.lastTool,
       decisionPending: active.decisionPending,
       pausedAt: active.pausedAt,
       budgetExhausted: active.budgetExhausted ?? false,
     };
     active.turnId = turnId;
+    active.activityHints.clear();
+    active.turnStartedAt = nowIso();
+    active.lastTool = null;
     active.decisionPending = false;
     active.pausedAt = null;
     active.budgetExhausted = false;
@@ -155,6 +160,8 @@ export async function followUpWorker(
       // probes remote turnActive before retrying.
       if (!isRetryableTransportError(error)) {
         active.turnId = previous.turnId;
+        active.turnStartedAt = previous.turnStartedAt;
+        active.lastTool = previous.lastTool;
         active.decisionPending = previous.decisionPending;
         active.pausedAt = previous.pausedAt;
         active.budgetExhausted = previous.budgetExhausted;

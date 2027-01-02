@@ -326,6 +326,22 @@ body .tasks-page .approve .spacer {
   min-width: 4px;
 }
 
+/* 审批有效期：绝对时间 + 剩余时间 + 超时后果（Worker 会话面板与任务页共用） */
+body .approve .approval-scope {
+  white-space: nowrap;
+}
+
+body .approve .approval-expiry {
+  display: grid;
+  gap: 2px;
+}
+
+body .approve .approval-expiry p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 body .tasks-page .verify-shot {
   display: block;
   width: 100%;

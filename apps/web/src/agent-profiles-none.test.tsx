@@ -179,8 +179,8 @@ describe("AgentProfiles credentialCapability=none direct prohibition", () => {
     const dialog = await screen.findByRole("dialog");
 
     expect(within(dialog).getAllByText(AGENT_DIRECT_NONE_CREDENTIAL_ERROR)).toHaveLength(1);
-    expect(within(dialog).getByRole("alert").textContent).toContain("只支持隧道模式");
-    expect(within(dialog).queryByLabelText("子密钥引用 ID")).toBeNull();
+    expect(within(dialog).getByRole("alert").textContent).toContain("经由本机转发");
+    expect(within(dialog).queryByLabelText("子密钥名称")).toBeNull();
     expect(within(dialog).queryByLabelText("子密钥")).toBeNull();
     expect(within(dialog).queryByRole("button", { name: "保存子密钥" })).toBeNull();
     expect(within(dialog).queryByText(/交给云端|把主密钥/)).toBeNull();
@@ -240,8 +240,6 @@ describe("AgentProfiles credentialCapability=none direct prohibition", () => {
     render(<ModelSettings bridge={null} />);
     await screen.findByText("1 套配置");
     fireEvent.click(screen.getByRole("button", { name: /编辑/ }));
-    expect(screen.getByText(/首版只支持隧道模式，禁止直连档案/).textContent).toContain(
-      "不读取也不发送密钥",
-    );
+    expect(screen.getByText(/只能通过本机隧道访问/).textContent).toContain("不读取也不发送密钥");
   });
 });

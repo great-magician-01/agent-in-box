@@ -20,7 +20,7 @@
   margin: 0;
   padding: 0.6rem 0.7rem 0.6rem 0.8rem;
   border: 1px solid var(--border-2);
-  border-radius: 10px;
+  border-radius: var(--r-md);
   background: var(--surface);
   box-shadow: 0 1px 2px rgb(0 0 0 / 3%);
   color: var(--text);
@@ -275,7 +275,7 @@
   gap: 0.85rem;
   padding: 1rem;
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: var(--r-lg);
   background: var(--surface-2);
 }
 
@@ -285,7 +285,7 @@
   gap: 0.35rem;
   padding: 1.25rem;
   border: 1px dashed var(--border-2);
-  border-radius: 14px;
+  border-radius: var(--r-lg);
   background: var(--surface-2);
 }
 
@@ -344,7 +344,7 @@
   gap: 0.85rem;
   padding: 1.15rem;
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: var(--r-lg);
   background: var(--surface);
 }
 
@@ -382,7 +382,7 @@
 
 .binding-form > button {
   min-height: 42px;
-  border-radius: 10px;
+  border-radius: var(--r-md);
 }
 
 .vm-empty-guide {
@@ -538,7 +538,7 @@
   margin-top: 0.35rem;
   padding: 1rem;
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: var(--r-lg);
   background: var(--surface-2);
 }
 
@@ -560,7 +560,7 @@
 .auto-badge {
   flex: 0 0 auto;
   padding: 0.2rem 0.45rem;
-  border-radius: 999px;
+  border-radius: var(--r-full);
   background: var(--ok-bg);
   color: var(--ok);
   font-size: 0.7rem;
@@ -668,7 +668,7 @@
 .setup-status {
   flex: 0 0 auto;
   padding: 0.25rem 0.55rem;
-  border-radius: 999px;
+  border-radius: var(--r-full);
   background: var(--surface-2);
   color: var(--muted);
   font-size: 0.75rem;
@@ -703,7 +703,7 @@
   min-width: 0;
   padding: 0.55rem 0.6rem;
   border: 1px solid transparent;
-  border-radius: 10px;
+  border-radius: var(--r-md);
   background: var(--surface-2);
   color: var(--muted);
   font-size: 0.75rem;
@@ -766,7 +766,7 @@
   gap: 0.25rem;
   padding: 0.75rem 0.85rem;
   border: 1px solid color-mix(in srgb, var(--bad) 20%, transparent);
-  border-radius: 10px;
+  border-radius: var(--r-md);
   background: var(--bad-bg);
   color: var(--bad);
   font-size: 0.8125rem;
@@ -939,16 +939,6 @@
 }
 
 @media (max-width: 560px) {
-  .select-trigger {
-    min-height: 44px;
-    font-size: 1rem;
-  }
-
-  .select-trigger.composer-model {
-    min-height: 44px;
-    font-size: 0.8125rem;
-  }
-
   .drop-zone {
     grid-template-columns: auto minmax(0, 1fr);
   }

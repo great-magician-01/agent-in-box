@@ -4,6 +4,7 @@ import { followUpWorker } from "./messages";
 import {
   bestEffort,
   currentTurn,
+  clearTurnActivity,
   decisionAlreadyRecorded,
   errorMessage,
   markDecisionDeliveredInMemory,
@@ -207,6 +208,7 @@ async function deliverResolvedDecisionInner(
     if (view && view.turnActive === true) return "busy";
     if (view && view.turnActive === false) {
       active.turnId = null;
+      clearTurnActivity(active);
       active.pausedAt ??= Date.now();
     } else if (active.pausedAt === null) {
       return "busy";
@@ -319,6 +321,7 @@ export async function reconcileTaskDecisions(
         if (view && view.turnActive === false) {
           // Remote is already idle; clear the stale recovered turnId and pause.
           active.turnId = null;
+          clearTurnActivity(active);
           if (active.pausedAt === null) {
             await pauseForDecision(ctx, workerId, active, "decision");
           }
@@ -336,6 +339,7 @@ export async function reconcileTaskDecisions(
           } | null;
           if (after && after.turnActive === false) {
             active.turnId = null;
+            clearTurnActivity(active);
             if (active.pausedAt === null) {
               await pauseForDecision(ctx, workerId, active, "decision");
             }

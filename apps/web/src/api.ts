@@ -402,6 +402,7 @@ interface TaskStreamListener {
   onInvalidate: () => void;
   onStateChange?: (state: TaskStreamState) => void;
   topics?: ReadonlySet<TaskStreamTopic>;
+  excludeTopics?: ReadonlySet<TaskStreamTopic>;
 }
 
 /** Invalidations within one window are coalesced into a single listener call. */
@@ -438,6 +439,19 @@ function listenerWantsTopics(
   // A null/empty topic list is a full-sync hint (reconnect) or an unlabelled
   // invalidation; every listener refreshes for it.
   if (topics === null || topics.length === 0) return true;
+  if (listener.excludeTopics && listener.excludeTopics.size > 0) {
+    // A hint whose topics are all excluded never reaches this listener; a
+    // mixed hint still does, because it also carries state it cares about.
+    const excluded = topics.every((topic) => {
+      const canonical = canonicalTopic(topic);
+      for (const unwanted of listener.excludeTopics ?? []) {
+        const normalized = canonicalTopic(unwanted);
+        if (canonical === normalized || canonical.startsWith(normalized + ".")) return true;
+      }
+      return false;
+    });
+    if (excluded) return false;
+  }
   if (!listener.topics || listener.topics.size === 0) {
     // Untargeted listeners keep their broad behaviour, but notification pushes
     // belong only to the notification center and must not reload every page.
@@ -542,12 +556,15 @@ function connectTaskStream(): void {
 export function subscribeTaskEvents(
   onInvalidate: () => void,
   onStateChange?: (state: TaskStreamState) => void,
-  options: { topics?: readonly TaskStreamTopic[] } = {},
+  options: { topics?: readonly TaskStreamTopic[]; excludeTopics?: readonly TaskStreamTopic[] } = {},
 ): () => void {
   const listener: TaskStreamListener = {
     onInvalidate,
     ...(onStateChange ? { onStateChange } : {}),
     ...(options.topics && options.topics.length > 0 ? { topics: new Set(options.topics) } : {}),
+    ...(options.excludeTopics && options.excludeTopics.length > 0
+      ? { excludeTopics: new Set(options.excludeTopics) }
+      : {}),
   };
   taskStreamListeners.add(listener);
   onStateChange?.(taskStreamState);

@@ -61,6 +61,34 @@ describe("task event stream", () => {
     unsubscribeVm();
   });
 
+  it("skips hints whose topics are all excluded", () => {
+    const onAny = vi.fn();
+    const unsubscribe = subscribeTaskEvents(onAny, undefined, { excludeTopics: ["activity"] });
+    const socket = latestSocket();
+    socket.onopen?.();
+    onAny.mockClear();
+
+    socket.emit({ type: "invalidate", topic: "activity" });
+    vi.advanceTimersByTime(TASK_STREAM_DEBOUNCE_MS);
+    expect(onAny).not.toHaveBeenCalled();
+
+    socket.emit({ type: "invalidate", topic: "task.status_changed" });
+    vi.advanceTimersByTime(TASK_STREAM_DEBOUNCE_MS);
+    expect(onAny).toHaveBeenCalledTimes(1);
+
+    // A mixed hint still carries state this listener cares about.
+    socket.emit({ type: "invalidate", topics: ["activity", "task.status_changed"] });
+    vi.advanceTimersByTime(TASK_STREAM_DEBOUNCE_MS);
+    expect(onAny).toHaveBeenCalledTimes(2);
+
+    // Full-sync hints (reconnect) always reach every listener.
+    socket.emit({ type: "invalidate" });
+    vi.advanceTimersByTime(TASK_STREAM_DEBOUNCE_MS);
+    expect(onAny).toHaveBeenCalledTimes(3);
+
+    unsubscribe();
+  });
+
   it("notifies listeners without topic filters for every untargeted invalidation", () => {
     const onAny = vi.fn();
     const unsubscribe = subscribeTaskEvents(onAny);

@@ -5934,6 +5934,118 @@ describe("WorkerRuntimeService shared capabilities and memory admission", () => 
     expect(probeCount).toBe(6);
     await waitIdle(harness, created.worker.id);
   }, 20_000);
+
+  it("exposes live Worker turn activity and clears it after finish and abort", async () => {
+    const harness = await createHarness();
+    active = harness;
+    const created = await harness.service.create({
+      projectId: harness.ctx.projectId,
+      vmId: harness.ctx.vmId,
+    });
+    await harness.service.prompt(created.worker.id, { text: "[hold] Inspect desktop" });
+    await waitFor(
+      async () =>
+        (await harness.service.get(created.worker.id)).activity?.lastTool === "vm_screenshot",
+      "worker tool in flight",
+    );
+    const running = await harness.service.get(created.worker.id);
+    expect(running.activity).toMatchObject({
+      turnId: expect.any(String),
+      lastTool: "vm_screenshot",
+      partialText: "working",
+      partialTextTruncated: false,
+    });
+    expect(Number.isFinite(Date.parse(running.activity!.startedAt))).toBe(true);
+
+    harness.connection.emit({
+      type: "tool_finished",
+      toolName: "vm_screenshot",
+      output: {},
+      isError: false,
+    });
+    await waitFor(
+      async () =>
+        ((await harness.service.get(created.worker.id)).activity?.lastTool ?? null) === null,
+      "worker tool finished",
+    );
+    harness.connection.emit({ type: "text_delta", delta: " more" });
+    await waitFor(
+      async () =>
+        ((await harness.service.get(created.worker.id)).activity?.partialText ?? "").includes(
+          "working more",
+        ),
+      "worker activity delta",
+    );
+    harness.connection.emit({ type: "turn_finished" });
+    await waitFor(
+      async () => ((await harness.service.get(created.worker.id)).activity ?? null) === null,
+      "worker activity cleared after finish",
+    );
+    await waitFor(
+      async () => (await harness.workers.getWorker(created.worker.id))?.status === "idle",
+      "worker idle after finish",
+    );
+
+    await harness.service.prompt(created.worker.id, { text: "[hold] Abort me" });
+    await waitFor(
+      async () =>
+        (await harness.service.get(created.worker.id)).activity?.lastTool === "vm_screenshot",
+      "worker activity before abort",
+    );
+    const aborted = await harness.service.abort(created.worker.id);
+    expect(aborted.activity ?? null).toBeNull();
+  });
+
+  it("throttles worker activity hints during a delta burst and flushes the trailing hint", async () => {
+    const harness = await createHarness();
+    active = harness;
+    const countHints = async (): Promise<number> => {
+      const row = await harness.ctx.app.db
+        .selectFrom("outbox")
+        .select((builder) => builder.fn.countAll<number>().as("count"))
+        .where("topic", "=", "activity")
+        .executeTakeFirstOrThrow();
+      return Number(row.count ?? 0);
+    };
+    const created = await harness.service.create({
+      projectId: harness.ctx.projectId,
+      vmId: harness.ctx.vmId,
+    });
+    await harness.service.prompt(created.worker.id, { text: "[hold] Burst" });
+    await waitFor(async () => (await countHints()) >= 1, "leading worker hint");
+    await waitFor(
+      async () =>
+        (await harness.service.get(created.worker.id)).activity?.lastTool === "vm_screenshot",
+      "worker prompt events applied",
+    );
+    const beforeBurst = await countHints();
+
+    for (let index = 0; index < 200; index += 1) {
+      harness.connection.emit({ type: "text_delta", delta: ` token-${index}` });
+    }
+    await waitFor(async () => (await countHints()) > beforeBurst, "trailing worker hint");
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const duringBurst = (await countHints()) - beforeBurst;
+    expect(duringBurst).toBeGreaterThanOrEqual(1);
+    expect(duringBurst).toBeLessThanOrEqual(4);
+    expect(await countHints()).toBeLessThan(20);
+    expect((await harness.service.get(created.worker.id)).activity?.partialText).toContain(
+      "token-199",
+    );
+
+    harness.connection.emit({ type: "turn_finished" });
+    await waitFor(
+      async () => ((await harness.service.get(created.worker.id)).activity ?? null) === null,
+      "worker activity cleared after burst",
+    );
+    await waitFor(
+      async () => (await harness.workers.getWorker(created.worker.id))?.status === "idle",
+      "worker idle after burst",
+    );
+    const settled = await countHints();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(await countHints()).toBe(settled);
+  });
 });
 
 function connectionSpec(harness: Harness): WorkerSessionSpec | undefined {

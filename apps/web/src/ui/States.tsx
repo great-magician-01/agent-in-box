@@ -6,6 +6,8 @@ interface EmptyStateProps {
   description?: string;
   icon?: ReactNode;
   action?: ReactNode;
+  /** Heading level for the title so it fits the surrounding outline; defaults to 3. */
+  headingLevel?: 2 | 3 | 4;
 }
 
 export function EmptyState({
@@ -13,13 +15,15 @@ export function EmptyState({
   description,
   icon,
   action,
+  headingLevel = 3,
 }: EmptyStateProps): React.JSX.Element {
+  const Heading = `h${headingLevel}` as "h2" | "h3" | "h4";
   return (
     <div className="empty">
       <span className="e-ic" aria-hidden="true">
         {icon ?? <Inbox />}
       </span>
-      <h3>{title}</h3>
+      <Heading>{title}</Heading>
       {description ? <p>{description}</p> : null}
       {action ? <div className="e-actions">{action}</div> : null}
     </div>

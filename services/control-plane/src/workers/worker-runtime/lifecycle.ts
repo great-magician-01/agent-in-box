@@ -17,9 +17,15 @@ import type {
 } from "@agent-in-box/protocol";
 import { PersistenceError } from "../../persistence/errors";
 import { nowIso } from "../../persistence/time";
+import {
+  ActivityHintThrottle,
+  TURN_ACTIVITY_HINT_INTERVAL_MS,
+  TURN_ACTIVITY_HINT_TOPIC,
+} from "../../runtime/turn-activity";
 import { appendMessage, markInputs } from "./messages";
 import {
   bestEffort,
+  clearTurnActivity,
   currentTurn,
   ensureWorkerTimer,
   errorMessage,
@@ -113,6 +119,15 @@ export function attach(
     turnId: options.turnId ?? null,
     eventQueue: Promise.resolve(),
     textBuffer: "",
+    turnStartedAt: options.turnId ? nowIso() : null,
+    lastTool: null,
+    activityHints: new ActivityHintThrottle(TURN_ACTIVITY_HINT_INTERVAL_MS, () =>
+      ctx.outbox.append(
+        TURN_ACTIVITY_HINT_TOPIC,
+        { workerId, ...(active.taskId ? { taskId: active.taskId } : {}) },
+        nowIso(),
+      ),
+    ),
     aborting: false,
     finishing: false,
     finishingPromise: null,
@@ -174,6 +189,7 @@ export function detachActive(ctx: WorkerRuntimeContext, workerId: string): void 
   const active = ctx.state.active.get(workerId);
   if (!active) return;
   active.unsubscribe();
+  active.activityHints.clear();
   ctx.state.active.delete(workerId);
   stopWorkerTimerIfIdle(ctx);
 }
@@ -206,6 +222,7 @@ export async function handleEvent(
     // Older turns of a multi-turn task must be dropped instead of rewinding
     // the active turn to a previously finished one.
     active.turnId = event.turn.turnId;
+    if (active.turnStartedAt === null) active.turnStartedAt = nowIso();
   }
   const turnEvent = [
     "text_delta",
@@ -268,8 +285,11 @@ export async function handleEvent(
       }
       if (ctx.state.active.get(workerId) !== active) return;
       active.textBuffer = `${active.textBuffer}${event.delta}`.slice(-100_000);
+      if (active.turnId) active.activityHints.notify();
       return;
     case "tool_started":
+      active.lastTool = event.toolName;
+      if (active.turnId) active.activityHints.notify();
       if (active.taskId) {
         if (await streamEventAlreadyRecorded(ctx, active, eventId)) return;
         if (ctx.state.active.get(workerId) !== active) return;
@@ -283,6 +303,8 @@ export async function handleEvent(
       }
       return;
     case "tool_finished":
+      active.lastTool = null;
+      if (active.turnId) active.activityHints.notify();
       if (active.taskId) {
         if (await streamEventAlreadyRecorded(ctx, active, eventId)) return;
         if (ctx.state.active.get(workerId) !== active) return;
@@ -1146,6 +1168,7 @@ export async function pauseForDecision(
   }
   active.textBuffer = "";
   active.turnId = null;
+  clearTurnActivity(active);
   active.pausedAt = Date.now();
   active.completedTaskAt = null;
   await bestEffort(ctx, "record paused turn finished", () =>
@@ -1210,6 +1233,7 @@ export async function finishTurn(
   active.taskId = null;
   active.executionAttempt = null;
   active.turnId = null;
+  clearTurnActivity(active);
   active.completedTaskAt = null;
   active.pausedAt = null;
   active.decisionPending = false;
@@ -1439,6 +1463,7 @@ export async function failWorker(
   active.taskId = null;
   active.executionAttempt = null;
   active.turnId = null;
+  clearTurnActivity(active);
   active.aborting = false;
   active.pausedAt = null;
   active.decisionPending = false;

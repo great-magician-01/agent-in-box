@@ -25,7 +25,7 @@ import {
   type ModelConnectionSaveResult,
 } from "./ModelConnectionForm";
 import { Select } from "./Select";
-import { EmptyState, ErrorState, LoadingState, useToast } from "./ui";
+import { ConfirmDialog, EmptyState, ErrorState, LoadingState, useToast } from "./ui";
 
 interface ModelSettingsProps {
   bridge: DesktopBridge | null;
@@ -49,6 +49,8 @@ export function ModelSettings({
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingInitialModel, setEditingInitialModel] = useState<string | undefined>(undefined);
+  const [editorDirty, setEditorDirty] = useState(false);
+  const [closeConfirm, setCloseConfirm] = useState(false);
 
   const [workerMode, setWorkerMode] = useState<"follow" | "custom">("follow");
   const [workerProvider, setWorkerProvider] = useState("");
@@ -126,10 +128,20 @@ export function ModelSettings({
     setEditorOpen(true);
   }
 
-  function closeEditor(): void {
+  function doCloseEditor(): void {
     setEditorOpen(false);
     setEditingId(null);
     setEditingInitialModel(undefined);
+    setEditorDirty(false);
+    setCloseConfirm(false);
+  }
+
+  function closeEditor(): void {
+    if (editorDirty) {
+      setCloseConfirm(true);
+      return;
+    }
+    doCloseEditor();
   }
 
   async function handleProviderSaved(result: ModelConnectionSaveResult): Promise<void> {
@@ -166,7 +178,7 @@ export function ModelSettings({
       await api.updateModelConfiguration({ worker: null });
     }
 
-    closeEditor();
+    doCloseEditor();
     toast.success(`服务商 ${result.id} 已验证并保存`);
     await load();
     onChanged?.();
@@ -229,7 +241,7 @@ export function ModelSettings({
     if (workerMode === "custom" && !worker) {
       setSelectionError(
         workerProvider && workerModel
-          ? "Worker 服务商已停用或模型不在该服务商白名单中，请重新选择"
+          ? "Worker 服务商已停用或模型不在该服务商的模型列表中，请重新选择"
           : "请选择 Worker 默认服务商和模型",
       );
       return;
@@ -245,7 +257,7 @@ export function ModelSettings({
         setSelectionError(
           routerProvider && routerModel
             ? "请选择 Router 服务商下的模型"
-            : "请选择 Router Provider 和模型",
+            : "请选择 Router 服务商和模型",
         );
         return;
       }
@@ -261,7 +273,7 @@ export function ModelSettings({
           description:
             worker === null
               ? "Worker 跟随 Router 模型。"
-              : "单独指定的 Worker 默认仅作用于默认 Pi 档案。",
+              : "单独指定的 Worker 默认只影响使用默认引擎的 Worker。",
         });
         onChanged?.();
       } catch (cause) {
@@ -281,7 +293,7 @@ export function ModelSettings({
         description:
           worker === null
             ? "已恢复跟随 Router 模型（worker: null）。"
-            : "单独指定的 Worker 默认仅作用于默认 Pi 档案。",
+            : "单独指定的 Worker 默认只影响使用默认引擎的 Worker。",
       });
       onChanged?.();
     } catch (cause) {
@@ -495,6 +507,7 @@ export function ModelSettings({
               submitLabel="验证并保存"
               testLabel="仅测试连接"
               onSaved={handleProviderSaved}
+              onDirtyChange={setEditorDirty}
               onCancel={closeEditor}
             />
           </div>
@@ -559,7 +572,7 @@ export function ModelSettings({
             <div className="model-worker-default-head">
               <strong>Worker 默认模型</strong>
               <span className="muted small">
-                普通用户保持跟随 Router 即可；单独指定仅覆盖默认 Pi 档案。
+                普通用户保持跟随 Router 即可；单独指定只会覆盖 Worker 的默认模型。
               </span>
             </div>
             <div className="model-worker-modes" role="radiogroup" aria-label="Worker 模型来源">
@@ -667,6 +680,17 @@ export function ModelSettings({
           </div>
         </div>
       </section>
+
+      <ConfirmDialog
+        open={closeConfirm}
+        title="放弃未保存的修改？"
+        description="服务商配置还没有保存，关闭后已填写的内容会丢失。"
+        confirmLabel="放弃修改"
+        cancelLabel="继续编辑"
+        danger
+        onConfirm={doCloseEditor}
+        onCancel={() => setCloseConfirm(false)}
+      />
     </div>
   );
 }

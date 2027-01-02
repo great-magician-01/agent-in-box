@@ -538,24 +538,112 @@ body .conv .welcome .checklist .btn {
   text-decoration: none;
 }
 
-body .conv .welcome .suggest {
+/* ---------- 空状态示例任务 ---------- */
+body .conv .chat-state .suggest-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: center;
   gap: 8px;
+  margin-top: 14px;
 }
 
-body .conv .welcome .suggest > span:first-child {
+body .conv .suggest-label {
   color: var(--muted);
   font-size: 13px;
 }
 
-body .conv .welcome .suggest .chip {
-  cursor: default;
+body .conv .suggest-actions .chip {
+  font-family: inherit;
+  font-size: 13px;
 }
 
-body .conv .welcome .suggest .chip:hover {
-  background: var(--surface);
+/* ---------- 实时活动 ---------- */
+body .conv .live-turn {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+body .conv .conv-live-tool {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+body .conv .live-tool {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+body .conv .live-draft .bubble {
+  border-style: dashed;
+}
+
+body .conv .live-tag {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+body .conv .live-truncated {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* ---------- 实时连接中断 ---------- */
+body .conv .conv-reconnect {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  font-size: 12px;
+}
+
+body .conv .conv-reconnect .link-button {
+  flex: none;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+body .conv .composer-bar .composer-stop {
+  flex: none;
+}
+
+/* ---------- Worker 卡片名称（项目会话页） ---------- */
+body .worker-card-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+body .worker-card-title strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+body .worker-card-id {
+  flex: none;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
 }
 
 /* ---------- 窄屏 ---------- */

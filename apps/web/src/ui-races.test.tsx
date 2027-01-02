@@ -462,4 +462,114 @@ describe("toast", () => {
     fireEvent.click(screen.getByRole("button", { name: "关闭提示" }));
     expect(screen.queryByRole("status")).toBeNull();
   });
+
+  it("keeps a toast with an action until the user acts", async () => {
+    vi.useFakeTimers();
+    try {
+      const onSelect = vi.fn();
+      const { ToastProvider, useToast } = await import("./ui");
+      function Trigger(): React.JSX.Element {
+        const toast = useToast();
+        return (
+          <button
+            type="button"
+            onClick={() => toast.info("已移入归档", { action: { label: "撤销", onSelect } })}
+          >
+            go
+          </button>
+        );
+      }
+      render(
+        <ToastProvider>
+          <Trigger />
+        </ToastProvider>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "go" }));
+      expect(screen.getByRole("status").textContent).toContain("已移入归档");
+      act(() => {
+        vi.advanceTimersByTime(60_000);
+      });
+      expect(screen.getByRole("status")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "撤销" }));
+      expect(onSelect).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole("status")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("pauses an auto-dismissing toast while hovered and resumes on leave", async () => {
+    vi.useFakeTimers();
+    try {
+      const { ToastProvider, useToast } = await import("./ui");
+      function Trigger(): React.JSX.Element {
+        const toast = useToast();
+        return (
+          <button type="button" onClick={() => toast.success("已保存", { durationMs: 4000 })}>
+            go
+          </button>
+        );
+      }
+      render(
+        <ToastProvider>
+          <Trigger />
+        </ToastProvider>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "go" }));
+      const toast = screen.getByRole("status");
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      fireEvent.mouseEnter(toast);
+      act(() => {
+        vi.advanceTimersByTime(30_000);
+      });
+      expect(screen.getByRole("status")).toBeTruthy();
+      fireEvent.mouseLeave(toast);
+      act(() => {
+        vi.advanceTimersByTime(2999);
+      });
+      expect(screen.getByRole("status")).toBeTruthy();
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(screen.queryByRole("status")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("pauses while focus is inside and resumes when focus leaves", async () => {
+    vi.useFakeTimers();
+    try {
+      const { ToastProvider, useToast } = await import("./ui");
+      function Trigger(): React.JSX.Element {
+        const toast = useToast();
+        return (
+          <button type="button" onClick={() => toast.success("已保存", { durationMs: 3000 })}>
+            go
+          </button>
+        );
+      }
+      render(
+        <ToastProvider>
+          <Trigger />
+        </ToastProvider>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "go" }));
+      const close = screen.getByRole("button", { name: "关闭提示" });
+      fireEvent.focusIn(close);
+      act(() => {
+        vi.advanceTimersByTime(10_000);
+      });
+      expect(screen.getByRole("status")).toBeTruthy();
+      fireEvent.focusOut(close);
+      act(() => {
+        vi.advanceTimersByTime(3000);
+      });
+      expect(screen.queryByRole("status")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

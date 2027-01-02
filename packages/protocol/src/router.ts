@@ -51,6 +51,21 @@ export interface RouterMessageRecord {
   createdAt: IsoTimestamp;
 }
 
+/**
+ * Live state of the turn that is currently running, if any. Additive and
+ * optional: older control planes omit it and the UI treats that as "no turn".
+ */
+export interface TurnActivityView {
+  turnId: Id;
+  startedAt: IsoTimestamp;
+  /** Tool call currently in flight; null while the model is thinking or writing. */
+  lastTool: string | null;
+  /** Assistant text produced so far in this turn, capped at the tail. */
+  partialText: string;
+  /** True when partialText was cut at the front to stay within the cap. */
+  partialTextTruncated: boolean;
+}
+
 export interface RouterView {
   conversationId: Id;
   status: RouterStatus;
@@ -68,6 +83,8 @@ export interface RouterView {
   lastActiveAt: IsoTimestamp;
   tools: RouterToolDefinition[];
   messageCount: number;
+  /** Present only while a Router turn is running. */
+  activity?: TurnActivityView | null;
 }
 
 export interface RouterConfigUpdate {

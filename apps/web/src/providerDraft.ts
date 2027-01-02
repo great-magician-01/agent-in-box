@@ -46,9 +46,9 @@ export function normalizeProvider(
     const { contextWindow, maxTokens } = model;
     for (const n of [contextWindow, maxTokens])
       if (n !== undefined && (!Number.isSafeInteger(n) || n < 1))
-        throw new Error(`${id} 的上下文窗口和最大输出必须为正整数`);
+        throw new Error(`${id} 的上下文长度和单次回复上限必须为正整数`);
     if (contextWindow && maxTokens && maxTokens > contextWindow)
-      throw new Error(`${id} 的最大输出不能超过上下文窗口`);
+      throw new Error(`${id} 的单次回复上限不能超过上下文长度`);
     return {
       id,
       ...(name ? { name } : {}),

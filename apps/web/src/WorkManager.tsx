@@ -1,5 +1,5 @@
 /* eslint-disable react-hooks/set-state-in-effect -- server snapshots and reconnects intentionally update state */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import type {
   ProjectDetail,
   ProjectView,
@@ -12,7 +12,11 @@ import { userFacingError } from "./errorMessage";
 import { ProjectManager, type ProjectTab } from "./ProjectManager";
 import { RouterPanel } from "./RouterPanel";
 import { TaskBoard } from "./TaskBoard";
-import { WorkerRegistryPanel } from "./WorkerRegistryPanel";
+import { LoadingState } from "./ui";
+
+const WorkerRegistryPanel = lazy(() =>
+  import("./WorkerRegistryPanel").then((module) => ({ default: module.WorkerRegistryPanel })),
+);
 
 export type WorkView = "session" | "projects" | "tasks" | "archive";
 
@@ -149,7 +153,13 @@ export function WorkManager({
     [onTaskSelected],
   );
 
-  useEffect(() => subscribeTaskEvents(() => void load(true), setStreamState), [load]);
+  // Live-turn activity hints belong to the conversation view only; reloading
+  // the project list and task board for them would be pure overhead.
+  useEffect(
+    () =>
+      subscribeTaskEvents(() => void load(true), setStreamState, { excludeTopics: ["activity"] }),
+    [load],
+  );
 
   useEffect(() => {
     if (!selectedProjectId) {
@@ -325,7 +335,9 @@ export function WorkManager({
         </div>
       ) : null}
       {view === "archive" ? (
-        <WorkerRegistryPanel revision={revision + refreshTick} onChanged={() => load(true)} />
+        <Suspense fallback={<LoadingState label="正在加载归档…" />}>
+          <WorkerRegistryPanel revision={revision + refreshTick} onChanged={() => load(true)} />
+        </Suspense>
       ) : view === "tasks" ? (
         <TaskBoard
           board={board}

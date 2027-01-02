@@ -226,7 +226,7 @@ body .workspace-sidebar {
   min-width: 18px;
   height: 18px;
   padding: 0 5px;
-  border-radius: 999px;
+  border-radius: var(--r-full);
   background: var(--surface-3);
   color: var(--text-2);
   font-size: 11px;
@@ -532,7 +532,7 @@ body .app-main > .bootstrap-banner {
   place-items: center;
   width: 32px;
   height: 32px;
-  border-radius: 10px;
+  border-radius: var(--r-md);
   background: var(--accent);
   color: #fff;
   font-size: 11px;
@@ -599,7 +599,7 @@ body .app-main > .bootstrap-banner {
   gap: 6px;
   padding: 3px 10px 3px 3px;
   border: 1px solid transparent;
-  border-radius: 999px;
+  border-radius: var(--r-full);
   color: var(--muted);
   font-size: 13px;
 }
@@ -646,6 +646,7 @@ body .app-main > .bootstrap-banner {
 
 .bootstrap-banner .bootstrap-steps li.needs-action .bootstrap-step-index {
   background: var(--bad);
+  color: var(--on-bad);
 }
 
 .bootstrap-banner .bootstrap-progress {
@@ -655,7 +656,7 @@ body .app-main > .bootstrap-banner {
 
 .bootstrap-banner .progress-track {
   height: 8px;
-  border-radius: 999px;
+  border-radius: var(--r-full);
   background: var(--surface);
   overflow: hidden;
 }
@@ -663,7 +664,7 @@ body .app-main > .bootstrap-banner {
 .bootstrap-banner .progress-track span {
   display: block;
   height: 100%;
-  border-radius: 999px;
+  border-radius: var(--r-full);
   background: var(--accent);
 }
 

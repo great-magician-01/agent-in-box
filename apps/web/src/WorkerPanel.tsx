@@ -17,6 +17,7 @@ import type {
 } from "@agent-in-box/protocol";
 import { Archive, ArrowDown, Bot, MessageSquare, Send, Square } from "lucide-react";
 import { api } from "./api";
+import { clearComposerDraft, getComposerDraft, setComposerDraft } from "./composerDraft";
 import { errorMessage } from "./errorMessage";
 import { formatDate, executionTargetStatusLabel } from "./format";
 import { MarkdownContent } from "./MarkdownContent";
@@ -24,6 +25,7 @@ import { vmWorkerStartGate } from "./vm-provisioning-gate";
 import { Select } from "./Select";
 import { useConversationScroll } from "./useConversationScroll";
 import { ConfirmDialog, EmptyState, ErrorState, LoadingState, MoreMenu, useToast } from "./ui";
+import { workerLabelParts, workerLabelText } from "./workerLabel";
 
 interface WorkerPanelProps {
   project: ProjectDetail;
@@ -295,6 +297,9 @@ export function WorkerPanel({
     selectedWorkerGate?.kind === "provisioning_in_progress" ||
     selectedWorkerGate?.kind === "provisioning_failed";
   const panelLoadError = workersError ?? configError;
+  const conversationTitles = new Map(
+    project.conversations.map((conversation) => [conversation.id, conversation.title]),
+  );
 
   useEffect(() => {
     if (!selected) return;
@@ -778,39 +783,56 @@ export function WorkerPanel({
         ) : (
           <div className="worker-layout">
             <div className="worker-list" role="group" aria-label="Worker 列表">
-              {workers.map((item, index) => (
-                <button
-                  key={item.worker.id}
-                  type="button"
-                  aria-pressed={item.worker.id === selectedWorkerId}
-                  className={
-                    item.worker.id === selectedWorkerId ? "worker-card selected" : "worker-card"
-                  }
-                  onClick={() => {
-                    setMissingConversationId(null);
-                    setMissingStartError(null);
-                    setSelectedWorkerId(item.worker.id);
-                  }}
-                >
-                  <span className="worker-card-head">
-                    <strong>Worker {index + 1}</strong>
-                    {project.bindings.find((b) => b.vm.id === item.worker.vmId)?.vm.targetKind ===
-                    "ssh" ? (
-                      <span className="pill accent">SSH</span>
-                    ) : null}
-                    <span className={"pill " + workerTone(item.worker.status)}>
-                      {WORKER_STATUS_LABELS[item.worker.status]}
+              {workers.map((item) => {
+                const conversationTitle =
+                  conversationTitles.get(item.worker.conversationId) ?? null;
+                const label = workerLabelParts({
+                  workerId: item.worker.id,
+                  conversationTitle,
+                });
+                const labelText = workerLabelText({
+                  workerId: item.worker.id,
+                  conversationTitle,
+                });
+                return (
+                  <button
+                    key={item.worker.id}
+                    type="button"
+                    aria-label={labelText}
+                    title={labelText}
+                    aria-pressed={item.worker.id === selectedWorkerId}
+                    className={
+                      item.worker.id === selectedWorkerId ? "worker-card selected" : "worker-card"
+                    }
+                    onClick={() => {
+                      setMissingConversationId(null);
+                      setMissingStartError(null);
+                      setSelectedWorkerId(item.worker.id);
+                    }}
+                  >
+                    <span className="worker-card-head">
+                      <span className="worker-card-title">
+                        <strong>{label.title}</strong>
+                        <span className="worker-card-id">{label.shortId}</span>
+                      </span>
+                      {project.bindings.find((b) => b.vm.id === item.worker.vmId)?.vm.targetKind ===
+                      "ssh" ? (
+                        <span className="pill accent">SSH</span>
+                      ) : null}
+                      <span className={"pill " + workerTone(item.worker.status)}>
+                        {WORKER_STATUS_LABELS[item.worker.status]}
+                      </span>
                     </span>
-                  </span>
-                  <span className="muted xs">
-                    {item.runtime.connected ? "已连接" : "未连接"} ·{" "}
-                    {item.worker.engineVersion ? "引擎 " + item.worker.engineVersion : "版本未知"}
-                  </span>
-                  {item.worker.lastErrorMessage ? (
-                    <span className="error-line xs">{item.worker.lastErrorMessage}</span>
-                  ) : null}
-                </button>
-              ))}
+                    <span className="muted xs">
+                      {item.runtime.connected ? "已连接" : "未连接"} ·{" "}
+                      {item.worker.engineVersion ? "引擎 " + item.worker.engineVersion : "版本未知"}
+                    </span>
+                    {item.worker.lastErrorMessage ? (
+                      <span className="error-line xs">{item.worker.lastErrorMessage}</span>
+                    ) : null}
+                  </button>
+                );
+              })}
             </div>
 
             <div className="worker-conversation">
@@ -926,6 +948,7 @@ export function WorkerPanel({
 
               <WorkerTaskComposer
                 key={projectId + ":" + (selected?.worker.id ?? "")}
+                draftKey={selected?.worker.id ?? null}
                 connected={connected}
                 running={running}
                 canPrompt={canPrompt}
@@ -977,6 +1000,7 @@ export function WorkerPanel({
 }
 
 function WorkerTaskComposer({
+  draftKey,
   connected,
   running,
   canPrompt,
@@ -987,6 +1011,7 @@ function WorkerTaskComposer({
   onResume,
   onConfirm,
 }: {
+  draftKey: string | null;
   connected: boolean;
   running: boolean;
   canPrompt: boolean;
@@ -997,9 +1022,15 @@ function WorkerTaskComposer({
   onResume(mode: "auto" | "summary"): void;
   onConfirm(kind: "abort" | "archive"): void;
 }): React.JSX.Element {
-  // Draft text is local so typing does not rerender the message history.
-  const [text, setText] = useState("");
+  // Draft text is local so typing does not rerender the message history; the
+  // draft store keeps it across switching to another Worker and back.
+  const [text, setText] = useState(() => (draftKey ? getComposerDraft(draftKey) : ""));
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  function updateText(value: string): void {
+    setText(value);
+    if (draftKey) setComposerDraft(draftKey, value);
+  }
 
   useEffect(() => {
     if (focusToken > 0) textareaRef.current?.focus();
@@ -1008,7 +1039,10 @@ function WorkerTaskComposer({
   async function submit(mode: "prompt" | "steer" | "follow_up"): Promise<void> {
     const value = text.trim();
     if (!value || busy) return;
-    if (await onSubmit(mode, value)) setText("");
+    if (await onSubmit(mode, value)) {
+      setText("");
+      if (draftKey) clearComposerDraft(draftKey);
+    }
   }
 
   return (
@@ -1020,7 +1054,7 @@ function WorkerTaskComposer({
           rows={3}
           value={text}
           maxLength={4000}
-          onChange={(event) => setText(event.target.value)}
+          onChange={(event) => updateText(event.target.value)}
           placeholder="描述要在虚拟机桌面上完成的任务"
           disabled={busy || !connected}
         />

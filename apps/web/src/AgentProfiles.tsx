@@ -362,7 +362,7 @@ export function AgentProfiles(): React.JSX.Element {
       return;
     }
     if (!credentialRef) {
-      setSubkeyError("请先填写子密钥引用 ID");
+      setSubkeyError("请先填写子密钥名称");
       return;
     }
     if (!isAgentCredentialRef(credentialRef)) {
@@ -688,15 +688,15 @@ export function AgentProfiles(): React.JSX.Element {
                   <>
                     {providers.length === 0 ? (
                       <p className="muted xs">
-                        还没有可用的模型服务商，请先在「模型」设置中配置 Provider 和模型。
+                        还没有可用的模型服务商，请先在「模型」设置中配置服务商和模型。
                       </p>
                     ) : null}
                     <div className="form-grid two-columns">
                       <label className="field" htmlFor="agent-profile-provider">
-                        <span>模型 Provider</span>
+                        <span>模型服务商</span>
                         <Select
                           id="agent-profile-provider"
-                          aria-label="模型 Provider"
+                          aria-label="模型服务商"
                           value={draft.providerId}
                           disabled={saving || providers.length === 0}
                           onChange={(event) => changeProvider(event.target.value)}
@@ -816,9 +816,10 @@ export function AgentProfiles(): React.JSX.Element {
                   <div className="stack" role="group" aria-label="子密钥配置">
                     <div className="form-grid two-columns">
                       <label className="field" htmlFor="agent-profile-credential-ref">
-                        <span>子密钥引用 ID</span>
+                        <span>子密钥名称</span>
                         <input
                           id="agent-profile-credential-ref"
+                          aria-label="子密钥名称"
                           value={draft.credentialRef}
                           disabled={saving || subkeySaving}
                           spellCheck={false}
@@ -828,6 +829,10 @@ export function AgentProfiles(): React.JSX.Element {
                             setSubkeyError(null);
                           }}
                         />
+                        <small className="muted">
+                          程序用这个名字（子密钥引用
+                          ID）找到这份子密钥，通常保持自动生成的名称即可。
+                        </small>
                       </label>
                       {bridge ? (
                         <label className="field" htmlFor="agent-profile-subkey-secret">
@@ -838,7 +843,7 @@ export function AgentProfiles(): React.JSX.Element {
                             autoComplete="off"
                             value={subkeySecret}
                             disabled={subkeySaving}
-                            placeholder="粘贴网关签发的子密钥"
+                            placeholder="粘贴服务商签发的子密钥"
                             onChange={(event) => {
                               setSubkeySecret(event.target.value);
                               setSubkeyError(null);
@@ -864,7 +869,8 @@ export function AgentProfiles(): React.JSX.Element {
                       </div>
                     ) : (
                       <p className="muted small">
-                        子密钥只保存在桌面应用的系统安全存储中；浏览器模式只能填写子密钥引用 ID。
+                        子密钥只保存在这台电脑的系统安全存储里；浏览器模式只能填写它的名称（子密钥引用
+                        ID）。
                       </p>
                     )}
                     {subkeyError ? (
@@ -874,14 +880,18 @@ export function AgentProfiles(): React.JSX.Element {
                     ) : null}
                     {!subkeySaved ? (
                       <p className="muted small">
-                        未配置子密钥：直连会把 Provider 主密钥交给云端进程（不落盘）
+                        还没有配置子密钥：直连时会把服务商的主密钥交给云端进程使用（不会写入磁盘）。
                       </p>
                     ) : null}
                     {!subkeySaved && selectedProvider?.credentialCapability === "scoped" ? (
-                      <p className="muted small">该网关支持子密钥，建议配置</p>
+                      <p className="muted small">
+                        这个服务商支持子密钥，建议配置（主密钥仍留在这台电脑上）。
+                      </p>
                     ) : null}
                     {selectedProvider?.credentialCapability === "main_only" ? (
-                      <p className="muted small">该网关只有主密钥，直连将把主密钥交给云端</p>
+                      <p className="muted small">
+                        这个服务商不提供子密钥，直连时会把主密钥交给云端进程使用。
+                      </p>
                     ) : null}
                   </div>
                 ) : null}

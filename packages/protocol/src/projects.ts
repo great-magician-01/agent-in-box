@@ -131,6 +131,11 @@ export interface TaskBoardSnapshot {
   projects: ProjectRecord[];
   vms: VmInstanceRecord[];
   workers: WorkerRecord[];
+  /**
+   * Conversation id to title for the workers in this snapshot, so every page
+   * can name a Worker session the same way. Optional for older control planes.
+   */
+  conversationTitles?: Record<Id, string>;
   /** Filled by the HTTP board route so all pages share one resource read model. */
   resources?: ResourceReport;
   snapshotAt: IsoTimestamp;

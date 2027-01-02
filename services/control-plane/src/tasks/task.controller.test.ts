@@ -3,12 +3,14 @@ import type { Response } from "express";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   TaskArtifactRecord,
+  TaskBoardSnapshot,
   TaskCreateResult,
   TaskRecord,
   WorkerRecord,
   WorkerView,
 } from "@agent-in-box/protocol";
 import { TaskService } from "../persistence/services/task-service";
+import { ConversationRepository } from "../persistence/repositories/conversation-repository";
 import { TaskRepository } from "../persistence/repositories/task-repository";
 import { OutboxRepository } from "../persistence/repositories/outbox-repository";
 import { WorkerRepository } from "../persistence/repositories/worker-repository";
@@ -301,6 +303,46 @@ describe("TaskController + WorkerTaskProvisioningService end-to-end (local SQLit
       expect(Number(workerCount.count)).toBe(1);
     } finally {
       provisioning.onModuleDestroy();
+    }
+  });
+});
+
+describe("TaskController board conversation titles", () => {
+  it("fills trimmed conversation titles for snapshot workers and skips missing rows", async () => {
+    const ctx = await createTestContext();
+    try {
+      await ctx.app.db
+        .updateTable("conversations")
+        .set({ title: "  整理报告  " })
+        .where("id", "=", ctx.conversationId)
+        .execute();
+      const board: TaskBoardSnapshot = {
+        tasks: [],
+        projects: [],
+        vms: [],
+        workers: [
+          { id: "worker-1", conversationId: ctx.conversationId } as unknown as WorkerRecord,
+          { id: "worker-2", conversationId: "missing-conversation" } as unknown as WorkerRecord,
+        ],
+        snapshotAt: new Date().toISOString(),
+        eventCursor: 0,
+      };
+      const tasks = { board: vi.fn(async () => board) } as unknown as TaskService;
+      const resources = {
+        report: async () => ({}),
+      } as unknown as ResourceManagerService;
+      const controller = new TaskController(
+        tasks,
+        resources,
+        {} as TaskFileService,
+        undefined,
+        new ConversationRepository(ctx.app.db),
+      );
+      const snapshot = await controller.board();
+      expect(snapshot.conversationTitles).toEqual({ [ctx.conversationId]: "整理报告" });
+      expect(snapshot.resources).toEqual({});
+    } finally {
+      await ctx.close();
     }
   });
 });

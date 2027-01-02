@@ -449,7 +449,7 @@ describe("OnboardingWizard model setup and skip", () => {
     await screen.findByTestId("model-discovered-item-0");
     fireEvent.change(screen.getByTestId("model-secret"), { target: { value: "second-key-123" } });
     expect(screen.queryByTestId("model-discovered-list")).toBeNull();
-    expect(screen.getByTestId("model-discover-button").textContent).toContain("拉取模型");
+    expect(screen.getByTestId("model-discover-button").textContent).toContain("获取模型列表");
   });
 
   it("honors 现在准备本机 together with 跳过模型 instead of silently dropping VM preparation", async () => {
@@ -493,5 +493,50 @@ describe("OnboardingWizard model setup and skip", () => {
     await waitFor(() => expect(onCompleted).toHaveBeenCalledTimes(1));
     expect(mocks.startBootstrap).not.toHaveBeenCalled();
     expect(window.localStorage.getItem("agent-in-box:bootstrap-autostart")).toBe("1");
+  });
+
+  it("keeps everything typed in the model step after going back and forward", async () => {
+    const { bridge } = bridgeMock();
+    render(
+      <OnboardingWizard
+        initialState={initialState()}
+        bridge={bridge}
+        onCompleted={() => undefined}
+      />,
+    );
+    await enterModelStep();
+
+    fireEvent.click(screen.getByTestId("model-preset-custom"));
+    fireEvent.change(screen.getByTestId("model-base-url"), {
+      target: { value: "http://127.0.0.1:3939/v1" },
+    });
+    fireEvent.change(screen.getByTestId("model-id-input"), {
+      target: { value: "hand-typed-model" },
+    });
+    fireEvent.change(screen.getByTestId("model-secret"), { target: { value: "sk-draft-secret" } });
+
+    // 上一步 hides the model step instead of unmounting the form.
+    fireEvent.click(screen.getByRole("button", { name: "上一步" }));
+    expect(screen.getByTestId("model-base-url").closest("[hidden]")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("onb-storage-next"));
+    expect(screen.getByTestId("model-base-url").closest("[hidden]")).toBeNull();
+    expect((screen.getByTestId("model-base-url") as HTMLInputElement).value).toBe(
+      "http://127.0.0.1:3939/v1",
+    );
+    expect((screen.getByTestId("model-id-input") as HTMLInputElement).value).toBe(
+      "hand-typed-model",
+    );
+    expect((screen.getByTestId("model-secret") as HTMLInputElement).value).toBe("sk-draft-secret");
+    expect(screen.getByTestId("model-preset-custom").getAttribute("aria-pressed")).toBe("true");
+
+    // The preserved draft still validates and saves normally.
+    fireEvent.click(screen.getByTestId("model-validate-save"));
+    await waitFor(() => expect(mocks.validateModelDraft).toHaveBeenCalledTimes(1));
+    expect(mocks.validateModelDraft.mock.calls[0]?.[0]).toMatchObject({
+      model: "hand-typed-model",
+      secret: "sk-draft-secret",
+    });
+    await waitFor(() => expect(mocks.completeOnboarding).toHaveBeenCalledTimes(1));
   });
 });

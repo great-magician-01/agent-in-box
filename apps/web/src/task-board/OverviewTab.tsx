@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { AlertTriangle, Clock } from "lucide-react";
 import { isWorkspaceTraceActionType } from "@agent-in-box/protocol";
 import type {
@@ -10,16 +11,52 @@ import type {
 } from "@agent-in-box/protocol";
 import { formatDate } from "../format";
 import { LoadingState } from "../ui";
-import { PendingDecisionList } from "./PendingApprovals";
+import { ApprovalCard, PendingDecisionList, type ApprovalConfirmation } from "./PendingApprovals";
 import { PriorityEditor } from "./PriorityEditor";
 import { TaskStatusPill } from "./TaskStatusPill";
-import { WorkspaceActionDetails } from "./WorkspaceActionDetails";
-import { ACTION_TYPE_LABELS, type RunAction, screenshotUrl } from "./taskBoardModel";
+import { type RunAction, screenshotUrl } from "./taskBoardModel";
 import {
   findSuitableWorkers,
   isPreQueueTaskStatus,
   type TaskWorkerProvisioningView,
 } from "./workerProvisioningModel";
+
+function OverviewApprovalCard({
+  approval,
+  busy,
+  onApprove,
+  onReject,
+  onShowScreenshots,
+}: {
+  approval: CuaApprovalRecord;
+  busy: boolean;
+  onApprove(approvalId: string): void;
+  onReject(approvalId: string, summary: string): void;
+  onShowScreenshots(): void;
+}): React.JSX.Element {
+  const [confirming, setConfirming] = useState<ApprovalConfirmation | null>(null);
+  return (
+    <ApprovalCard
+      approval={approval}
+      busy={busy}
+      confirming={confirming}
+      onConfirm={setConfirming}
+      onCancel={() => setConfirming(null)}
+      onResolve={(approve) => {
+        setConfirming(null);
+        if (approve) onApprove(approval.id);
+        else onReject(approval.id, approval.contextSummary);
+      }}
+      extraAction={
+        !isWorkspaceTraceActionType(approval.actionType) ? (
+          <button type="button" className="ghost sm" onClick={onShowScreenshots}>
+            查看截图
+          </button>
+        ) : null
+      }
+    />
+  );
+}
 
 export function OverviewTab({
   detail,
@@ -33,6 +70,8 @@ export function OverviewTab({
   pendingApproval,
   pendingVerification,
   pendingDecisions = [],
+  pendingError = null,
+  pendingLoading = false,
   provisioning = null,
   workers,
   onProject,
@@ -44,6 +83,7 @@ export function OverviewTab({
   onReject,
   onResolveHuman,
   onResolveDecision,
+  onRetryPending,
   onRetryProvisioning,
   onRetryTask,
   onRequeue,
@@ -61,6 +101,8 @@ export function OverviewTab({
   pendingApproval: CuaApprovalRecord | null;
   pendingVerification: HumanVerificationRecord | null;
   pendingDecisions?: readonly TaskDecisionRequestRecord[];
+  pendingError?: string | null;
+  pendingLoading?: boolean;
   provisioning?: TaskWorkerProvisioningView | null;
   workers?: readonly WorkerRecord[];
   onProject(): void;
@@ -72,6 +114,7 @@ export function OverviewTab({
   onReject(approvalId: string, summary: string): void;
   onResolveHuman(verificationId: string): void;
   onResolveDecision?(decisionId: string, approve: boolean, note?: string): void;
+  onRetryPending?(): void;
   onRetryProvisioning?(): void;
   onRetryTask?(): void;
   onRequeue?(): void;
@@ -94,41 +137,14 @@ export function OverviewTab({
   return (
     <>
       {approval ? (
-        <div className="approve">
-          <strong>Worker 请求执行敏感操作</strong>
-          <p>{approval.contextSummary}</p>
-          {isWorkspaceTraceActionType(approval.actionType) ? (
-            <WorkspaceActionDetails action={approval.action} />
-          ) : null}
-          <div className="flex wrap">
-            <span className="pill warn">
-              {ACTION_TYPE_LABELS[approval.actionType] ?? approval.actionType}
-            </span>
-            <span className="spacer" />
-            <button
-              type="button"
-              className="primary sm"
-              disabled={busy}
-              onClick={() => onApprove(approval.id)}
-            >
-              批准
-            </button>
-            <button
-              type="button"
-              className="danger sm"
-              disabled={busy}
-              onClick={() => onReject(approval.id, approval.contextSummary)}
-            >
-              拒绝
-            </button>
-            {!isWorkspaceTraceActionType(approval.actionType) ? (
-              <button type="button" className="ghost sm" onClick={onShowScreenshots}>
-                查看截图
-              </button>
-            ) : null}
-          </div>
-          <span className="xs muted">有效期至 {formatDate(approval.expiresAt)}</span>
-        </div>
+        <OverviewApprovalCard
+          key={approval.id}
+          approval={approval}
+          busy={busy}
+          onApprove={onApprove}
+          onReject={onReject}
+          onShowScreenshots={onShowScreenshots}
+        />
       ) : null}
 
       <PendingDecisionList decisions={pendingDecisions} busy={busy} onResolve={onResolveDecision} />
@@ -206,7 +222,32 @@ export function OverviewTab({
       ) : null}
 
       {task.status === "waiting_approval" && !approval ? (
-        traceLoading ? (
+        pendingError ? (
+          <div className="callout bad" role="alert">
+            <span className="c-ic" aria-hidden="true">
+              <AlertTriangle />
+            </span>
+            <div>
+              <strong>审批请求没有加载完成</strong>
+              <p>{pendingError}</p>
+              {onRetryPending ? (
+                <button type="button" className="secondary sm" onClick={onRetryPending}>
+                  重试
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : pendingLoading ? (
+          <div className="callout warn">
+            <span className="c-ic" aria-hidden="true">
+              <Clock />
+            </span>
+            <div>
+              <strong>等待审批</strong>
+              <p>审批请求正在同步，稍后会自动刷新。</p>
+            </div>
+          </div>
+        ) : traceLoading ? (
           <LoadingState label="正在读取审批请求…" />
         ) : (
           <div className="callout warn">
@@ -215,7 +256,7 @@ export function OverviewTab({
             </span>
             <div>
               <strong>等待审批</strong>
-              <p>审批请求正在同步，稍后会自动刷新。</p>
+              <p>尚未收到待处理的审批请求，新请求到达后会自动显示。</p>
             </div>
           </div>
         )
@@ -253,6 +294,21 @@ export function OverviewTab({
               >
                 人工已处理，恢复任务
               </button>
+            </div>
+          </div>
+        ) : pendingError ? (
+          <div className="callout bad" role="alert">
+            <span className="c-ic" aria-hidden="true">
+              <AlertTriangle />
+            </span>
+            <div>
+              <strong>人工处理请求没有加载完成</strong>
+              <p>{pendingError}</p>
+              {onRetryPending ? (
+                <button type="button" className="secondary sm" onClick={onRetryPending}>
+                  重试
+                </button>
+              ) : null}
             </div>
           </div>
         ) : traceLoading ? (

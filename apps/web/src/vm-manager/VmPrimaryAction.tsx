@@ -1,7 +1,7 @@
 import type { VmInstanceView, VmPowerState } from "@agent-in-box/protocol";
-import { Monitor, Play, Plus, Power } from "lucide-react";
+import { Monitor, Play, Plus, Power, Sparkles } from "lucide-react";
 import { VM_POWER_STATE_LABELS } from "../format";
-import type { VmAction } from "./types";
+import { QUICK_PREPARE_LABEL, type VmAction } from "./types";
 
 export function VmPrimaryAction({
   selectedView,
@@ -9,6 +9,10 @@ export function VmPrimaryAction({
   selectedBusy,
   supervisorAvailable,
   createBusy,
+  preferQuickPrepare = false,
+  quickPrepareDisabledReason = null,
+  quickPrepareBusy = false,
+  triggerQuickPrepare,
   openManualCreate,
   showConsole,
   resumeVm,
@@ -20,6 +24,10 @@ export function VmPrimaryAction({
   selectedBusy: VmAction | undefined;
   supervisorAvailable: boolean;
   createBusy: boolean;
+  preferQuickPrepare?: boolean;
+  quickPrepareDisabledReason?: string | null;
+  quickPrepareBusy?: boolean;
+  triggerQuickPrepare?(): void;
   openManualCreate(): void;
   showConsole(view: VmInstanceView): void;
   resumeVm(view: VmInstanceView): void;
@@ -27,6 +35,24 @@ export function VmPrimaryAction({
   stopVm?(view: VmInstanceView): void;
 }): React.JSX.Element {
   if (!selectedView) {
+    if (preferQuickPrepare) {
+      const reason = supervisorAvailable
+        ? quickPrepareDisabledReason
+        : (quickPrepareDisabledReason ?? "虚拟机运行服务尚未连接");
+      return (
+        <button
+          type="button"
+          className="primary"
+          onClick={() => triggerQuickPrepare?.()}
+          disabled={!supervisorAvailable || Boolean(reason) || quickPrepareBusy}
+          aria-busy={quickPrepareBusy}
+          title={reason ?? undefined}
+        >
+          <Sparkles aria-hidden="true" />
+          {quickPrepareBusy ? "正在启动…" : QUICK_PREPARE_LABEL}
+        </button>
+      );
+    }
     return (
       <button
         type="button"

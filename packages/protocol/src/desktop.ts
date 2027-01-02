@@ -177,5 +177,13 @@ export interface DesktopBridge {
     save(request: CredentialSaveRequest): Promise<DesktopCredentialStatus>;
     remove(kind: CredentialKind, providerId: string): Promise<DesktopCredentialStatus>;
   };
+  /**
+   * Optional so renderers can run against an older shell that lacks the
+   * handler: the native title bar then keeps following the OS theme.
+   */
+  theme?: {
+    /** Tell the shell which theme the renderer shows so native chrome follows it. */
+    set(source: "light" | "dark" | "system"): Promise<void>;
+  };
   log(level: "info" | "warn" | "error", message: string, data?: unknown): void;
 }

@@ -4,13 +4,19 @@ import { ArrowDown, MessageSquare, PlugZap, Send, Square } from "lucide-react";
 import type {
   ConversationMessageRecord,
   TaskStatus,
+  TaskStreamState,
   WorkerStatus,
   WorkerView,
 } from "@agent-in-box/protocol";
 import { api, subscribeTaskEvents } from "./api";
+import { clearComposerDraft, getComposerDraft, setComposerDraft } from "./composerDraft";
 import { errorMessage } from "./errorMessage";
+import { formatElapsed, LiveTurnActivity, useElapsedSeconds } from "./LiveTurnActivity";
 import { MarkdownContent } from "./MarkdownContent";
+import { useAssistantAnnouncement } from "./useAssistantAnnouncement";
 import { useConversationScroll } from "./useConversationScroll";
+import { workerLabelText } from "./workerLabel";
+import { workerToolLabel } from "./workerToolLabels";
 import {
   ConfirmDialog,
   EmptyState,
@@ -26,6 +32,8 @@ interface WorkerConversationProps {
   revision: number;
   compact?: boolean;
   targetKind?: "vm" | "ssh" | null;
+  /** Conversation title from the caller, so the heading matches the sidebar label. */
+  conversationTitle?: string | null;
   onChanged?(): void;
 }
 
@@ -50,6 +58,7 @@ export function WorkerConversation({
   revision,
   compact = false,
   targetKind: targetKindProp,
+  conversationTitle,
   onChanged,
 }: WorkerConversationProps): React.JSX.Element {
   const [worker, setWorker] = useState<WorkerView | null>(null);
@@ -62,6 +71,8 @@ export function WorkerConversation({
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmAbort, setConfirmAbort] = useState(false);
   const [abortError, setAbortError] = useState<string | null>(null);
+  const [streamState, setStreamState] = useState<TaskStreamState>("reconnecting");
+  const [seenLive, setSeenLive] = useState(false);
   const contextEpoch = useRef(0);
   const loadRequest = useRef(0);
   const operationEpoch = useRef(0);
@@ -135,7 +146,10 @@ export function WorkerConversation({
     () =>
       subscribeTaskEvents(
         () => void load(),
-        () => undefined,
+        (state) => {
+          if (state === "live") setSeenLive(true);
+          setStreamState(state);
+        },
       ),
     [load],
   );
@@ -258,6 +272,17 @@ export function WorkerConversation({
   }
 
   const running = status === "running";
+  const activity = worker?.activity ?? null;
+  const elapsed = useElapsedSeconds(activity?.startedAt ?? null);
+  const announcement = useAssistantAnnouncement(messages, {
+    label: "Worker",
+    resetKey: workerId,
+    loaded: worker !== null,
+  });
+  const showReconnect = streamState === "reconnecting" && seenLive && worker !== null;
+  const heading = workerId
+    ? workerLabelText({ workerId, conversationTitle: conversationTitle ?? null })
+    : "会话";
   const effectiveTargetKind = targetKindProp !== undefined ? targetKindProp : fetchedTargetKind;
   const loading = worker === null && error === null;
   const loadFailed = worker === null && error !== null;
@@ -268,7 +293,7 @@ export function WorkerConversation({
     onScroll,
     jumpToLatest,
   } = useConversationScroll(
-    `${messages.length}:${lastMessage?.id ?? ""}:${lastMessage?.content.length ?? 0}`,
+    `${messages.length}:${lastMessage?.id ?? ""}:${lastMessage?.content.length ?? 0}:${activity?.turnId ?? ""}:${activity?.partialText.length ?? 0}`,
     workerId,
   );
 
@@ -339,6 +364,10 @@ export function WorkerConversation({
 
   return (
     <div className={`conv worker-conversation${compact ? " compact" : ""}`}>
+      <h1 className="sr-only">{heading}</h1>
+      <p className="sr-only" aria-live="polite" aria-atomic="true">
+        {announcement}
+      </p>
       <div className="chat">
         <div className="chat-body">
           <div className="chat-scroll" ref={conversationRef} onScroll={onScroll} data-scroll>
@@ -398,6 +427,20 @@ export function WorkerConversation({
                       );
                     })
                   )}
+                  {activity ? (
+                    <>
+                      <p className="conv-status" role="status" data-testid="worker-live-status">
+                        <span className="dot run" aria-hidden="true" />
+                        {`正在执行任务 · 已用时 ${formatElapsed(elapsed)}`}
+                      </p>
+                      <LiveTurnActivity
+                        key={activity.turnId}
+                        activity={activity}
+                        speaker="Worker"
+                        toolLabel={activity.lastTool ? workerToolLabel(activity.lastTool) : null}
+                      />
+                    </>
+                  ) : null}
                 </>
               )}
             </div>
@@ -409,6 +452,15 @@ export function WorkerConversation({
             </button>
           ) : null}
         </div>
+
+        {showReconnect ? (
+          <div className="notice warn chat-notice conv-reconnect" role="status">
+            <span>实时连接中断，数据可能过期</span>
+            <button type="button" className="link-button" onClick={() => void load()}>
+              刷新
+            </button>
+          </div>
+        ) : null}
 
         <div className="composer-wrap">
           {worker ? (
@@ -438,12 +490,17 @@ export function WorkerConversation({
           ) : null}
           <WorkerComposer
             key={workerId}
+            draftKey={workerId}
             canSend={canSend}
             running={running}
             compact={compact}
             busy={busy}
             placeholder={placeholder}
             abortItems={abortItems}
+            onStop={() => {
+              setAbortError(null);
+              setConfirmAbort(true);
+            }}
             onSubmit={submit}
           />
           {composerNote ? <p className="composer-note">{composerNote}</p> : null}
@@ -593,29 +650,42 @@ function WorkerSessionStateBar({
 }
 
 function WorkerComposer({
+  draftKey,
   canSend,
   running,
   compact,
   busy,
   placeholder,
   abortItems,
+  onStop,
   onSubmit,
 }: {
+  draftKey: string;
   canSend: boolean;
   running: boolean;
   compact: boolean;
   busy: boolean;
   placeholder: string;
   abortItems: MoreMenuItem[];
+  onStop(): void;
   onSubmit(text: string): Promise<boolean>;
 }): React.JSX.Element {
-  // The draft is local: typing no longer rerenders the message timeline.
-  const [text, setText] = useState("");
+  // The draft is local: typing no longer rerenders the message timeline. The
+  // draft store keeps it across switching to another Worker and back.
+  const [text, setText] = useState(() => getComposerDraft(draftKey));
+
+  function updateText(value: string): void {
+    setText(value);
+    setComposerDraft(draftKey, value);
+  }
 
   async function submit(): Promise<void> {
     const value = text.trim();
     if (!value || busy || !canSend) return;
-    if (await onSubmit(value)) setText("");
+    if (await onSubmit(value)) {
+      setText("");
+      clearComposerDraft(draftKey);
+    }
   }
 
   return (
@@ -625,7 +695,7 @@ function WorkerComposer({
         rows={compact ? 2 : 3}
         value={text}
         maxLength={4000}
-        onChange={(event) => setText(event.target.value)}
+        onChange={(event) => updateText(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
             event.preventDefault();
@@ -638,6 +708,17 @@ function WorkerComposer({
       <div className="composer-bar">
         <span className="spacer" />
         <span className="composer-hint">Enter 发送 · Shift + Enter 换行</span>
+        {running ? (
+          <button
+            type="button"
+            className="danger sm composer-stop"
+            disabled={busy}
+            onClick={onStop}
+          >
+            <Square aria-hidden="true" />
+            停止
+          </button>
+        ) : null}
         {running ? <MoreMenu items={abortItems} label="执行操作" /> : null}
         <button
           type="button"

@@ -307,9 +307,9 @@ describe("TaskBoard 打开项目会话", () => {
 
     // Lands straight in the target conversation's chat in WorkerPanel.
     await screen.findByText("目标会话的聊天内容");
-    expect(screen.getByRole("button", { name: /Worker 2/ }).getAttribute("aria-pressed")).toBe(
-      "true",
-    );
+    const targetCard = screen.getByRole("button", { name: "来源会话 · wtarg" });
+    expect(targetCard.getAttribute("aria-pressed")).toBe("true");
+    expect(targetCard.getAttribute("title")).toBe("来源会话 · wtarg");
     expect(screen.getAllByText("来源会话").length).toBeGreaterThan(0);
     // Selecting the chat reuses the already-fetched roster (one fetch total).
     expect(state.workersCalls).toBe(1);

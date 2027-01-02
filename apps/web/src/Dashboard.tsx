@@ -261,8 +261,11 @@ export function Dashboard({
           controlPlaneState={controlPlaneState}
           tasks={data.tasks}
           vms={data.vms}
+          tasksError={data.tasksError}
+          vmsError={data.vmsError}
           error={data.loadError}
           onRetry={() => void data.reload()}
+          onRetryAggregates={data.retryAggregates}
           onNavigate={onNavigate}
           onOpenSettings={onSettingsSectionChange}
         />

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { BootstrapState, DesktopBridge, HostInspectionReport } from "@agent-in-box/protocol";
 import { Check } from "lucide-react";
 import { api } from "./api";
+import { BOOTSTRAP_STATE_EVENT } from "./bootstrapEvents";
 import { formatBytes } from "./format";
 import { VmSetupGuidance } from "./VmSetupGuidance";
 
@@ -74,6 +75,18 @@ export function BootstrapMonitor({
       setBusy(false);
     }
   }, []);
+
+  // The VM page can start the bootstrap while this banner is mounted idle;
+  // it announces the new state so the banner appears without a remount.
+  useEffect(() => {
+    function onBootstrapState(event: Event): void {
+      const detail = (event as CustomEvent<BootstrapState>).detail;
+      if (detail) setState(detail);
+      else void refresh();
+    }
+    window.addEventListener(BOOTSTRAP_STATE_EVENT, onBootstrapState);
+    return () => window.removeEventListener(BOOTSTRAP_STATE_EVENT, onBootstrapState);
+  }, [refresh]);
 
   useEffect(() => {
     const autostart = window.localStorage.getItem("agent-in-box:bootstrap-autostart") === "1";

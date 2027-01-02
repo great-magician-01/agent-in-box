@@ -92,18 +92,16 @@ export function SshTofuDialog({
       >
         <div className="dlg-head">
           <h2 id="ssh-tofu-title">确认 SSH 主机指纹</h2>
-          <p>首次连接此主机，尚未在受信任记录中找到它的主机密钥。</p>
+          <p>这是第一次连接这台主机，确认它是你自己的服务器即可。</p>
         </div>
         <div className="dlg-body stack">
-          <div className="callout warn" role="status">
+          <div className="callout" role="status">
             <span className="c-ic" aria-hidden="true">
               <ShieldAlert />
             </span>
             <div>
-              <strong>首次信任（TOFU）存在中间人风险</strong>
-              <p>
-                确认后，控制平面会固定此指纹并自动继续刚才的操作。请先通过可信渠道（如云服务控制台、带外管理或运维同事）核对指纹；若指纹不符，绝不信任，可能是中间人攻击。
-              </p>
+              <strong>确认后会记住这台主机的指纹，并自动继续刚才的操作。</strong>
+              <p>如果指纹对不上，请点「取消」，不要信任。</p>
             </div>
           </div>
           <dl className="kv">
@@ -139,6 +137,12 @@ export function SshTofuDialog({
               也可在云厂商控制台查看 SSH 主机密钥指纹（ED25519 / ECDSA / RSA 对应算法）
             </span>
           </div>
+          <details className="ssh-tofu-why">
+            <summary>为什么要核对指纹？</summary>
+            <p>
+              首次连接时还没有可信记录，如果有人冒充你的服务器（中间人攻击），也可能弹出同样的提示。请先通过可信渠道（如云服务控制台、带外管理或运维同事）核对指纹；确认一致后再信任，指纹不符绝不信任。
+            </p>
+          </details>
           {error ? (
             <div className="notice" role="alert">
               {error}
@@ -150,6 +154,7 @@ export function SshTofuDialog({
             type="button"
             className="secondary"
             data-dialog-close
+            autoFocus
             disabled={busy}
             onClick={onCancel}
           >

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   HealthResponse,
@@ -13,6 +13,9 @@ const state = vi.hoisted(() => ({
   vmCalls: 0,
   settingsCalls: 0,
   boardGate: null as Promise<void> | null,
+  boardError: null as Error | null,
+  vmError: null as Error | null,
+  supervisorAvailable: true,
   subscribers: new Map<() => void, readonly string[] | undefined>(),
 }));
 
@@ -61,11 +64,13 @@ vi.mock("./api", () => ({
     taskBoard: async () => {
       state.boardCalls += 1;
       if (state.boardGate) await state.boardGate;
+      if (state.boardError) throw state.boardError;
       return { tasks: [], projects: [], vms: [], workers: [], snapshotAt: "", eventCursor: 0 };
     },
     vms: async () => {
       state.vmCalls += 1;
-      return { items: [], supervisor: { available: true, message: null } };
+      if (state.vmError) throw state.vmError;
+      return { items: [], supervisor: { available: state.supervisorAvailable, message: null } };
     },
   },
 }));
@@ -130,6 +135,9 @@ beforeEach(() => {
   state.vmCalls = 0;
   state.settingsCalls = 0;
   state.boardGate = null;
+  state.boardError = null;
+  state.vmError = null;
+  state.supervisorAvailable = true;
   state.subscribers.clear();
 });
 
@@ -221,5 +229,134 @@ describe("dashboard overview refresh", () => {
     expect(state.boardCalls).toBe(boards);
     expect(state.vmCalls).toBe(vms);
     view.unmount();
+  });
+});
+
+async function flushWithFakeTimers(ms = 0): Promise<void> {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
+describe("dashboard overview aggregate failures", () => {
+  it("shows tile errors, a retry row and an activity error state instead of latching 暂不可用", async () => {
+    state.boardError = new Error("任务服务超时");
+    state.vmError = new Error("虚拟机服务未响应");
+    const view = renderDashboard("overview");
+
+    await waitFor(() => expect(screen.getAllByText("读取失败")).toHaveLength(2));
+    const taskTile = screen.getByRole("button", { name: /^任务/ });
+    expect(within(taskTile).getByText("读取失败")).toBeTruthy();
+    expect(within(taskTile).getByText("任务服务超时")).toBeTruthy();
+    const vmTile = screen.getByRole("button", { name: /^虚拟机/ });
+    expect(within(vmTile).getByText("读取失败")).toBeTruthy();
+    expect(within(vmTile).getByText("虚拟机服务未响应")).toBeTruthy();
+
+    expect(screen.getByText("部分状态读取失败：任务服务超时；虚拟机服务未响应")).toBeTruthy();
+    expect(screen.queryByText("点击任意磁贴可直达对应页面。")).toBeNull();
+
+    // The activity card stays visible with its own ErrorState instead of disappearing.
+    expect(screen.getByRole("heading", { name: "最近活动" })).toBeTruthy();
+    expect(screen.getByText("读取最近活动失败")).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "重试" })).toHaveLength(2);
+    view.unmount();
+  });
+
+  it("keeps the supervisor-unavailable case separate from aggregate errors", async () => {
+    state.supervisorAvailable = false;
+    const view = renderDashboard("overview");
+    await waitFor(() => expect(state.vmCalls).toBe(1));
+    await waitFor(() => expect(screen.getByText("虚拟机服务暂不可用")).toBeTruthy());
+    const vmTile = screen.getByRole("button", { name: /^虚拟机/ });
+    expect(within(vmTile).getByText("暂不可用")).toBeTruthy();
+    expect(screen.queryByText(/部分状态读取失败/)).toBeNull();
+    view.unmount();
+  });
+
+  it("retries a failed aggregate from the retry buttons and clears the errors", async () => {
+    state.boardError = new Error("任务服务超时");
+    const view = renderDashboard("overview");
+    await waitFor(() => expect(screen.getByText("部分状态读取失败：任务服务超时")).toBeTruthy());
+    const boardCalls = state.boardCalls;
+    state.boardError = null;
+
+    fireEvent.click(screen.getAllByRole("button", { name: "重试" })[0]!);
+    await waitFor(() => expect(state.boardCalls).toBe(boardCalls + 1));
+    await waitFor(() => expect(screen.queryByText(/部分状态读取失败/)).toBeNull());
+    expect(screen.queryByText("读取失败")).toBeNull();
+    expect(screen.getByText("0 进行中")).toBeTruthy();
+    view.unmount();
+  });
+
+  it("auto-retries with 2s, 5s, 10s and 20s backoff and stops after the last attempt", async () => {
+    vi.useFakeTimers();
+    try {
+      state.boardError = new Error("任务服务超时");
+      const view = renderDashboard("overview");
+      await flushWithFakeTimers();
+      await flushWithFakeTimers();
+      expect(state.boardCalls).toBe(1);
+      expect(screen.getByText("部分状态读取失败：任务服务超时")).toBeTruthy();
+
+      await flushWithFakeTimers(1_999);
+      expect(state.boardCalls).toBe(1);
+      await flushWithFakeTimers(1);
+      expect(state.boardCalls).toBe(2);
+
+      await flushWithFakeTimers(4_999);
+      expect(state.boardCalls).toBe(2);
+      await flushWithFakeTimers(1);
+      expect(state.boardCalls).toBe(3);
+
+      await flushWithFakeTimers(9_999);
+      expect(state.boardCalls).toBe(3);
+      await flushWithFakeTimers(1);
+      expect(state.boardCalls).toBe(4);
+
+      await flushWithFakeTimers(19_999);
+      expect(state.boardCalls).toBe(4);
+      await flushWithFakeTimers(1);
+      expect(state.boardCalls).toBe(5);
+
+      // The four retries are exhausted; a continuing failure does not loop.
+      await flushWithFakeTimers(60_000);
+      expect(state.boardCalls).toBe(5);
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops auto-retrying once a retry succeeds and clears the pending timer on unmount", async () => {
+    vi.useFakeTimers();
+    try {
+      state.boardError = new Error("任务服务超时");
+      const view = renderDashboard("overview");
+      await flushWithFakeTimers();
+      await flushWithFakeTimers();
+      expect(state.boardCalls).toBe(1);
+
+      state.boardError = null;
+      await flushWithFakeTimers(2_000);
+      expect(state.boardCalls).toBe(2);
+      await flushWithFakeTimers();
+      expect(screen.queryByText(/部分状态读取失败/)).toBeNull();
+      expect(screen.getByText("0 进行中")).toBeTruthy();
+
+      await flushWithFakeTimers(60_000);
+      expect(state.boardCalls).toBe(2);
+      view.unmount();
+
+      state.boardError = new Error("任务服务超时");
+      const second = renderDashboard("overview");
+      await flushWithFakeTimers();
+      await flushWithFakeTimers();
+      const calls = state.boardCalls;
+      second.unmount();
+      await flushWithFakeTimers(60_000);
+      expect(state.boardCalls).toBe(calls);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

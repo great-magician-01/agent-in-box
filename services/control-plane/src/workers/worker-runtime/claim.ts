@@ -21,6 +21,7 @@ import { handleDecisionResolvedOutbox, reconcileTaskDecisions } from "./decision
 import { ensureUserMessage, markInputs } from "./messages";
 import {
   bestEffort,
+  clearTurnActivity,
   decisionAlreadyRecorded,
   errorMessage,
   forEachWithConcurrency,
@@ -364,6 +365,9 @@ async function claimAndRun(
     active.turnId = turnId;
     active.aborting = false;
     active.textBuffer = "";
+    active.activityHints.clear();
+    active.turnStartedAt = nowIso();
+    active.lastTool = null;
     active.completedTaskAt = null;
     active.pausedAt = null;
     active.decisionPending = false;
@@ -478,6 +482,7 @@ async function claimAndRun(
       active.taskId = null;
       active.executionAttempt = null;
       active.turnId = null;
+      clearTurnActivity(active);
       await ctx.tasks.releaseClaim(claimed.id, worker.id);
       await ctx.workers.releaseClaim(worker.id);
       return;

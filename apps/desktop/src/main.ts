@@ -154,6 +154,8 @@ const updateVerificationKey = updatePublicKey();
 const updateManager = new UpdateManager({
   currentVersion: app.getVersion(),
   directory: updatesDirectory,
+  // Chromium uses the system proxy and trusted CAs; Node's fetch does not.
+  fetchImpl: fetchRuntimeAsset,
   ...(updateVerificationKey ? { publicKey: updateVerificationKey } : {}),
   feedUrl: configuredUpdateFeed,
   rollbackAvailable: () => {
@@ -247,12 +249,18 @@ const updateActions: DesktopUpdateActions = {
   status: () => updateManager.status(),
   check: async () => {
     const status = await updateManager.check();
+    if (status.state === "error") {
+      logger.warn("检查更新失败", { error: status.error });
+    }
     broadcastStatus();
     updateTrayMenu();
     return status;
   },
   download: async () => {
     const status = await updateManager.download();
+    if (status.state === "error") {
+      logger.warn("下载更新失败", { error: status.error });
+    }
     broadcastStatus();
     updateTrayMenu();
     return status;

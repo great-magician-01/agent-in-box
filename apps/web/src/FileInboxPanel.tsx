@@ -210,7 +210,8 @@ export function FileInboxPanel({
       </div>
       <div className="card-b stack">
         <p className="muted small">
-          文件会投递到本机投递目录，不会自动进入虚拟机；需要 Guest 使用时由 Worker 或人工传输。
+          文件会先保存到本机投递目录，不会自动进入虚拟机或 SSH
+          主机；创建任务时勾选附件后，任务启动时才会按文件受控传入目标目录。
         </p>
         <div
           className={dragging ? "drop-zone dragging" : "drop-zone"}

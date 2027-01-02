@@ -156,6 +156,10 @@ export interface DesktopBridge {
   };
   dialog: {
     chooseDirectory(input?: { title?: string; defaultPath?: string }): Promise<string | null>;
+    /** Native picker for a project's host-local materials/deliverables folder. */
+    chooseProjectDirectory?(): Promise<string | null>;
+    /** Opens a host-local project folder in the system file manager; rejects on failure. */
+    openProjectDirectory?(path: string): Promise<void>;
   };
   config: {
     getPreferences(): Promise<DesktopPreferences>;

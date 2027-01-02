@@ -12,6 +12,8 @@ export const IPC_CHANNELS = {
   openLogs: "agent-in-box:open-logs",
   themeSet: "agent-in-box:theme-set",
   chooseDirectory: "agent-in-box:choose-directory",
+  chooseProjectDirectory: "agent-in-box:choose-project-directory",
+  openProjectDirectory: "agent-in-box:open-project-directory",
   getPreferences: "agent-in-box:get-preferences",
   setPreferences: "agent-in-box:set-preferences",
   updatesStatus: "agent-in-box:updates-status",

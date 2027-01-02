@@ -133,18 +133,23 @@ export function toVmInstanceRecord(row: Selectable<VmInstancesTable>): VmInstanc
 
 export function toProjectRecord(row: Selectable<ProjectsTable>): ProjectRecord {
   const parsed = parseJson(row.workspace_config_json);
-  const workspace =
-    parsed !== null && typeof parsed === "object" && "defaultGuestWorkspacePath" in parsed
-      ? (parsed as { defaultGuestWorkspacePath?: unknown }).defaultGuestWorkspacePath
-      : undefined;
+  const record =
+    parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  const workspace = record?.defaultGuestWorkspacePath;
+  const localDirectory = record?.localDirectoryPath;
   return {
     id: row.id,
     name: row.name,
     description: row.description,
     defaultVmBindingId: row.default_vm_binding_id,
     workspaceConfig: {
-      defaultGuestWorkspacePath:
-        typeof workspace === "string" && workspace ? workspace : "/home/aib-worker/workspace",
+      ...(typeof workspace === "string" && workspace.trim()
+        ? { defaultGuestWorkspacePath: workspace }
+        : {}),
+      localDirectoryPath:
+        typeof localDirectory === "string" && localDirectory.trim() ? localDirectory : null,
     },
     agentConfig: { mcpEnabled: projectAgentConfig(row.agent_config_json).mcpEnabled },
     createdAt: row.created_at,

@@ -222,4 +222,97 @@ export function guestPathEqualsOrWithin(candidate: string, root: string): boolea
 
 export * from "./schedule";
 export * from "./ssh";
+
+/** Default writable workspace roots in standard Linux/Windows VM images. */
+export const DEFAULT_VM_LINUX_WORKSPACE = "/home/aib-worker/workspace";
+export const DEFAULT_VM_WINDOWS_WORKSPACE = "C:\\Users\\aib\\AgentInBox\\workspace";
+
+export interface DefaultIsolatedWorkspaceInput {
+  projectId: string;
+  projectName?: string | null;
+  osFamily: string;
+  targetKind?: "vm" | "ssh" | string;
+  /** Authorized default workspace root on an SSH target (isolated subdirs are created inside it). */
+  targetDefaultWorkspacePath?: string | null;
+  /** Legacy explicit project default; reused as base only when safe and writable for the target OS. */
+  legacyDefaultGuestWorkspacePath?: string | null;
+}
+
+function isolatedProjectFolderName(
+  projectName: string | null | undefined,
+  projectId: string,
+): string {
+  const slug = (projectName ?? "")
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 20)
+    .replace(/-+$/g, "");
+  if (!/^[a-zA-Z0-9_-]+$/.test(projectId)) throw new Error("项目标识不适用于工作目录");
+  return `${slug || "project"}-${projectId}`;
+}
+
+/**
+ * Deterministic per-project execution directory on a target:
+ * - Linux VM: inside /home/aib-worker/workspace/projects/... (allowed by Worker systemd ReadWritePaths
+ *   and Guest Agent workspace roots, and below policy root /home).
+ * - Windows VM: inside C:\Users\aib\AgentInBox\workspace\projects\... (or a safe legacy Windows base).
+ * - SSH: inside the target's explicitly authorized default workspace root.
+ * Existing bindings never call this unless the caller explicitly requests a default path.
+ */
+export function defaultIsolatedWorkspacePath(input: DefaultIsolatedWorkspaceInput): string {
+  const folder = isolatedProjectFolderName(input.projectName, input.projectId);
+  if (input.targetKind === "ssh") {
+    const root = (input.targetDefaultWorkspacePath ?? "").trim();
+    let normalizedRoot: string;
+    try {
+      normalizedRoot = normalizeGuestWorkspacePath(root);
+    } catch {
+      throw new Error("SSH 目标尚未配置安全的默认工作目录，无法生成项目隔离目录");
+    }
+    if (isWindowsGuestPath(normalizedRoot) || !normalizedRoot.startsWith("/")) {
+      throw new Error("SSH 目标默认工作目录必须是 POSIX 绝对路径");
+    }
+    return normalizeGuestWorkspacePath(`${normalizedRoot}/projects/${folder}`);
+  }
+  if (input.osFamily === "windows") {
+    let base = DEFAULT_VM_WINDOWS_WORKSPACE;
+    const legacy = (input.legacyDefaultGuestWorkspacePath ?? "").trim();
+    if (legacy && isWindowsGuestPath(legacy)) {
+      try {
+        base = normalizeGuestWorkspacePath(legacy);
+      } catch {
+        base = DEFAULT_VM_WINDOWS_WORKSPACE;
+      }
+    }
+    const joined = `${base.replace(/\\+$/g, "")}\\projects\\${folder}`;
+    return normalizeGuestWorkspacePath(joined);
+  }
+  let base = DEFAULT_VM_LINUX_WORKSPACE;
+  const legacy = (input.legacyDefaultGuestWorkspacePath ?? "").trim();
+  if (legacy.startsWith("/")) {
+    try {
+      const normalized = normalizeGuestWorkspacePath(legacy);
+      if (guestPathEqualsOrWithin(normalized, DEFAULT_VM_LINUX_WORKSPACE)) base = normalized;
+    } catch {
+      // Keep the sandbox-writable default base.
+    }
+  }
+  return normalizeGuestWorkspacePath(`${base}/projects/${folder}`);
+}
+
+/** POSIX containment helper for target paths (canonical input expected). */
+export function isPosixPathWithin(candidate: string, root: string): boolean {
+  if (typeof candidate !== "string" || typeof root !== "string") return false;
+  if (!candidate.startsWith("/") || !root.startsWith("/")) return false;
+  if (candidate.split("/").includes("..") || root.split("/").includes("..")) return false;
+  const clean = (value: string): string => {
+    const parts = value.split("/").filter((part) => part !== "" && part !== ".");
+    return `/${parts.join("/")}`;
+  };
+  const a = clean(candidate);
+  const b = clean(root);
+  return a === b || a.startsWith(`${b === "/" ? "" : b}/`);
+}
 export * from "./acceptance";

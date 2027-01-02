@@ -1,4 +1,6 @@
-import { BrowserWindow, dialog, ipcMain, nativeTheme } from "electron";
+import { stat } from "node:fs/promises";
+import { isAbsolute, normalize } from "node:path";
+import { BrowserWindow, dialog, ipcMain, nativeTheme, shell } from "electron";
 import type {
   CredentialSaveRequest,
   DesktopAppStatus,
@@ -171,20 +173,45 @@ export function registerDesktopIpc(dependencies: DesktopIpcDependencies): Deskto
         typeof input?.defaultPath === "string" && input.defaultPath.length < 260
           ? input.defaultPath
           : undefined;
-      const window = dependencies.getMainWindow();
-      const options = {
-        title,
-        ...(defaultPath ? { defaultPath } : {}),
-        properties: ["openDirectory", "createDirectory"] as Array<
-          "openDirectory" | "createDirectory"
-        >,
-      };
-      const result = window
-        ? await dialog.showOpenDialog(window, options)
-        : await dialog.showOpenDialog(options);
-      return result.canceled ? null : (result.filePaths[0] ?? null);
+      return chooseDirectory(title, defaultPath);
     },
   );
+
+  async function chooseDirectory(title: string, defaultPath?: string) {
+    const window = dependencies.getMainWindow();
+    const options = {
+      title,
+      ...(defaultPath ? { defaultPath } : {}),
+      properties: ["openDirectory", "createDirectory"] as Array<
+        "openDirectory" | "createDirectory"
+      >,
+    };
+    const result = window
+      ? await dialog.showOpenDialog(window, options)
+      : await dialog.showOpenDialog(options);
+    return result.canceled ? null : (result.filePaths[0] ?? null);
+  }
+
+  ipcMain.handle(IPC_CHANNELS.chooseProjectDirectory, (event) => {
+    assertTrustedSender(event, dependencies.isTrustedRendererUrl);
+    return chooseDirectory("选择本地工作目录");
+  });
+
+  ipcMain.handle(IPC_CHANNELS.openProjectDirectory, async (event, path: unknown) => {
+    assertTrustedSender(event, dependencies.isTrustedRendererUrl);
+    if (
+      typeof path !== "string" ||
+      !isAbsolute(path) ||
+      path.includes("\0") ||
+      (process.platform === "win32" && !/^[a-z]:/i.test(path))
+    ) {
+      throw new Error("请选择本机上的工作目录");
+    }
+    const directory = normalize(path);
+    const info = await stat(directory).catch(() => null);
+    if (!info?.isDirectory()) throw new Error("本地工作目录不可用，请重新选择文件夹");
+    if (await shell.openPath(directory)) throw new Error("无法打开本地工作目录，请检查访问权限");
+  });
 
   ipcMain.handle(IPC_CHANNELS.getPreferences, (event) => {
     assertTrustedSender(event, dependencies.isTrustedRendererUrl);
@@ -294,10 +321,16 @@ export function registerDesktopIpc(dependencies: DesktopIpcDependencies): Deskto
         IPC_CHANNELS.restartControlPlane,
         IPC_CHANNELS.startControlPlane,
         IPC_CHANNELS.stopControlPlane,
+        IPC_CHANNELS.vmStatus,
+        IPC_CHANNELS.vmInstallQemu,
+        IPC_CHANNELS.vmSetQemuPath,
+        IPC_CHANNELS.vmRestartSupervisor,
         IPC_CHANNELS.quit,
         IPC_CHANNELS.openLogs,
         IPC_CHANNELS.themeSet,
         IPC_CHANNELS.chooseDirectory,
+        IPC_CHANNELS.chooseProjectDirectory,
+        IPC_CHANNELS.openProjectDirectory,
         IPC_CHANNELS.getPreferences,
         IPC_CHANNELS.setPreferences,
         IPC_CHANNELS.updatesStatus,

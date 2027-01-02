@@ -64,6 +64,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@agent-in-box/domain':
+        specifier: workspace:*
+        version: link:../../packages/domain
       '@agent-in-box/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol

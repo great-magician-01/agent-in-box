@@ -224,7 +224,7 @@ describe("Worker RPC multi-engine runtime", () => {
       sessionVersion: "7",
       requestedProtocolVersion: WORKER_RPC_PROTOCOL_VERSION,
       compatible: true,
-      features: ["workspace_broker", "model_proxy", "journal", "local_sink"],
+      features: ["workspace_broker", "model_proxy", "journal", "local_sink", "workspace_fs"],
       engines: [
         { engineType: "alpha", engineVersion: "1.2.3", sessionVersion: "7" },
         { engineType: "beta", engineVersion: "2.0.0", sessionVersion: "9" },
@@ -253,7 +253,7 @@ describe("Worker RPC multi-engine runtime", () => {
       engineType: "alpha",
       engineVersion: "1.2.3",
       sessionVersion: "7",
-      features: ["workspace_broker", "model_proxy", "journal", "local_sink"],
+      features: ["workspace_broker", "model_proxy", "journal", "local_sink", "workspace_fs"],
     });
     expect(handshake.engines).toEqual(body.engines);
   });

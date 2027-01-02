@@ -12,6 +12,7 @@ import { ProjectBackupPanel } from "../ProjectBackupPanel";
 import { Select } from "../Select";
 import { EmptyState, LoadingState } from "../ui";
 import { BindingRow } from "./BindingRow";
+import { WorkspacePathField } from "./WorkspacePathField";
 import { COMPUTER_ACTION_LABELS, POLICY_ACTIONS, cx } from "./projectManagerModel";
 
 export function SettingsPanel({
@@ -27,6 +28,8 @@ export function SettingsPanel({
   selectedBindVm,
   bindPath,
   setBindPath,
+  bindDefaultPath,
+  bindingDefaultPaths,
   bindPrimary,
   setBindPrimary,
   selectBindingVm,
@@ -60,6 +63,8 @@ export function SettingsPanel({
   selectedBindVm: string;
   bindPath: string;
   setBindPath(value: string): void;
+  bindDefaultPath: string;
+  bindingDefaultPaths?: Record<string, string>;
   bindPrimary: boolean;
   setBindPrimary(value: boolean): void;
   selectBindingVm(nextId: string): void;
@@ -81,7 +86,8 @@ export function SettingsPanel({
   restoreProject(): Promise<void>;
   requestProjectConfirm(kind: "archive" | "delete"): void;
 }): React.JSX.Element {
-  const selectedIsSsh = availableVms.find((vm) => vm.id === selectedBindVm)?.targetKind === "ssh";
+  const selectedTargetVm = availableVms.find((vm) => vm.id === selectedBindVm) ?? null;
+  const selectedIsSsh = selectedTargetVm?.targetKind === "ssh";
   return (
     <>
       <section className="card">
@@ -97,6 +103,9 @@ export function SettingsPanel({
               尚未绑定虚拟机。从下方选择一台即可，停止的虚拟机也能绑定。
             </p>
           ) : null}
+          <p className="muted small">
+            同一执行环境可以被多个项目绑定，但每个项目默认使用自己的隔离工作目录。已有绑定目录不会被自动覆盖。
+          </p>
           {detail.bindings.length > 0 ? (
             <div className="binding-list">
               {detail.bindings.map((item) => (
@@ -104,6 +113,7 @@ export function SettingsPanel({
                   key={item.binding.id + ":" + item.binding.guestWorkspacePath}
                   item={item}
                   currentProjectId={detail.project.id}
+                  defaultPath={bindingDefaultPaths?.[item.vm.id] ?? ""}
                   archived={archived}
                   busy={busy}
                   onChanged={onChanged}
@@ -151,55 +161,64 @@ export function SettingsPanel({
           ) : null}
 
           {!archived && vms.length > 0 ? (
-            <form className="binding-form" onSubmit={(event) => void addBinding(event)}>
-              <label className="field">
-                <span>添加执行目标</span>
-                <Select
-                  value={selectedBindVm}
-                  onChange={(event) => selectBindingVm(event.target.value)}
-                  disabled={!selectedBindVm || busy}
-                >
-                  {!selectedBindVm ? (
-                    <option value="">
-                      {vms.length === 0 ? "暂无可用目标" : "所有可用目标均已绑定"}
-                    </option>
-                  ) : null}
-                  {availableVms.map((vm) => (
-                    <option key={vm.id} value={vm.id}>
-                      {executionTargetTypeLabel(vm)} · {vm.name} · {executionTargetStatusLabel(vm)}
-                    </option>
-                  ))}
-                </Select>
-              </label>
-              <label className="field">
-                <span>{selectedIsSsh ? "远端工作目录" : "Guest 工作目录"}</span>
-                <input
-                  value={bindPath}
-                  required
-                  spellCheck={false}
-                  placeholder={
-                    selectedIsSsh ? "例如 /home/dev/project（POSIX 绝对路径）" : undefined
-                  }
-                  onChange={(event) => setBindPath(event.target.value)}
-                />
-                {selectedIsSsh ? (
-                  <span className="help">
-                    Worker 与文件/命令工具都优先使用此绑定目录；已连接的 SSH
-                    目标绑定时会自动创建并验证目录可写。
-                  </span>
-                ) : null}
-              </label>
-              <label className="toggle compact-toggle">
-                <input
-                  type="checkbox"
-                  checked={bindPrimary}
-                  onChange={(event) => setBindPrimary(event.target.checked)}
-                />
-                <span>设为主虚拟机</span>
-              </label>
-              <button type="submit" className="secondary" disabled={busy || !selectedBindVm}>
-                绑定
-              </button>
+            <form className="binding-form-new stack" onSubmit={(event) => void addBinding(event)}>
+              <div className="form-grid">
+                <label className="field">
+                  <span>添加执行目标</span>
+                  <Select
+                    value={selectedBindVm}
+                    onChange={(event) => selectBindingVm(event.target.value)}
+                    disabled={!selectedBindVm || busy}
+                  >
+                    {!selectedBindVm ? (
+                      <option value="">
+                        {vms.length === 0 ? "暂无可用目标" : "所有可用目标均已绑定"}
+                      </option>
+                    ) : null}
+                    {availableVms.map((vm) => (
+                      <option key={vm.id} value={vm.id}>
+                        {executionTargetTypeLabel(vm)} · {vm.name} ·{" "}
+                        {executionTargetStatusLabel(vm)}
+                      </option>
+                    ))}
+                  </Select>
+                </label>
+                <div className="field">
+                  <span>主目标</span>
+                  <label className="toggle compact-toggle binding-primary-toggle">
+                    <input
+                      type="checkbox"
+                      checked={bindPrimary}
+                      disabled={!selectedBindVm || busy}
+                      onChange={(event) => setBindPrimary(event.target.checked)}
+                    />
+                    <span>设为主执行目标（首个绑定自动为主目标）</span>
+                  </label>
+                </div>
+              </div>
+              {selectedTargetVm ? (
+                <div className="field">
+                  <span>{selectedIsSsh ? "远端工作目录" : "虚拟机工作目录"}</span>
+                  <WorkspacePathField
+                    projectId={detail.project.id}
+                    target={selectedTargetVm}
+                    value={bindPath}
+                    onChange={setBindPath}
+                    defaultPath={bindDefaultPath}
+                    disabled={busy}
+                  />
+                </div>
+              ) : null}
+              <div className="flex wrap workspace-bind-actions">
+                <span className="help">
+                  {selectedIsSsh
+                    ? "已连接的 SSH 目标在绑定/保存时会自动创建目录并验证可写；Worker 进程目录与远程工具根目录均以此为准。"
+                    : "Worker 进程目录（cwd）与执行根目录一致；修改已有绑定目录前需先归档该目标上的旧 Worker。"}
+                </span>
+                <button type="submit" className="primary" disabled={busy || !selectedBindVm}>
+                  绑定执行目标
+                </button>
+              </div>
             </form>
           ) : null}
         </div>

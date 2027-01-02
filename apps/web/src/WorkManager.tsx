@@ -9,10 +9,14 @@ import type {
 } from "@agent-in-box/protocol";
 import { api, subscribeTaskEvents } from "./api";
 import { userFacingError } from "./errorMessage";
-import { ProjectManager, type ProjectTab } from "./ProjectManager";
+import type { ProjectTab } from "./ProjectManager";
 import { RouterPanel } from "./RouterPanel";
 import { TaskBoard } from "./TaskBoard";
 import { LoadingState } from "./ui";
+
+const ProjectManager = lazy(() =>
+  import("./ProjectManager").then((module) => ({ default: module.ProjectManager })),
+);
 
 const WorkerRegistryPanel = lazy(() =>
   import("./WorkerRegistryPanel").then((module) => ({ default: module.WorkerRegistryPanel })),
@@ -358,28 +362,30 @@ export function WorkManager({
           onRetryTaskDetail={retryTaskDetail}
         />
       ) : (
-        <ProjectManager
-          projects={projects}
-          vms={board?.vms ?? []}
-          tasks={board?.tasks ?? []}
-          detail={selectedDetail}
-          selectedProjectId={selectedProjectId}
-          selectedTab={projectTab}
-          loading={loading}
-          updating={streamState !== "live"}
-          error={error}
-          revision={revision}
-          onSelect={selectProjectDetail}
-          onSelectTab={setProjectTab}
-          onChanged={() => load(true)}
-          onRetry={() => void load(true)}
-          onOpenTask={(taskId) => selectTask(taskId)}
-          {...(onOpenVmConsole ? { onOpenVmConsole } : {})}
-          onWorkerFocusApplied={clearWorkerFocus}
-          focusWorkerId={focusedWorkerId}
-          focusConversationId={focusedConversationId}
-          onConversationFocusApplied={clearConversationFocus}
-        />
+        <Suspense fallback={<LoadingState label="正在加载项目…" />}>
+          <ProjectManager
+            projects={projects}
+            vms={board?.vms ?? []}
+            tasks={board?.tasks ?? []}
+            detail={selectedDetail}
+            selectedProjectId={selectedProjectId}
+            selectedTab={projectTab}
+            loading={loading}
+            updating={streamState !== "live"}
+            error={error}
+            revision={revision}
+            onSelect={selectProjectDetail}
+            onSelectTab={setProjectTab}
+            onChanged={() => load(true)}
+            onRetry={() => void load(true)}
+            onOpenTask={(taskId) => selectTask(taskId)}
+            {...(onOpenVmConsole ? { onOpenVmConsole } : {})}
+            onWorkerFocusApplied={clearWorkerFocus}
+            focusWorkerId={focusedWorkerId}
+            focusConversationId={focusedConversationId}
+            onConversationFocusApplied={clearConversationFocus}
+          />
+        </Suspense>
       )}
     </div>
   );

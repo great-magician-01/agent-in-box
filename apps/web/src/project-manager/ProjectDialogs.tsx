@@ -2,14 +2,15 @@ import type { ProjectDetail } from "@agent-in-box/protocol";
 import { executionTargetStatusLabel } from "../format";
 import { vmWorkerStartGate } from "../vm-provisioning-gate";
 import { Select } from "../Select";
+import { LocalDirectoryField } from "./LocalDirectoryField";
 
 export function CreateProjectDialog({
   createDialogRef,
   createError,
   name,
   setName,
-  workspace,
-  setWorkspace,
+  localDirectory,
+  setLocalDirectory,
   description,
   setDescription,
   busy,
@@ -20,8 +21,8 @@ export function CreateProjectDialog({
   createError: string | null;
   name: string;
   setName(value: string): void;
-  workspace: string;
-  setWorkspace(value: string): void;
+  localDirectory: string;
+  setLocalDirectory(value: string): void;
   description: string;
   setDescription(value: string): void;
   busy: boolean;
@@ -46,7 +47,7 @@ export function CreateProjectDialog({
       >
         <div className="dlg-head">
           <h2 id="create-project-title">新建项目</h2>
-          <p>一个项目隔离一套会话、文件与虚拟机工作目录。</p>
+          <p>一个项目隔离一套会话、文件和执行目标工作目录。</p>
         </div>
         <div className="dlg-body">
           {createError ? (
@@ -64,15 +65,18 @@ export function CreateProjectDialog({
               onChange={(event) => setName(event.target.value)}
             />
           </label>
-          <label className="field">
-            <span>默认 Guest 工作目录</span>
-            <input
-              value={workspace}
-              required
-              spellCheck={false}
-              onChange={(event) => setWorkspace(event.target.value)}
-            />
-          </label>
+          <div className="notice info info-note">
+            <strong>执行目录会自动按项目隔离</strong>
+            <p className="muted small">
+              无需填写虚拟机里的路径。绑定虚拟机或 SSH
+              主机时，系统会在其工作区内自动创建该项目专属目录；你也可以在「设置」里浏览并选择已有文件夹。
+            </p>
+          </div>
+          <LocalDirectoryField
+            value={localDirectory}
+            onChange={setLocalDirectory}
+            disabled={busy}
+          />
           <label className="field">
             <span>项目说明（可选）</span>
             <textarea
@@ -101,8 +105,8 @@ export function EditProjectDialog({
   editError,
   editName,
   setEditName,
-  editWorkspace,
-  setEditWorkspace,
+  editLocalDirectory,
+  setEditLocalDirectory,
   editDescription,
   setEditDescription,
   editMcpEnabled,
@@ -115,8 +119,8 @@ export function EditProjectDialog({
   editError: string | null;
   editName: string;
   setEditName(value: string): void;
-  editWorkspace: string;
-  setEditWorkspace(value: string): void;
+  editLocalDirectory: string;
+  setEditLocalDirectory(value: string): void;
   editDescription: string;
   setEditDescription(value: string): void;
   editMcpEnabled: boolean;
@@ -143,7 +147,7 @@ export function EditProjectDialog({
       >
         <div className="dlg-head">
           <h2 id="edit-project-title">编辑项目</h2>
-          <p>修改名称、说明、默认工作目录与 Agent 扩展。</p>
+          <p>修改名称、说明、本机资料/交付目录与 Agent 扩展。</p>
         </div>
         <div className="dlg-body">
           {editError ? (
@@ -151,25 +155,20 @@ export function EditProjectDialog({
               {editError}
             </div>
           ) : null}
-          <div className="form-grid">
-            <label className="field">
-              <span>项目名称</span>
-              <input
-                value={editName}
-                required
-                onChange={(event) => setEditName(event.target.value)}
-              />
-            </label>
-            <label className="field">
-              <span>默认 Guest 工作目录</span>
-              <input
-                value={editWorkspace}
-                required
-                spellCheck={false}
-                onChange={(event) => setEditWorkspace(event.target.value)}
-              />
-            </label>
-          </div>
+          <label className="field">
+            <span>项目名称</span>
+            <input
+              value={editName}
+              required
+              onChange={(event) => setEditName(event.target.value)}
+            />
+          </label>
+          <LocalDirectoryField
+            value={editLocalDirectory}
+            onChange={setEditLocalDirectory}
+            disabled={busy}
+            label="本机资料与交付目录"
+          />
           <label className="field">
             <span>项目说明</span>
             <textarea
@@ -197,7 +196,7 @@ export function EditProjectDialog({
           <button type="button" className="secondary" onClick={closeEditDialog}>
             取消
           </button>
-          <button type="submit" className="secondary" disabled={busy}>
+          <button type="submit" className="primary" disabled={busy}>
             {busy ? "正在保存…" : "保存项目"}
           </button>
         </div>

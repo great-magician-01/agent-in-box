@@ -76,7 +76,16 @@ export interface VmInstanceRecord {
 }
 
 export interface ProjectWorkspaceConfig {
-  defaultGuestWorkspacePath: string;
+  /**
+   * Legacy project-level Guest default. New projects omit it and derive an
+   * isolated directory per bound target instead; old rows keep their value.
+   */
+  defaultGuestWorkspacePath?: string;
+  /**
+   * Host-local folder chosen by the user for reference materials and delivered
+   * files. Never mounted into or shared automatically with a VM/target.
+   */
+  localDirectoryPath?: string | null;
 }
 
 export interface ProjectAgentConfig {

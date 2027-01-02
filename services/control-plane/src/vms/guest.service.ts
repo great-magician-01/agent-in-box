@@ -112,11 +112,12 @@ export class GuestService {
       sha256: string;
       sizeBytes: number;
       maxBytes?: number;
+      projectId?: string;
     },
   ): Promise<{ path: string; sizeBytes: number; sha256: string }> {
     if ((await this.vms.getRecord(id)).targetKind === "ssh") {
       if (!this.sshFiles) throw new PersistenceError("unavailable", "SSH 文件传输服务未配置");
-      const ctx = await this.sshFiles.contextForFileTransfer(id);
+      const ctx = await this.sshFiles.contextForFileTransfer(id, input.projectId);
       return this.sshFiles.uploadLocalFile(id, {
         sourcePath: input.sourcePath,
         guestPath: input.guestPath,
@@ -140,11 +141,12 @@ export class GuestService {
       sha256: string;
       sizeBytes: number;
       maxBytes: number;
+      projectId?: string;
     },
   ): Promise<{ sizeBytes: number; sha256: string }> {
     if ((await this.vms.getRecord(id)).targetKind === "ssh") {
       if (!this.sshFiles) throw new PersistenceError("unavailable", "SSH 文件传输服务未配置");
-      const ctx = await this.sshFiles.contextForFileTransfer(id);
+      const ctx = await this.sshFiles.contextForFileTransfer(id, input.projectId);
       return this.sshFiles.downloadRemoteFile(id, {
         guestPath: input.guestPath,
         destination: input.destination,

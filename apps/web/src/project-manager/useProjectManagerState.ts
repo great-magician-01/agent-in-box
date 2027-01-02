@@ -5,7 +5,7 @@ import { api } from "../api";
 import type { ToastApi } from "../ui";
 import { useModalFocus } from "../useModalFocus";
 import { errorMessage as formatErrorMessage } from "../errorMessage";
-import { DEFAULT_LINUX_WORKSPACE, type ProjectTab } from "./projectManagerModel";
+import type { ProjectTab } from "./projectManagerModel";
 
 interface UseProjectManagerStateInput {
   detail: ProjectDetail | null;
@@ -32,10 +32,10 @@ export function useProjectManagerState({
   const [confirmError, setConfirmError] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const [workspace, setWorkspace] = useState(DEFAULT_LINUX_WORKSPACE);
+  const [localDirectory, setLocalDirectory] = useState("");
   const [editName, setEditName] = useState("");
   const [editDescription, setEditDescription] = useState("");
-  const [editWorkspace, setEditWorkspace] = useState("");
+  const [editLocalDirectory, setEditLocalDirectory] = useState("");
   const [editMcpEnabled, setEditMcpEnabled] = useState(false);
   const [projectConfirm, setProjectConfirm] = useState<"archive" | "delete" | null>(null);
   const loadedProjectId = useRef<string | null>(null);
@@ -53,7 +53,7 @@ export function useProjectManagerState({
     loadedProjectId.current = detail.project.id;
     setEditName(detail.project.name);
     setEditDescription(detail.project.description);
-    setEditWorkspace(detail.project.workspaceConfig.defaultGuestWorkspacePath);
+    setEditLocalDirectory(detail.project.workspaceConfig.localDirectoryPath ?? "");
     setEditMcpEnabled(detail.project.agentConfig.mcpEnabled);
   }, [detail]);
 
@@ -82,19 +82,20 @@ export function useProjectManagerState({
 
   async function createProject(event: React.FormEvent): Promise<void> {
     event.preventDefault();
+    const local = localDirectory.trim();
     const created = await run(
       () =>
         api.createProject({
           name,
           description,
-          workspaceConfig: { defaultGuestWorkspacePath: workspace },
+          ...(local ? { workspaceConfig: { localDirectoryPath: local } } : {}),
         }),
       setCreateError,
     );
     if (created) {
       setName("");
       setDescription("");
-      setWorkspace(DEFAULT_LINUX_WORKSPACE);
+      setLocalDirectory("");
       setCreateOpen(false);
       setCreateError(null);
       onSelectTab("overview");
@@ -111,7 +112,7 @@ export function useProjectManagerState({
         api.updateProject(detail.project.id, {
           name: editName,
           description: editDescription,
-          workspaceConfig: { defaultGuestWorkspacePath: editWorkspace },
+          workspaceConfig: { localDirectoryPath: editLocalDirectory.trim() || null },
           agentConfig: { mcpEnabled: editMcpEnabled },
         }),
       setEditError,
@@ -168,7 +169,7 @@ export function useProjectManagerState({
     if (!detail) return;
     setEditName(detail.project.name);
     setEditDescription(detail.project.description);
-    setEditWorkspace(detail.project.workspaceConfig.defaultGuestWorkspacePath);
+    setEditLocalDirectory(detail.project.workspaceConfig.localDirectoryPath ?? "");
     setEditMcpEnabled(detail.project.agentConfig.mcpEnabled);
     setEditError(null);
     setEditOpen(true);
@@ -193,14 +194,14 @@ export function useProjectManagerState({
     setName,
     description,
     setDescription,
-    workspace,
-    setWorkspace,
+    localDirectory,
+    setLocalDirectory,
     editName,
     setEditName,
     editDescription,
     setEditDescription,
-    editWorkspace,
-    setEditWorkspace,
+    editLocalDirectory,
+    setEditLocalDirectory,
     editMcpEnabled,
     setEditMcpEnabled,
     projectConfirm,

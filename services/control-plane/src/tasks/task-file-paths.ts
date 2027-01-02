@@ -63,3 +63,21 @@ export function joinGuestPath(parent: string, child: string, osFamily: string): 
   }
   return result;
 }
+
+/** Ensures worst-case task input paths (uuid + longest position + max extension) fit the 240 cap. */
+export function assertWorkspaceTaskPathBudget(workspace: string, osFamily: string): void {
+  try {
+    guestAttachmentPath(
+      workspace,
+      osFamily,
+      "00000000-0000-0000-0000-000000000000",
+      8,
+      "file.abcdefghijklmnop",
+    );
+  } catch {
+    throw new PersistenceError(
+      "validation_failed",
+      `工作目录过长（${workspace.length} 字符）：为任务输入/产物子目录预留后需控制在 240 字符以内，请选择更短的目录`,
+    );
+  }
+}

@@ -127,6 +127,12 @@ export interface WorkerSshBridge {
   ): Promise<{ code: number; stdout: string; stderr: string }>;
   /** Optional read-only resource snapshot; absent in lightweight test bridges. */
   targetResources?(targetId: string): Promise<WorkerSshTargetResources | null>;
+  /** Creates/checks a project binding workspace over SSH before Worker spawn. */
+  ensureWorkspaceReady?(
+    targetId: string,
+    workspacePath?: string | null,
+    options?: { create?: boolean; ensureConnected?: boolean },
+  ): Promise<{ path: string; created: boolean; writable: boolean; noexec: boolean }>;
 }
 
 export interface WorkerGuestConnection {
@@ -165,6 +171,12 @@ export interface WorkerGuestConnection {
   journal(sessionId: string, after?: number, limit?: number): Promise<SessionJournalPage>;
   /** Optional Worker RPC /v1/metrics snapshot (absent on lightweight test fakes). */
   metrics?(): Promise<WorkerRpcMetrics>;
+  /** Optional workspace_fs directory preparation (present on new runtimes and real client). */
+  prepareWorkspace?(input: { path: string; create?: boolean }): Promise<{
+    path: string;
+    writable: boolean;
+    created: boolean;
+  }>;
 }
 
 export interface WorkerRuntimeOptions {

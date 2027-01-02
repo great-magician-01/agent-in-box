@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, type ReactNode } from "react";
+import { useCallback, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { useModalFocus } from "../useModalFocus";
 
 interface ConfirmDialogProps {
@@ -38,18 +39,18 @@ export function ConfirmDialog({
   onCancel,
   children,
 }: ConfirmDialogProps): React.JSX.Element | null {
-  const busyRef = useRef(busy);
-  useEffect(() => {
-    busyRef.current = busy;
-  }, [busy]);
   // Escape and the backdrop share the cancel path, so one guard covers both.
+  // Read `busy` from render (not a passive-effect ref) so Cancel becomes effective
+  // in the exact commit that enables the button, never one effect flush later.
   const requestCancel = useCallback((): void => {
-    if (!busyRef.current) onCancel();
-  }, [onCancel]);
+    if (!busy) onCancel();
+  }, [busy, onCancel]);
   const panelRef = useModalFocus<HTMLDivElement>(open, requestCancel);
   if (!open) return null;
 
-  return (
+  // Render at document.body so ancestor overflow / mask-image / transform on
+  // scroll containers cannot clip the fixed backdrop or leak clicks through.
+  return createPortal(
     <div
       className="dlg-backdrop"
       onMouseDown={(event) => {
@@ -100,6 +101,7 @@ export function ConfirmDialog({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

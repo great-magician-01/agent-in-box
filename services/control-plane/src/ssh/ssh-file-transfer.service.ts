@@ -138,7 +138,7 @@ export class SshFileTransferService {
   }
 
   /** Roots for GuestService-level task attachment/artifact exchange on this target. */
-  async contextForFileTransfer(targetId: string): Promise<SshPathContext> {
+  async contextForFileTransfer(targetId: string, projectId?: string): Promise<SshPathContext> {
     const cfg = await this.db
       .selectFrom("ssh_target_configs")
       .select(["default_workspace_path", "additional_allowed_roots_json"])
@@ -147,17 +147,21 @@ export class SshFileTransferService {
     if (!cfg) throw new PersistenceError("validation_failed", `不是 SSH 执行目标：${targetId}`);
     const bindings = await this.db
       .selectFrom("project_vm_bindings")
-      .select("guest_workspace_path")
+      .select(["project_id", "guest_workspace_path"])
       .where("vm_id", "=", targetId)
       .execute();
+    const projectBinding = projectId
+      ? (bindings.find((b) => b.project_id === projectId)?.guest_workspace_path ?? null)
+      : null;
     const roots = [
+      ...(projectBinding ? [projectBinding] : []),
       ...(cfg.default_workspace_path ? [cfg.default_workspace_path] : []),
       ...bindings.map((b) => b.guest_workspace_path),
       "/tmp",
       ...this.parseAllowedRootsList(cfg.additional_allowed_roots_json),
     ].filter((p): p is string => isSafePosixPath(p));
     const unique = Array.from(new Set(roots));
-    const workspaceRoot = unique.find((r) => r !== "/tmp") ?? "/tmp";
+    const workspaceRoot = projectBinding ?? unique.find((r) => r !== "/tmp") ?? "/tmp";
     return { workspaceRoot, allowedRoots: unique.length > 0 ? unique : ["/tmp"] };
   }
 

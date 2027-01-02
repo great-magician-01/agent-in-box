@@ -254,32 +254,38 @@ afterEach(() => {
 });
 
 describe("project Worker list sharing", () => {
-  it("fetches the Worker list once per refresh and shares it with WorkerPanel", async () => {
-    const view = renderProjectPage();
-    await screen.findByRole("tab", { name: /概览/ });
-    // Overview tab does not mount WorkerPanel and needs no Worker roster request.
-    expect(state.workersCalls).toBe(0);
+  it(
+    "fetches the Worker list once per refresh and shares it with WorkerPanel",
+    // Renders the project page, its session rows and WorkerPanel; under the
+    // full suite's parallel workers it needs more than the default 5 s.
+    { timeout: 15_000 },
+    async () => {
+      const view = renderProjectPage();
+      await screen.findByRole("tab", { name: /概览/ });
+      // Overview tab does not mount WorkerPanel and needs no Worker roster request.
+      expect(state.workersCalls).toBe(0);
 
-    fireEvent.click(screen.getByRole("tab", { name: /会话/ }));
-    // Both the session rows ("打开对话") and WorkerPanel consume the one list.
-    const openButtons = await screen.findAllByRole("button", { name: "打开对话" });
-    expect(openButtons).toHaveLength(2);
-    await waitFor(() => expect(state.workersCalls).toBe(1));
-    await waitFor(() => expect(state.workerIdsRequested).toContain("w-other"));
+      fireEvent.click(screen.getByRole("tab", { name: /会话/ }));
+      // Both the session rows ("打开对话") and WorkerPanel consume the one list.
+      const openButtons = await screen.findAllByRole("button", { name: "打开对话" });
+      expect(openButtons).toHaveLength(2);
+      await waitFor(() => expect(state.workersCalls).toBe(1));
+      await waitFor(() => expect(state.workerIdsRequested).toContain("w-other"));
 
-    // A project change invalidates revision: exactly one more roster request.
-    state.projectUpdatedAt = "2026-01-03T00:00:00.000Z";
-    await act(async () => {
-      for (const listener of [...state.listeners]) listener();
-    });
-    await waitFor(() => expect(state.workersCalls).toBe(2));
-    // Give any accidental secondary effect a chance to fire before asserting.
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 30));
-    });
-    expect(state.workersCalls).toBe(2);
-    view.unmount();
-  });
+      // A project change invalidates revision: exactly one more roster request.
+      state.projectUpdatedAt = "2026-01-03T00:00:00.000Z";
+      await act(async () => {
+        for (const listener of [...state.listeners]) listener();
+      });
+      await waitFor(() => expect(state.workersCalls).toBe(2));
+      // Give any accidental secondary effect a chance to fire before asserting.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      });
+      expect(state.workersCalls).toBe(2);
+      view.unmount();
+    },
+  );
 });
 
 describe("TaskBoard 打开项目会话", () => {

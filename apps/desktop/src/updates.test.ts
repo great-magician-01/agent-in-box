@@ -601,6 +601,75 @@ describe("UpdateManager", () => {
     expect(prechecked.error).toContain("过大");
   });
 
+  it("explains network failures instead of surfacing bare fetch errors", async () => {
+    const directory = temporaryDirectory();
+    const cases = [
+      [
+        new TypeError("fetch failed", { cause: { code: "ENOTFOUND" } }),
+        /无法解析更新源域名.*ENOTFOUND/,
+      ],
+      [
+        new TypeError("fetch failed", { cause: { code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE" } }),
+        /证书校验失败.*UNABLE_TO_VERIFY_LEAF_SIGNATURE/,
+      ],
+      [new DOMException("The operation was aborted due to timeout", "TimeoutError"), /连接超时/],
+      [new Error("net::ERR_PROXY_CONNECTION_FAILED"), /代理连接失败.*ERR_PROXY_CONNECTION_FAILED/],
+      [
+        new TypeError("fetch failed", { cause: { code: "ECONNRESET" } }),
+        /无法连接更新源.*ECONNRESET/,
+      ],
+    ] as const;
+    for (const [error, expected] of cases) {
+      const manager = new UpdateManager({
+        currentVersion: "0.1.0",
+        platform: "linux",
+        arch: "x64",
+        directory,
+        publicKey: testPublicKey,
+        feedUrl: () => "https://updates.example.test/latest.json",
+        fetchImpl: async () => {
+          throw error;
+        },
+      });
+      const status = await manager.check();
+      expect(status.state).toBe("error");
+      expect(status.error).toMatch(expected);
+    }
+
+    const downloadManager = new UpdateManager({
+      currentVersion: "0.1.0",
+      platform: "linux",
+      arch: "x64",
+      directory,
+      publicKey: testPublicKey,
+      feedUrl: () => "https://updates.example.test/latest.json",
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith("/latest.json")) {
+          return new Response(
+            signedManifest({
+              version: "0.2.0",
+              files: [
+                {
+                  platform: "linux",
+                  arch: "x64",
+                  url: "https://updates.example.test/agent.bin",
+                  sha256: "a".repeat(64),
+                },
+              ],
+            }),
+          );
+        }
+        throw new TypeError("fetch failed", { cause: { code: "ECONNRESET" } });
+      },
+    });
+    expect((await downloadManager.check()).state).toBe("available");
+    const downloaded = await downloadManager.download();
+    expect(downloaded.state).toBe("error");
+    expect(downloaded.error).toMatch(/无法连接更新源.*ECONNRESET/);
+  });
+
   it("rejects unsigned manifests and refuses updates without a public key", async () => {
     const directory = temporaryDirectory();
     const unsigned = new UpdateManager({

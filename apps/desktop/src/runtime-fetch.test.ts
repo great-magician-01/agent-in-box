@@ -6,14 +6,17 @@ import { fetchRuntimeAsset } from "./runtime-fetch";
 
 vi.mock("electron", () => ({ net: { request: vi.fn() } }));
 
-function start() {
+function start(init: RequestInit = {}) {
   const request = Object.assign(new EventEmitter(), {
     end: vi.fn(),
     abort: vi.fn(() => request.emit("abort")),
   });
   vi.mocked(net.request).mockReturnValueOnce(request as unknown as Electron.ClientRequest);
   const controller = new AbortController();
-  const response = fetchRuntimeAsset("https://example.org", controller);
+  const response = fetchRuntimeAsset("https://example.org", {
+    ...init,
+    signal: controller.signal,
+  });
   return { request, controller, response };
 }
 
@@ -27,12 +30,20 @@ describe("runtime network adapter", () => {
     expect((await response).headers.get("location")).toBe("https://example.org/next");
     expect(request.abort).toHaveBeenCalled();
   });
-  it("streams binary data", async () => {
-    const { request, response } = start();
-    const body = Object.assign(new PassThrough(), { statusCode: 200 });
+  it("streams binary data and forwards request and response headers", async () => {
+    const { request, response } = start({ headers: { accept: "application/json" } });
+    expect(net.request).toHaveBeenCalledWith(
+      expect.objectContaining({ headers: { accept: "application/json" } }),
+    );
+    const body = Object.assign(new PassThrough(), {
+      statusCode: 200,
+      headers: { "content-length": "2" },
+    });
     request.emit("response", body);
     body.end(Buffer.from([255, 0]));
-    expect(new Uint8Array(await (await response).arrayBuffer())).toEqual(new Uint8Array([255, 0]));
+    const resolved = await response;
+    expect(resolved.headers.get("content-length")).toBe("2");
+    expect(new Uint8Array(await resolved.arrayBuffer())).toEqual(new Uint8Array([255, 0]));
   });
   it("interrupts a stalled body after headers", async () => {
     const { controller, request, response } = start();

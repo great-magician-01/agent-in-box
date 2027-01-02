@@ -306,6 +306,47 @@ export function parseUpdateManifest(
   };
 }
 
+function updateErrorCode(error: unknown): string | undefined {
+  const cause = error instanceof Error ? (error.cause ?? error) : error;
+  return (
+    String((cause as NodeJS.ErrnoException)?.code ?? "").match(/^[A-Z][A-Z_0-9]{1,63}$/)?.[0] ??
+    String(cause).match(/net::(ERR_[A-Z0-9_]+)/)?.[1]
+  );
+}
+
+/**
+ * Node's fetch flattens every network failure into "TypeError: fetch failed"
+ * with the real reason only on `cause`, which tells the user nothing in the
+ * tray menu or settings. Chromium net errors are equally terse. Map both to an
+ * actionable message and keep the error code for diagnostics; errors that
+ * already carry our own Chinese explanation pass through unchanged.
+ */
+function describeUpdateError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/[\u3400-\u9fff]/.test(message)) return message;
+  const code = updateErrorCode(error);
+  const reason = code ?? (error instanceof Error ? error.name : "UnknownError");
+  let detail = "请检查网络连接、代理或加速器设置后重试";
+  if (/CERT|TLS|SSL|UNABLE_TO_VERIFY/.test(reason)) {
+    detail = "HTTPS 证书校验失败，请检查系统证书或代理、加速器设置";
+  } else if (/TIMEOUT|TIMED_?OUT|TimeoutError/i.test(reason)) {
+    detail = "连接超时，请检查网络后重试";
+  } else if (/ENOTFOUND|EAI_AGAIN|ERR_NAME_NOT_RESOLVED|ERR_NAME_RESOLUTION_FAILED/.test(reason)) {
+    detail = "无法解析更新源域名，请检查网络或代理设置";
+  } else if (/ERR_PROXY_|ERR_TUNNEL_/.test(reason)) {
+    detail = "代理连接失败，请检查系统代理设置";
+  } else if (
+    /ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|ERR_CONNECTION_|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED/.test(
+      reason,
+    )
+  ) {
+    detail = "无法连接更新源，请检查网络连接、代理或加速器设置";
+  } else if (error instanceof SyntaxError) {
+    detail = "更新 Manifest 不是有效的 JSON";
+  }
+  return `${detail}${code ? `（${code}）` : ""}`;
+}
+
 export class UpdateManager {
   private readonly options: UpdateManagerOptions;
   private readonly fetchImpl: typeof fetch;
@@ -426,7 +467,7 @@ export class UpdateManager {
     } catch (error) {
       this.state = "error";
       this.available = null;
-      this.error = error instanceof Error ? error.message : String(error);
+      this.error = describeUpdateError(error);
     } finally {
       this.busy = false;
     }
@@ -556,7 +597,7 @@ export class UpdateManager {
     } catch (error) {
       await fs.promises.rm(temporary, { force: true }).catch(() => undefined);
       this.state = "error";
-      this.error = error instanceof Error ? error.message : String(error);
+      this.error = describeUpdateError(error);
       this.ready = null;
       this.progress = null;
     } finally {

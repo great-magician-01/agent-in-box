@@ -3,6 +3,7 @@ import type { TaskDetail } from "@agent-in-box/protocol";
 import { api } from "../api";
 import { formatBytes } from "../format";
 import { EmptyState } from "../ui";
+import { DeliverableSaveControl } from "../project-manager/DeliverableSaveControl";
 import type { RunAction } from "./taskBoardModel";
 
 export function ArtifactsTab({
@@ -68,6 +69,10 @@ export function ArtifactsTab({
                   >
                     下载
                   </a>
+                  <DeliverableSaveControl
+                    projectId={detail.task.projectId}
+                    items={[{ taskId: detail.task.id, artifactId: artifact.id }]}
+                  />
                   <button
                     type="button"
                     className="secondary sm"

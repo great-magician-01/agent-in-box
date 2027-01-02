@@ -1,16 +1,32 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer, type Server as HttpServer } from "node:http";
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   PI_ENGINE_VERSION,
   PI_SESSION_FORMAT_VERSION,
   PiWorkerEngine,
+  WORKER_RPC_PROTOCOL_VERSION,
+  WORKSPACE_FS_FEATURE,
   WorkerRpcClient,
   WorkerRpcError,
   WorkerRpcServer,
+  createWorkspaceDirectory,
+  listWorkspaceDirectories,
+  prepareWorkspaceDirectory,
   type WorkerEngineEvent,
+  type WorkerRpcServerOptions,
   type WorkerSessionHandle,
   type WorkerSessionSpec,
 } from "./index";
@@ -177,7 +193,7 @@ describe("Worker RPC", () => {
   it("advertises workspace_broker feature and accepts remote_workspace specs", async () => {
     await expect(client.handshake()).resolves.toMatchObject({
       compatible: true,
-      features: ["workspace_broker", "model_proxy", "journal", "local_sink"],
+      features: ["workspace_broker", "model_proxy", "journal", "local_sink", "workspace_fs"],
     });
     const raw = await fetch(
       `${baseUrl}/v1/version?protocolVersion=${encodeURIComponent("0.2.0")}`,
@@ -185,7 +201,7 @@ describe("Worker RPC", () => {
     );
     expect(raw.status).toBe(200);
     await expect(raw.json()).resolves.toMatchObject({
-      features: ["workspace_broker", "model_proxy", "journal", "local_sink"],
+      features: ["workspace_broker", "model_proxy", "journal", "local_sink", "workspace_fs"],
     });
 
     for (const brokerBaseUrl of [
@@ -531,6 +547,687 @@ class GenerationEngine {
     };
   }
 }
+
+describe("Worker RPC workspace_fs", () => {
+  const token = "rpc-token-workspace-fs";
+  const routes = {
+    list: "/v1/workspace/directories/list",
+    mkdir: "/v1/workspace/directories/mkdir",
+    prepare: "/v1/workspace/prepare",
+  };
+
+  let root: string;
+  let selectionRoot: string;
+  let outsideRoot: string;
+  let tokenFile: string;
+  let servers: WorkerRpcServer[];
+  let httpServers: HttpServer[];
+  let client: WorkerRpcClient;
+  let baseUrl: string;
+
+  const linkDirectory = async (target: string, linkPath: string): Promise<void> => {
+    await symlink(target, linkPath, process.platform === "win32" ? "junction" : "dir");
+  };
+
+  const exists = async (target: string): Promise<boolean> =>
+    access(target).then(
+      () => true,
+      () => false,
+    );
+
+  const launchServer = async (
+    overrides: Partial<WorkerRpcServerOptions> = {},
+  ): Promise<{ client: WorkerRpcClient; baseUrl: string }> => {
+    const instance = new WorkerRpcServer({
+      engine: new GenerationEngine(),
+      tokenFile,
+      host: "127.0.0.1",
+      port: 0,
+      ...overrides,
+    });
+    servers.push(instance);
+    const listening = await instance.start();
+    const url = `http://127.0.0.1:${listening.port}`;
+    return { client: new WorkerRpcClient({ baseUrl: url, tokenFile }), baseUrl: url };
+  };
+
+  const rawPost = async (
+    url: string,
+    route: string,
+    body: unknown,
+    authorization: string | null = `Bearer ${token}`,
+  ): Promise<Response> =>
+    fetch(`${url}${route}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(authorization !== null ? { authorization } : {}),
+      },
+      body: typeof body === "string" ? body : JSON.stringify(body),
+    });
+
+  beforeEach(async () => {
+    root = await mkdtemp(path.join(tmpdir(), "aib-worker-rpc-wsfs-"));
+    selectionRoot = path.join(root, "selection");
+    outsideRoot = path.join(root, "outside");
+    await mkdir(selectionRoot);
+    await mkdir(outsideRoot);
+    tokenFile = path.join(root, "worker.token");
+    await writeFile(tokenFile, token, { mode: 0o600 });
+    servers = [];
+    httpServers = [];
+    ({ client, baseUrl } = await launchServer({ workspaceSelectionRoot: selectionRoot }));
+  });
+
+  afterEach(async () => {
+    for (const instance of servers.splice(0).reverse()) await instance.close();
+    for (const httpServer of httpServers.splice(0)) {
+      await new Promise<void>((resolve) => {
+        httpServer.close(() => resolve());
+        httpServer.closeAllConnections();
+      });
+    }
+    vi.unstubAllEnvs();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("round-trips list, mkdir, and prepare with matching request and response fields", async () => {
+    await mkdir(path.join(selectionRoot, "alpha-dir"));
+    await mkdir(path.join(selectionRoot, ".hidden-dir"));
+    await writeFile(path.join(selectionRoot, "file.txt"), "not a directory");
+    const selectionReal = await realpath(selectionRoot);
+
+    const handshake = await client.handshake();
+    expect(handshake.features).toContain(WORKSPACE_FS_FEATURE);
+    expect(WORKSPACE_FS_FEATURE).toBe("workspace_fs");
+
+    const listed = await client.listWorkspaceDirectories({ path: selectionRoot });
+    expect(listed).toEqual(
+      await listWorkspaceDirectories({ path: selectionRoot }, { selectionRoot }),
+    );
+    expect(Object.keys(listed).sort()).toEqual([
+      "entries",
+      "homePath",
+      "parent",
+      "path",
+      "selectionRoot",
+      "truncated",
+      "writable",
+    ]);
+    expect(listed.path).toBe(selectionReal);
+    expect(listed.selectionRoot).toBe(selectionReal);
+    expect(listed.entries).toEqual([
+      { name: "alpha-dir", path: path.join(selectionReal, "alpha-dir") },
+    ]);
+
+    const listedHidden = await client.listWorkspaceDirectories({
+      path: selectionRoot,
+      includeHidden: true,
+    });
+    expect(listedHidden).toEqual(
+      await listWorkspaceDirectories(
+        { path: selectionRoot, includeHidden: true },
+        { selectionRoot },
+      ),
+    );
+    expect(listedHidden.entries.map((entry) => entry.name)).toHaveLength(2);
+
+    const defaultListed = await client.listWorkspaceDirectories();
+    expect(defaultListed).toEqual(await listWorkspaceDirectories({}, { selectionRoot }));
+    expect(defaultListed.path).toBe(selectionReal);
+
+    const mkdirInput = { parentPath: selectionRoot, name: "created-by-client" };
+    const created = await client.createWorkspaceDirectory(mkdirInput);
+    expect(Object.keys(created).sort()).toEqual(["created", "path", "writable"]);
+    expect(created).toEqual({
+      path: await realpath(path.join(selectionRoot, mkdirInput.name)),
+      created: true,
+      writable: true,
+    });
+    expect(await client.createWorkspaceDirectory(mkdirInput)).toEqual(
+      await createWorkspaceDirectory(mkdirInput, { selectionRoot }),
+    );
+
+    const preparePath = path.join(selectionRoot, "prep-a", "prep-b");
+    const prepared = await client.prepareWorkspace({ path: preparePath, create: true });
+    expect(Object.keys(prepared).sort()).toEqual(["created", "path", "writable"]);
+    expect(prepared).toEqual({
+      path: await realpath(preparePath),
+      writable: true,
+      created: true,
+    });
+    expect(await client.prepareWorkspace({ path: preparePath, create: false })).toEqual(
+      await prepareWorkspaceDirectory({ path: preparePath, create: false }),
+    );
+
+    const defaultCreatePath = path.join(selectionRoot, "prep-default-create");
+    const defaultCreated = await client.prepareWorkspace({ path: defaultCreatePath });
+    expect(defaultCreated).toEqual({
+      path: await realpath(defaultCreatePath),
+      writable: true,
+      created: true,
+    });
+  });
+
+  it("uses server workspaceSelectionRoot option and ignores selectionRoot injected in request bodies", async () => {
+    await mkdir(path.join(outsideRoot, "outside-child"));
+    const selectionReal = await realpath(selectionRoot);
+
+    const rawList = await rawPost(baseUrl, routes.list, {
+      path: outsideRoot,
+      selectionRoot: null,
+    });
+    expect(rawList.status).toBe(200);
+    const rawListBody = (await rawList.json()) as Record<string, unknown>;
+    expect(rawListBody.selectionRoot).toBe(selectionReal);
+    expect(rawListBody.path).toBe(await realpath(outsideRoot));
+
+    await expect(
+      client.createWorkspaceDirectory({
+        parentPath: outsideRoot,
+        name: "blocked-despite-body-root",
+        selectionRoot: null,
+      } as unknown as { parentPath: string; name: string }),
+    ).rejects.toMatchObject({ status: 400, code: "workspace_outside_root", retryable: false });
+    expect(await exists(path.join(outsideRoot, "blocked-despite-body-root"))).toBe(false);
+
+    // Explicit null on the server disables containment for mkdir and reports null selectionRoot.
+    const nullRootServer = await launchServer({ workspaceSelectionRoot: null });
+    await expect(
+      nullRootServer.client.listWorkspaceDirectories({ path: outsideRoot }),
+    ).resolves.toMatchObject({ path: await realpath(outsideRoot), selectionRoot: null });
+    await expect(
+      nullRootServer.client.createWorkspaceDirectory({
+        parentPath: outsideRoot,
+        name: "allowed-with-null-root",
+      }),
+    ).resolves.toMatchObject({ created: true, writable: true });
+
+    // Omitted server option falls back to AGENT_IN_BOX_WORKSPACE_FS_ROOT when set.
+    vi.stubEnv("AGENT_IN_BOX_WORKSPACE_FS_ROOT", selectionRoot);
+    const envDefaultServer = await launchServer();
+    await expect(envDefaultServer.client.listWorkspaceDirectories()).resolves.toMatchObject({
+      path: selectionReal,
+      selectionRoot: selectionReal,
+    });
+  });
+
+  it("canonicalizes symlinked roots and link paths consistently across RPC", async () => {
+    const realSelection = path.join(root, "real-selection");
+    await mkdir(path.join(realSelection, "inner"), { recursive: true });
+    await mkdir(path.join(outsideRoot, "outside-subdir"));
+    const linkSelection = path.join(root, "linked-selection");
+    await linkDirectory(realSelection, linkSelection);
+    const linkOutside = path.join(realSelection, "link-outside");
+    await linkDirectory(outsideRoot, linkOutside);
+
+    const linkedServer = await launchServer({ workspaceSelectionRoot: linkSelection });
+    const realSelectionReal = await realpath(realSelection);
+    const outsideReal = await realpath(outsideRoot);
+
+    const created = await linkedServer.client.createWorkspaceDirectory({
+      parentPath: linkSelection,
+      name: "child-via-link",
+    });
+    expect(created.path).toBe(path.join(realSelectionReal, "child-via-link"));
+    expect(created.created).toBe(true);
+
+    const listed = await linkedServer.client.listWorkspaceDirectories({
+      path: path.join(linkSelection, "child-via-link"),
+    });
+    expect(listed.path).toBe(path.join(realSelectionReal, "child-via-link"));
+    expect(listed.parent).toBe(realSelectionReal);
+    expect(listed.selectionRoot).toBe(realSelectionReal);
+
+    // Listing resolves links and reports canonical target; selectionRoot stays canonical.
+    const browsedOutside = await linkedServer.client.listWorkspaceDirectories({
+      path: linkOutside,
+    });
+    expect(browsedOutside.path).toBe(outsideReal);
+    expect(browsedOutside.selectionRoot).toBe(realSelectionReal);
+    expect(browsedOutside.entries).toEqual([
+      { name: "outside-subdir", path: path.join(outsideReal, "outside-subdir") },
+    ]);
+
+    // Creating through a link escaping selectionRoot is refused on the resolved parent.
+    await expect(
+      linkedServer.client.createWorkspaceDirectory({ parentPath: linkOutside, name: "escape" }),
+    ).rejects.toMatchObject({ status: 400, code: "workspace_outside_root" });
+    expect(await exists(path.join(outsideRoot, "escape"))).toBe(false);
+  });
+
+  it("preserves structured 400/409 workspace errors over RPC and never returns 404 for them", async () => {
+    const filePath = path.join(selectionRoot, "occupied.txt");
+    await writeFile(filePath, "occupied");
+
+    const cases: Array<{ run: () => Promise<unknown>; status: number; code: string }> = [
+      {
+        run: () =>
+          client.listWorkspaceDirectories({
+            path: `${selectionRoot}${path.sep}..${path.sep}escape`,
+          }),
+        status: 400,
+        code: "validation_failed",
+      },
+      {
+        run: () => client.listWorkspaceDirectories({ path: "relative/path" }),
+        status: 400,
+        code: "validation_failed",
+      },
+      {
+        run: () =>
+          client.listWorkspaceDirectories({ path: path.join(selectionRoot, "missing-list") }),
+        status: 400,
+        code: "directory_not_found",
+      },
+      {
+        run: () => client.listWorkspaceDirectories({ path: filePath }),
+        status: 400,
+        code: "not_a_directory",
+      },
+      {
+        run: () => client.createWorkspaceDirectory({ parentPath: selectionRoot, name: ".." }),
+        status: 400,
+        code: "validation_failed",
+      },
+      {
+        run: () =>
+          client.createWorkspaceDirectory({ parentPath: outsideRoot, name: "outside-mkdir" }),
+        status: 400,
+        code: "workspace_outside_root",
+      },
+      {
+        run: () =>
+          client.createWorkspaceDirectory({ parentPath: selectionRoot, name: "occupied.txt" }),
+        status: 409,
+        code: "conflict",
+      },
+      {
+        run: () => client.prepareWorkspace({ path: "" }),
+        status: 400,
+        code: "validation_failed",
+      },
+      {
+        run: () =>
+          client.prepareWorkspace({ path: `${selectionRoot}${path.sep}..${path.sep}prep-escape` }),
+        status: 400,
+        code: "validation_failed",
+      },
+      {
+        run: () =>
+          client.prepareWorkspace({
+            path: path.join(selectionRoot, "missing-prep"),
+            create: false,
+          }),
+        status: 400,
+        code: "directory_not_found",
+      },
+      {
+        run: () => client.prepareWorkspace({ path: filePath }),
+        status: 400,
+        code: "not_a_directory",
+      },
+      {
+        run: () => client.prepareWorkspace({ path: path.parse(selectionRoot).root }),
+        status: 400,
+        code: "validation_failed",
+      },
+    ];
+
+    for (const item of cases) {
+      const caught = await item.run().then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(caught).toBeInstanceOf(WorkerRpcError);
+      expect(caught).toMatchObject({ status: item.status, code: item.code, retryable: false });
+      expect(item.status).not.toBe(404);
+    }
+
+    expect(await exists(path.join(outsideRoot, "outside-mkdir"))).toBe(false);
+    expect(await exists(path.join(root, "prep-escape"))).toBe(false);
+
+    for (const route of Object.values(routes)) {
+      for (const rawBody of ["{", "[]", "null"]) {
+        const response = await rawPost(baseUrl, route, rawBody);
+        expect(response.status).toBe(400);
+        await expect(response.json()).resolves.toEqual({
+          error: { code: "bad_request", message: expect.any(String), retryable: false },
+        });
+      }
+    }
+  });
+
+  it("rejects unauthenticated requests without running handlers or leaking filesystem info", async () => {
+    await mkdir(path.join(outsideRoot, "secret-sibling-marker"));
+    await writeFile(path.join(outsideRoot, "secret-file.txt"), "secret");
+    const secretReal = await realpath(outsideRoot);
+
+    const requests: Array<{ route: string; body: Record<string, unknown> }> = [
+      { route: routes.list, body: { path: outsideRoot, includeHidden: true } },
+      {
+        route: routes.mkdir,
+        body: { parentPath: selectionRoot, name: "unauth-mkdir" },
+      },
+      {
+        route: routes.prepare,
+        body: { path: path.join(selectionRoot, "unauth-prep") },
+      },
+    ];
+
+    for (const item of requests) {
+      const texts: string[] = [];
+      for (const authorization of [null, "Bearer wrong-token", token]) {
+        const response = await rawPost(baseUrl, item.route, item.body, authorization);
+        expect(response.status).toBe(401);
+        const text = await response.text();
+        texts.push(text);
+        expect(text).not.toContain(root);
+        expect(text).not.toContain(secretReal);
+        expect(text).not.toContain("secret-sibling-marker");
+        expect(text).not.toContain(token);
+        const parsed = JSON.parse(text) as Record<string, unknown>;
+        expect(Object.keys(parsed)).toEqual(["error"]);
+        expect(parsed.error).toEqual({
+          code: "unauthorized",
+          message: "invalid Worker RPC bearer token",
+          retryable: false,
+        });
+      }
+      expect(texts[1]).toBe(texts[0]);
+      expect(texts[2]).toBe(texts[0]);
+    }
+
+    // Invalid path parameters do not bypass authentication either.
+    const traversalUnauth = await rawPost(
+      baseUrl,
+      routes.list,
+      { path: `${selectionRoot}${path.sep}..` },
+      "Bearer wrong-token",
+    );
+    expect(traversalUnauth.status).toBe(401);
+    await expect(traversalUnauth.text()).resolves.not.toContain(root);
+
+    const wrongClient = new WorkerRpcClient({ baseUrl, token: "wrong-token" });
+    const clientErrors = await Promise.all([
+      wrongClient.listWorkspaceDirectories({ path: outsideRoot }).catch((error: unknown) => error),
+      wrongClient
+        .createWorkspaceDirectory({ parentPath: selectionRoot, name: "nope" })
+        .catch((error: unknown) => error),
+      wrongClient
+        .prepareWorkspace({ path: path.join(selectionRoot, "nope") })
+        .catch((error: unknown) => error),
+    ]);
+    for (const error of clientErrors) {
+      expect(error).toBeInstanceOf(WorkerRpcError);
+      expect(error).toMatchObject({ status: 401, code: "unauthorized", retryable: false });
+      expect((error as Error).message).not.toContain(root);
+      expect((error as Error).message).not.toContain(secretReal);
+    }
+
+    expect(await exists(path.join(selectionRoot, "unauth-mkdir"))).toBe(false);
+    expect(await exists(path.join(selectionRoot, "unauth-prep"))).toBe(false);
+  });
+
+  it("does not leak target paths, entries, or stacks on validation failures over HTTP", async () => {
+    await mkdir(path.join(outsideRoot, "secret-sibling-marker"));
+    await writeFile(path.join(outsideRoot, "secret-data.txt"), "secret");
+    const fileInSelection = path.join(selectionRoot, "plain-file.txt");
+    await writeFile(fileInSelection, "file");
+    const linkOut = path.join(selectionRoot, "link-out");
+    await linkDirectory(outsideRoot, linkOut);
+    const outsideReal = await realpath(outsideRoot);
+
+    const cases: Array<{ route: string; body: unknown }> = [
+      { route: routes.list, body: { path: `${selectionRoot}${path.sep}..${path.sep}escape` } },
+      {
+        route: routes.list,
+        body: { path: path.join(linkOut, "not-there"), includeHidden: true },
+      },
+      { route: routes.mkdir, body: { parentPath: linkOut, name: "escape-child" } },
+      { route: routes.mkdir, body: { parentPath: selectionRoot, name: ".." } },
+      { route: routes.mkdir, body: { parentPath: selectionRoot, name: "CON" } },
+      {
+        route: routes.prepare,
+        body: { path: `${selectionRoot}${path.sep}..${path.sep}prep-escape` },
+      },
+      { route: routes.prepare, body: { path: fileInSelection } },
+      { route: routes.prepare, body: "not-json-body" },
+    ];
+
+    for (const item of cases) {
+      const response = await rawPost(baseUrl, item.route, item.body);
+      expect([400, 409]).toContain(response.status);
+      expect(response.status).not.toBe(404);
+      const text = await response.text();
+      expect(text).not.toContain("secret-sibling-marker");
+      expect(text).not.toContain("secret-data.txt");
+      expect(text).not.toContain(token);
+      expect(text).not.toContain(outsideReal);
+      expect(text).not.toContain(".ts:");
+      expect(text).not.toContain("    at ");
+
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      expect(Object.keys(parsed)).toEqual(["error"]);
+      const error = parsed.error as Record<string, unknown>;
+      expect(Object.keys(error).sort()).toEqual(["code", "message", "retryable"]);
+      expect(typeof error.code).toBe("string");
+      expect(error.code).not.toBe("not_found");
+      expect(error.retryable).toBe(false);
+    }
+
+    expect(await exists(path.join(outsideRoot, "escape-child"))).toBe(false);
+  });
+
+  it("returns 404 for unknown workspace routes after authentication, never for handler errors", async () => {
+    const unknown = await rawPost(baseUrl, "/v1/workspace/directories/unknown", {});
+    expect(unknown.status).toBe(404);
+    await expect(unknown.json()).resolves.toEqual({
+      error: { code: "not_found", message: "Worker RPC route not found", retryable: false },
+    });
+
+    const unknownPrepare = await rawPost(baseUrl, "/v1/workspace/prepare/extra", {});
+    expect(unknownPrepare.status).toBe(404);
+
+    const wrongMethod = await fetch(`${baseUrl}${routes.list}`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(wrongMethod.status).toBe(404);
+
+    const unauthUnknown = await rawPost(
+      baseUrl,
+      "/v1/workspace/directories/unknown",
+      {},
+      "Bearer wrong-token",
+    );
+    expect(unauthUnknown.status).toBe(401);
+    await expect(unauthUnknown.json()).resolves.toMatchObject({
+      error: { code: "unauthorized" },
+    });
+  });
+
+  it("surfaces HTTP 404 from legacy servers without workspace_fs so hosts can fall back", async () => {
+    const recorded: Array<{
+      method: string;
+      url: string;
+      authorization: string | undefined;
+      contentType: string | undefined;
+      body: unknown;
+    }> = [];
+    const legacyServer = createServer((request, response) => {
+      void (async () => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of request) chunks.push(Buffer.from(chunk));
+        const rawBody = Buffer.concat(chunks).toString("utf8");
+        recorded.push({
+          method: request.method ?? "",
+          url: request.url ?? "",
+          authorization: request.headers.authorization,
+          contentType: request.headers["content-type"],
+          body: rawBody ? JSON.parse(rawBody) : undefined,
+        });
+        if (request.method === "GET" && request.url?.startsWith("/v1/version")) {
+          response.writeHead(200, { "content-type": "application/json" });
+          response.end(
+            JSON.stringify({
+              protocolVersion: WORKER_RPC_PROTOCOL_VERSION,
+              engineType: "pi-rpc",
+              engineVersion: "legacy",
+              sessionVersion: "legacy",
+              compatible: true,
+              features: ["workspace_broker", "model_proxy"],
+            }),
+          );
+          return;
+        }
+        // Legacy runtimes / HTTP proxies return plain 404 rather than JSON.
+        response.writeHead(404, { "content-type": "text/plain" });
+        response.end("404 Not Found");
+      })().catch(() => {
+        if (!response.headersSent) response.writeHead(500);
+        response.end();
+      });
+    });
+    httpServers.push(legacyServer);
+    const port = await new Promise<number>((resolve, reject) => {
+      legacyServer.once("error", reject);
+      legacyServer.listen(0, "127.0.0.1", () => {
+        const address = legacyServer.address();
+        if (!address || typeof address === "string") reject(new Error("No TCP address"));
+        else resolve(address.port);
+      });
+    });
+
+    const legacyClient = new WorkerRpcClient({
+      baseUrl: `http://127.0.0.1:${port}`,
+      token: "legacy-rpc-token",
+    });
+    const handshake = await legacyClient.handshake();
+    expect(handshake.compatible).toBe(true);
+    expect(handshake.features).toEqual(["workspace_broker", "model_proxy"]);
+    expect(handshake.features).not.toContain(WORKSPACE_FS_FEATURE);
+
+    const listInput = { path: selectionRoot, includeHidden: true };
+    const mkdirInput = { parentPath: selectionRoot, name: "legacy-new-folder" };
+    const prepareInput = { path: path.join(selectionRoot, "legacy-workspace"), create: false };
+    const calls = [
+      legacyClient.listWorkspaceDirectories(listInput),
+      legacyClient.createWorkspaceDirectory(mkdirInput),
+      legacyClient.prepareWorkspace(prepareInput),
+    ];
+    for (const call of calls) {
+      const error = await call.catch((cause: unknown) => cause);
+      expect(error).toBeInstanceOf(WorkerRpcError);
+      expect(error).toMatchObject({ status: 404, code: "unavailable", retryable: false });
+      // Non-JSON 404 bodies never surface raw peer text or local filesystem paths.
+      expect((error as Error).message).toBe("Worker RPC returned HTTP 404");
+      const status = (error as { status?: number }).status;
+      const code = (error as { code?: string }).code;
+      expect(status === 404 || code === "workspace_fs_unsupported").toBe(true);
+    }
+
+    expect(await exists(path.join(selectionRoot, mkdirInput.name))).toBe(false);
+    const posts = recorded.filter((entry) => entry.method === "POST");
+    expect(posts.map((entry) => entry.url)).toEqual([routes.list, routes.mkdir, routes.prepare]);
+    expect(posts.map((entry) => entry.body)).toEqual([listInput, mkdirInput, prepareInput]);
+    for (const entry of posts) {
+      expect(entry.authorization).toBe("Bearer legacy-rpc-token");
+      expect(entry.contentType).toContain("application/json");
+    }
+  });
+
+  it("keeps structured 404 codes and workspace_fs_unsupported codes distinguishable from validation errors", async () => {
+    const stubList = {
+      path: "/canonical/workspace",
+      parent: "/canonical",
+      homePath: "/home/worker",
+      entries: [{ name: "child", path: "/canonical/workspace/child" }],
+      truncated: false,
+      writable: false,
+      selectionRoot: "/canonical",
+    };
+    const queue = [
+      new Response(
+        JSON.stringify({
+          error: { code: "not_found", message: "Worker RPC route not found", retryable: false },
+        }),
+        { status: 404, headers: { "content-type": "application/json" } },
+      ),
+      new Response(
+        JSON.stringify({
+          error: { code: "workspace_fs_unsupported", message: "unsupported", retryable: false },
+        }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      ),
+      new Response(JSON.stringify(stubList), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    ];
+    const seen: Array<{
+      url: string;
+      method: string | undefined;
+      body: unknown;
+      auth: string | undefined;
+    }> = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      seen.push({
+        url,
+        method: init?.method,
+        body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+        auth: headers.authorization,
+      });
+      const next = queue.shift();
+      if (!next) throw new Error("Unexpected fetch call");
+      return next;
+    }) as typeof fetch;
+
+    const stubClient = new WorkerRpcClient({
+      baseUrl: "http://127.0.0.1:17699",
+      token: "stub-token",
+      fetchImpl,
+    });
+    await expect(stubClient.listWorkspaceDirectories()).rejects.toMatchObject({
+      status: 404,
+      code: "not_found",
+      retryable: false,
+    });
+    await expect(
+      stubClient.prepareWorkspace({ path: "/workspace/project", create: true }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "workspace_fs_unsupported",
+      retryable: false,
+    });
+    await expect(
+      stubClient.listWorkspaceDirectories({ path: selectionRoot, includeHidden: true }),
+    ).resolves.toEqual(stubList);
+
+    expect(seen).toEqual([
+      {
+        url: `http://127.0.0.1:17699${routes.list}`,
+        method: "POST",
+        body: {},
+        auth: "Bearer stub-token",
+      },
+      {
+        url: `http://127.0.0.1:17699${routes.prepare}`,
+        method: "POST",
+        body: { path: "/workspace/project", create: true },
+        auth: "Bearer stub-token",
+      },
+      {
+        url: `http://127.0.0.1:17699${routes.list}`,
+        method: "POST",
+        body: { path: selectionRoot, includeHidden: true },
+        auth: "Bearer stub-token",
+      },
+    ]);
+  });
+});
 
 function envelopeId(item: { id: number | null }): number {
   if (item.id === null) throw new Error("Server event is missing its envelope id");

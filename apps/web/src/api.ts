@@ -163,6 +163,18 @@ import type {
   SshWorkspaceCheckRequest,
   SshWorkspaceCheckResult,
 } from "@agent-in-box/protocol";
+import type {
+  ImportProjectLocalFilesResult,
+  ProjectLocalFilesResponse,
+  SaveProjectDeliverablesRequest,
+  SaveProjectDeliverablesResult,
+  WorkspaceDirectoryBrowseRequest,
+  WorkspaceDirectoryBrowseResult,
+  WorkspaceDirectoryCreateRequest,
+  WorkspaceDirectoryCreateResult,
+  WorkspaceDirectoryPrepareRequest,
+  WorkspaceDirectoryPrepareResult,
+} from "@agent-in-box/protocol";
 
 export class ApiRequestError extends Error {
   constructor(
@@ -792,6 +804,56 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ title }),
     }),
+  browseProjectTargetDirectories: (
+    projectId: string,
+    targetId: string,
+    body: WorkspaceDirectoryBrowseRequest = {},
+  ) =>
+    apiFetch<WorkspaceDirectoryBrowseResult>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/targets/${encodeURIComponent(targetId)}/directories/browse`,
+      { method: "POST", body: JSON.stringify(body) },
+      { timeoutMs: 120_000, timeoutMessage: "浏览目标目录超时：请确认目标已连接后重试" },
+    ),
+  createProjectTargetDirectory: (
+    projectId: string,
+    targetId: string,
+    body: WorkspaceDirectoryCreateRequest,
+  ) =>
+    apiFetch<WorkspaceDirectoryCreateResult>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/targets/${encodeURIComponent(targetId)}/directories`,
+      { method: "POST", body: JSON.stringify(body) },
+      { timeoutMs: 90_000 },
+    ),
+  prepareProjectTargetDirectory: (
+    projectId: string,
+    targetId: string,
+    body: WorkspaceDirectoryPrepareRequest,
+  ) =>
+    apiFetch<WorkspaceDirectoryPrepareResult>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/targets/${encodeURIComponent(targetId)}/directories/prepare`,
+      { method: "POST", body: JSON.stringify(body) },
+      { timeoutMs: 90_000 },
+    ),
+  projectLocalFiles: (projectId: string) =>
+    apiFetch<ProjectLocalFilesResponse>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/local-files`,
+    ),
+  importProjectLocalFiles: (projectId: string, names: string[]) =>
+    apiFetch<ImportProjectLocalFilesResult>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/local-files/import`,
+      { method: "POST", body: JSON.stringify({ names }) },
+      { timeoutMs: 300_000, timeoutMessage: "导入资料超时：部分文件可能已导入，请刷新列表确认" },
+    ),
+  saveProjectDeliverables: (
+    projectId: string,
+    items: SaveProjectDeliverablesRequest["items"],
+    overwrite = false,
+  ) =>
+    apiFetch<SaveProjectDeliverablesResult>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/deliverables/save`,
+      { method: "POST", body: JSON.stringify({ items, overwrite }) },
+      { timeoutMs: 300_000, timeoutMessage: "保存交付文件超时：请检查本机目录确认结果" },
+    ),
   modelAnalytics: (dimension: ModelAnalyticsDimension, range: ModelAnalyticsRange) => {
     const query = new URLSearchParams({ dimension, range });
     return apiFetch<ModelAnalyticsResponse>(`/api/v1/models/analytics?${query.toString()}`);

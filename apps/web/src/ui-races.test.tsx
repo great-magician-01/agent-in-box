@@ -432,6 +432,24 @@ describe("ConfirmDialog while busy", () => {
     );
     expect(screen.getByRole("alert").textContent).toContain("虚拟机上仍有活动任务");
   });
+
+  it("portals onto document.body so ancestor masks or overflow cannot clip the dialog", async () => {
+    const { ConfirmDialog } = await import("./ui");
+    const { container } = render(
+      <div className="masked-host">
+        <ConfirmDialog
+          open
+          title="覆盖已有文件？"
+          onConfirm={() => undefined}
+          onCancel={() => undefined}
+        />
+      </div>,
+    );
+    expect(container.querySelector(".dlg-backdrop")).toBeNull();
+    const backdrop = screen.getByRole("dialog").parentElement;
+    expect(backdrop?.classList.contains("dlg-backdrop")).toBe(true);
+    expect(backdrop?.parentElement).toBe(document.body);
+  });
 });
 
 describe("toast", () => {

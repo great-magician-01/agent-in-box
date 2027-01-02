@@ -9,6 +9,11 @@ import {
   type WorkerTurnContext,
 } from "./index";
 import type { SessionJournalPage } from "./session-journal";
+import type {
+  WorkspaceFsListResult,
+  WorkspaceFsMkdirResult,
+  WorkspaceFsPrepareResult,
+} from "./workspace-directories";
 
 const WORKER_RPC_LONG_TIMEOUT_MS = 180_000;
 
@@ -107,6 +112,24 @@ export class WorkerRpcClient {
   /** Memory usage of the execution target and the agent process tree. */
   metrics(): Promise<WorkerRpcMetrics> {
     return this.request("GET", "/v1/metrics");
+  }
+
+  /** Optional workspace_fs routes; older runtimes answer HTTP 404. */
+  listWorkspaceDirectories(
+    input: { path?: string; includeHidden?: boolean } = {},
+  ): Promise<WorkspaceFsListResult> {
+    return this.request("POST", "/v1/workspace/directories/list", input);
+  }
+
+  createWorkspaceDirectory(input: {
+    parentPath: string;
+    name: string;
+  }): Promise<WorkspaceFsMkdirResult> {
+    return this.request("POST", "/v1/workspace/directories/mkdir", input);
+  }
+
+  prepareWorkspace(input: { path: string; create?: boolean }): Promise<WorkspaceFsPrepareResult> {
+    return this.request("POST", "/v1/workspace/prepare", input);
   }
 
   startSession(spec: WorkerSessionSpec): Promise<WorkerSessionView> {

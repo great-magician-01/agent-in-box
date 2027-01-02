@@ -24,6 +24,13 @@ import {
 import { startModelProxy, validateModelProxyConfig, type ModelProxy } from "./model-proxy";
 import { validModelTokenLimits } from "./model-limits";
 import {
+  WORKSPACE_FS_FEATURE,
+  WorkspaceFsError,
+  createWorkspaceDirectory,
+  listWorkspaceDirectories,
+  prepareWorkspaceDirectory,
+} from "./workspace-directories";
+import {
   SessionJournal,
   type SessionJournalInput,
   type SessionJournalKind,
@@ -179,6 +186,8 @@ export interface WorkerRpcServerOptions {
    * Defaults to /proc/meminfo MemAvailable on Linux and os.freemem elsewhere.
    */
   readAvailableMemoryBytes?: () => Promise<number | null> | number | null;
+  /** Optional selectable workspace root override for directory browsing (defaults to VM image root). */
+  workspaceSelectionRoot?: string | null;
 }
 
 const CAPABILITIES = new Set<WorkerCapability>([
@@ -293,7 +302,13 @@ export class WorkerRpcServer {
         sessionVersion: defaultVersions.sessionVersion,
         requestedProtocolVersion: requested,
         compatible,
-        features: ["workspace_broker", "model_proxy", "journal", "local_sink"],
+        features: [
+          "workspace_broker",
+          "model_proxy",
+          "journal",
+          "local_sink",
+          WORKSPACE_FS_FEATURE,
+        ],
         engines: [...this.engines.values()].map((engine) => ({
           engineType: engine.type,
           ...this.engineVersions(engine),
@@ -302,6 +317,30 @@ export class WorkerRpcServer {
           ? {}
           : { compatibilityError: "Worker RPC protocol version is incompatible" }),
       });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/v1/workspace/directories/list") {
+      this.json(
+        response,
+        200,
+        await listWorkspaceDirectories(await this.body(request), {
+          selectionRoot: this.options.workspaceSelectionRoot,
+        }),
+      );
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/v1/workspace/directories/mkdir") {
+      this.json(
+        response,
+        200,
+        await createWorkspaceDirectory(await this.body(request), {
+          selectionRoot: this.options.workspaceSelectionRoot,
+        }),
+      );
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/v1/workspace/prepare") {
+      this.json(response, 200, await prepareWorkspaceDirectory(await this.body(request)));
       return;
     }
     if (request.method === "GET" && url.pathname === "/v1/events") {
@@ -1460,6 +1499,10 @@ export class WorkerRpcServer {
     }
     if (error instanceof RpcHttpError) {
       this.error(response, error.status, error.code, error.message, error.retryable);
+      return;
+    }
+    if (error instanceof WorkspaceFsError) {
+      this.error(response, error.status, error.code, error.message, false);
       return;
     }
     const message = error instanceof Error ? error.message : String(error);

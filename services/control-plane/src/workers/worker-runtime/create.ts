@@ -32,6 +32,7 @@ import { scheduleTick } from "./claim";
 import { attach, detachActive, normalizeOfflineBudgetMs } from "./lifecycle";
 import { assertWorkerModelForVm, workerSessionCapabilities } from "./vm-capabilities";
 import { restoreContext } from "./resume";
+import { ensureExecutionWorkspace } from "./workspace-prepare";
 import {
   brokerBaseUrl,
   cuaBrokerBaseUrl,
@@ -116,7 +117,14 @@ export async function createWorker(
     throw new PersistenceError("conflict", "直连档案只能使用档案指定的网关");
   }
   // Reject local configuration and conversation conflicts before remote deployment.
-  if (isSsh && ctx.sshTargets) await ctx.sshTargets.ensureRunning(input.vmId);
+  if (isSsh && ctx.sshTargets) {
+    await ctx.sshTargets.ensureRunning(input.vmId);
+    // Create the per-project directory even before offline preflight checks test -w.
+    await ctx.sshTargets.ensureWorkspaceReady?.(input.vmId, binding.guest_workspace_path, {
+      create: true,
+      ensureConnected: false,
+    });
+  }
   if (!archive && input.forceNew !== true) {
     // Reuse only a live session on the requested engine and resolved model.
     // An explicit agentProfileId additionally pins the profile; when omitted,
@@ -230,6 +238,15 @@ export async function createWorker(
       "远端 Worker Runtime 不支持 workspace_broker 特性；请重新部署匹配版本的远端运行时",
     );
   }
+  const workspacePath = await ensureExecutionWorkspace(ctx, {
+    connection,
+    target,
+    projectId: input.projectId,
+    vmId: input.vmId,
+    osFamily: vm.osFamily,
+    isSsh,
+    workspacePath: binding.guest_workspace_path,
+  });
   const memoryAdmission = await admitWorkerTargetMemory(ctx, {
     vmId: input.vmId,
     isSsh,
@@ -285,9 +302,9 @@ export async function createWorker(
           })
         : null;
     const basePrompt = offline
-      ? offlineNativeSystemPrompt(binding.guest_workspace_path)
+      ? offlineNativeSystemPrompt(workspacePath)
       : isSsh
-        ? remoteWorkspaceSystemPrompt(binding.guest_workspace_path, bridge?.shellPath)
+        ? remoteWorkspaceSystemPrompt(workspacePath, bridge?.shellPath)
         : headless
           ? headlessSystemPrompt(ctx.systemPrompt, vm.osFamily)
           : systemPromptForOs(ctx.systemPrompt, vm.osFamily);
@@ -295,7 +312,7 @@ export async function createWorker(
       workerId: worker.id,
       projectId: worker.projectId,
       vmId: worker.vmId,
-      workspacePath: binding.guest_workspace_path,
+      workspacePath,
       engineType: engine.engineType,
       engineVersion: engine.engineVersion,
       sessionVersion: engine.sessionVersion,
@@ -396,7 +413,7 @@ export async function createWorker(
       });
     }
     if (archive) {
-      await restoreContext(ctx, worker, binding.guest_workspace_path, archive, "summary", null);
+      await restoreContext(ctx, worker, workspacePath, archive, "summary", null);
       scheduleTick(ctx);
       return view(ctx, await requireWorker(ctx, worker.id));
     }

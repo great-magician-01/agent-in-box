@@ -101,14 +101,14 @@ export function ProjectManager({
     setName,
     description,
     setDescription,
-    workspace,
-    setWorkspace,
+    localDirectory,
+    setLocalDirectory,
     editName,
     setEditName,
     editDescription,
     setEditDescription,
-    editWorkspace,
-    setEditWorkspace,
+    editLocalDirectory,
+    setEditLocalDirectory,
     editMcpEnabled,
     setEditMcpEnabled,
     projectConfirm,
@@ -186,6 +186,8 @@ export function ProjectManager({
     selectedBindVm,
     bindPath,
     setBindPath,
+    bindDefaultPath,
+    bindingDefaultPaths,
     bindPrimary,
     setBindPrimary,
     selectBindingVm,
@@ -313,6 +315,7 @@ export function ProjectManager({
                       onManageBindings={() => onSelectTab("settings")}
                       onOpenConversation={openConversation}
                       onOpenSessions={() => onSelectTab("sessions")}
+                      onOpenFiles={() => onSelectTab("files")}
                       {...(onOpenVmConsole ? { onOpenVmConsole } : {})}
                     />
                   ) : null}
@@ -355,7 +358,13 @@ export function ProjectManager({
                   ) : null}
 
                   {selectedTab === "files" ? (
-                    <FilesPanel detail={detail} archived={archived} revision={revision} />
+                    <FilesPanel
+                      key={detail.project.id}
+                      detail={detail}
+                      archived={archived}
+                      revision={revision}
+                      onChanged={onChanged}
+                    />
                   ) : null}
 
                   {selectedTab === "settings" ? (
@@ -372,6 +381,8 @@ export function ProjectManager({
                       selectedBindVm={selectedBindVm}
                       bindPath={bindPath}
                       setBindPath={setBindPath}
+                      bindDefaultPath={bindDefaultPath}
+                      bindingDefaultPaths={bindingDefaultPaths}
                       bindPrimary={bindPrimary}
                       setBindPrimary={setBindPrimary}
                       selectBindingVm={selectBindingVm}
@@ -417,8 +428,8 @@ export function ProjectManager({
           createError={createError}
           name={name}
           setName={setName}
-          workspace={workspace}
-          setWorkspace={setWorkspace}
+          localDirectory={localDirectory}
+          setLocalDirectory={setLocalDirectory}
           description={description}
           setDescription={setDescription}
           busy={busy}
@@ -433,8 +444,8 @@ export function ProjectManager({
           editError={editError}
           editName={editName}
           setEditName={setEditName}
-          editWorkspace={editWorkspace}
-          setEditWorkspace={setEditWorkspace}
+          editLocalDirectory={editLocalDirectory}
+          setEditLocalDirectory={setEditLocalDirectory}
           editDescription={editDescription}
           setEditDescription={setEditDescription}
           editMcpEnabled={editMcpEnabled}

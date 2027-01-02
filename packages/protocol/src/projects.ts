@@ -14,6 +14,7 @@ import type {
 } from "./records";
 import type { VmActiveWorkerView, VmProjectReference } from "./vm-lifecycle";
 import type { ResourceReport } from "./host";
+import type { InboxFileRecord } from "./notifications";
 
 /* Phase 5: projects, durable per-VM queues and task board projections. */
 export interface ProjectActivityRecord {
@@ -90,7 +91,8 @@ export interface ProjectUpdateRequest {
 
 export interface ProjectBindingRequest {
   vmId: Id;
-  guestWorkspacePath: string;
+  /** Optional: omitted or blank creates an isolated per-project directory on the target. */
+  guestWorkspacePath?: string;
   isPrimary?: boolean;
 }
 
@@ -169,4 +171,95 @@ export interface TaskCompletionInput {
   summary: string;
   result?: unknown;
   artifacts?: TaskArtifactInput[];
+}
+
+export interface WorkspaceDirectoryEntry {
+  name: string;
+  path: string;
+}
+
+export interface WorkspaceDirectoryBrowseRequest {
+  path?: string;
+  includeHidden?: boolean;
+}
+
+export interface WorkspaceDirectoryBrowseResult {
+  targetId: Id;
+  targetKind: "vm" | "ssh";
+  path: string;
+  parent: string | null;
+  homePath: string | null;
+  defaultPath: string;
+  selectionRoot: string | null;
+  writable: boolean | null;
+  canSelect: boolean;
+  selectDisabledReason: string | null;
+  entries: WorkspaceDirectoryEntry[];
+  truncated: boolean;
+  /** False on older Guest Worker runtimes without the optional workspace_fs feature. */
+  browseSupported: boolean;
+  message?: string | null;
+}
+
+export interface WorkspaceDirectoryCreateRequest {
+  parentPath: string;
+  name: string;
+}
+
+export interface WorkspaceDirectoryCreateResult {
+  path: string;
+  created: boolean;
+  writable: boolean | null;
+}
+
+export interface WorkspaceDirectoryPrepareRequest {
+  path: string;
+  create?: boolean;
+}
+
+export interface WorkspaceDirectoryPrepareResult {
+  path: string;
+  writable: boolean | null;
+  created: boolean;
+}
+
+export interface ProjectLocalFileEntry {
+  name: string;
+  sizeBytes: number;
+  modifiedAt: IsoTimestamp;
+}
+
+export interface ProjectLocalFilesResponse {
+  directory: string | null;
+  exists: boolean;
+  files: ProjectLocalFileEntry[];
+}
+
+export interface ImportProjectLocalFilesRequest {
+  names: string[];
+}
+
+export interface ImportProjectLocalFilesResult {
+  imported: InboxFileRecord[];
+  failures: Array<{ name: string; message: string }>;
+}
+
+export interface SaveProjectDeliverablesRequest {
+  items: Array<{ taskId: Id; artifactId: Id }>;
+  overwrite?: boolean;
+}
+
+export interface SaveProjectDeliverablesResult {
+  directory: string;
+  saved: Array<{
+    taskId: Id;
+    artifactId: Id;
+    fileName: string;
+    path: string;
+    sizeBytes: number;
+    sha256: string;
+    overwritten: boolean;
+  }>;
+  conflicts: Array<{ taskId: Id; artifactId: Id; fileName: string; path: string }>;
+  failures: Array<{ taskId: Id; artifactId: Id; message: string }>;
 }

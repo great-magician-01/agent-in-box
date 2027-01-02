@@ -14,11 +14,20 @@ const assetsDirectory = path.resolve(
  */
 const CHUNK_BUDGETS = {
   "index.js": 380_000,
-  "index.css": 225_000,
+  // Raised from 225 kB: project workspace directory browser, local-directory
+  // cards and binding layout styles add ~5 kB over the 218.7 kB baseline.
+  // Measured at ~223.7 kB raw; ~15% headroom.
+  "index.css": 258_000,
   // Raised from 235 kB: the agent-profile, decision-principle and task-acceptance
   // surfaces are lazy chunks, but the statically imported task board model gained
   // two task statuses (disconnected, awaiting_acceptance) with filter scopes.
+  // ProjectManager is now a lazy chunk (loaded only on project views) instead of
+  // being statically bundled here, so Dashboard.js itself dropped well below this.
   "Dashboard.js": 245_000,
+  // ProjectManager was previously bundled inside Dashboard.js and is now lazy;
+  // it also gained the local-directory field, target directory browser and
+  // deliverable-save UI. Measured at ~133.7 kB raw; ~18% headroom.
+  "ProjectManager.js": 158_000,
   "VmConsole.js": 340_000,
   // Lazy xterm.js + FitAddon chunk measured at ~292.5 kB raw; ~19.7% headroom.
   // Loaded only when a user explicitly opens an interactive SSH terminal.
@@ -35,9 +44,11 @@ const CHUNK_BUDGETS = {
 /** Every chunk without its own budget, including new ones, stays under this. */
 const DEFAULT_CHUNK_BUDGET = 80_000;
 
-// Raised from 1.50 MB for the lazy-loaded xterm terminal chunk (~292.5 kB) and
-// lazy SSH settings/dialog chunks; measured total is ~1.79 MB (~15% headroom).
-const TOTAL_BUDGET = 2_060_000;
+// Raised from 2.06 MB: project dual-directory management (local-folder field,
+// target directory browser, deliverable saving and @agent-in-box/domain workspace
+// path helpers) adds ~55 kB raw over the 1,996.1 kB baseline. Measured at ~2,051 kB;
+// ~15% headroom.
+const TOTAL_BUDGET = 2_360_000;
 
 function chunkName(file) {
   const match = /^(.*)-[A-Za-z0-9_-]{8}\.(js|css)$/.exec(file);

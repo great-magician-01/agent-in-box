@@ -878,7 +878,7 @@ describe("authorization, host isolation and fingerprint confirmation", () => {
     expect(h.mocks.sshTargets.start).toHaveBeenCalledWith("ssh-target-1");
     expect(h.mocks.projects.bind).toHaveBeenCalledWith("project-1", {
       vmId: "ssh-target-1",
-      guestWorkspacePath: "/home/worker/project",
+      guestWorkspacePath: expect.stringMatching(/^\/home\/worker\/project\/projects\/[^/]+$/),
     });
     expect(result).toMatchObject({
       connected: true,
@@ -1268,20 +1268,24 @@ describe("safe project workspace binding", () => {
     const result = (await h.run("ensure_project_workspace", {
       projectId: "project-1",
       targetId: "vm-1",
+      guestWorkspacePath: "/home/aib-worker/workspace",
     })) as Record<string, unknown>;
     expect(result).toMatchObject({ created: false, updated: false });
     expect(result.binding).toMatchObject({ guestWorkspacePath: "/home/aib-worker/workspace" });
   });
 
-  it("defaults SSH workspace to target default directory when safe", async () => {
+  it("defaults new SSH bindings to an isolated subdirectory inside target default when safe", async () => {
     const h = harness();
     h.mocks.vms.getRecord.mockResolvedValue(makeVmRecord({ id: "ssh-1", targetKind: "ssh" }));
     h.mocks.sshTargets.getInfo.mockResolvedValue(makeSshInfo({ targetId: "ssh-1" }));
     await h.run("ensure_project_workspace", { projectId: "project-1", targetId: "ssh-1" });
-    expect(h.mocks.projects.bind).toHaveBeenCalledWith("project-1", {
-      vmId: "ssh-1",
-      guestWorkspacePath: "/home/worker/project",
-    });
+    const first = h.mocks.projects.bind.mock.calls.at(-1)?.[1]?.guestWorkspacePath;
+    expect(first).toMatch(/^\/home\/worker\/project\/projects\/[^/]+$/);
+
+    await h.run("ensure_project_workspace", { projectId: "project-2", targetId: "ssh-1" });
+    const second = h.mocks.projects.bind.mock.calls.at(-1)?.[1]?.guestWorkspacePath;
+    expect(second).toMatch(/^\/home\/worker\/project\/projects\/[^/]+$/);
+    expect(second).not.toBe(first);
   });
 });
 
@@ -1466,7 +1470,11 @@ describe("tightened workspace binding authorization (review hardening)", () => {
     const h = harness();
     setupSsh(h, { targetDefault: "/srv/work", profileDefault: "/srv/work" });
 
-    await h.run("ensure_project_workspace", { projectId: "project-1", targetId: "ssh-1" });
+    await h.run("ensure_project_workspace", {
+      projectId: "project-1",
+      targetId: "ssh-1",
+      guestWorkspacePath: "/srv/work",
+    });
     expect(h.mocks.projects.bind).toHaveBeenLastCalledWith("project-1", {
       vmId: "ssh-1",
       guestWorkspacePath: "/srv/work",

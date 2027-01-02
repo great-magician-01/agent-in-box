@@ -14,8 +14,16 @@ import {
   type ProjectRecord,
   type ProjectUpdateRequest,
   type ProjectView,
+  type ProjectWorkspaceConfig,
 } from "@agent-in-box/protocol";
-import { isWindowsGuestPath, normalizeGuestWorkspacePath } from "@agent-in-box/domain";
+import {
+  defaultIsolatedWorkspacePath,
+  isWindowsGuestPath,
+  normalizeGuestWorkspacePath,
+} from "@agent-in-box/domain";
+import { SshTargetRuntimeService } from "../ssh/ssh-target-runtime.service";
+import { TargetWorkspaceService } from "./target-workspace.service";
+import { assertWorkspaceTaskPathBudget } from "../tasks/task-file-paths";
 import type { DatabaseService } from "../persistence/database.service";
 import type { DatabaseExecutor } from "../persistence/executor";
 import { NotFoundError, PersistenceError } from "../persistence/errors";
@@ -31,7 +39,6 @@ import { OutboxRepository } from "../persistence/repositories/outbox-repository"
 import type { DatabaseSchema } from "../persistence/schema";
 import { nowIso } from "../persistence/time";
 import { KYSELY } from "../persistence/tokens";
-import { SshTargetRuntimeService } from "../ssh/ssh-target-runtime.service";
 
 @Injectable()
 export class ProjectService {
@@ -40,6 +47,7 @@ export class ProjectService {
     private readonly outbox: OutboxRepository,
     @Optional() private readonly database?: DatabaseService,
     @Optional() private readonly sshTargets?: SshTargetRuntimeService,
+    @Optional() private readonly workspaceService?: TargetWorkspaceService,
   ) {}
 
   /**
@@ -190,7 +198,7 @@ export class ProjectService {
   async create(input: ProjectCreateRequest): Promise<ProjectDetail> {
     const name = normalizeName(input?.name);
     const description = normalizeDescription(input?.description);
-    const workspaceConfig = normalizeWorkspace(input?.workspaceConfig);
+    const workspaceConfig = normalizeWorkspaceCreate(input?.workspaceConfig);
     const agentConfig = normalizeAgentConfig(input?.agentConfig);
     const now = nowIso();
     const id = randomUUID();
@@ -269,7 +277,10 @@ export class ProjectService {
       const workspace =
         input.workspaceConfig === undefined
           ? toProjectRecord(current).workspaceConfig
-          : normalizeWorkspace(input.workspaceConfig);
+          : normalizeWorkspaceUpdate(
+              toProjectRecord(current).workspaceConfig,
+              input.workspaceConfig,
+            );
       const agentConfig =
         input.agentConfig === undefined
           ? toProjectRecord(current).agentConfig
@@ -426,7 +437,7 @@ export class ProjectService {
   }
 
   async bind(projectId: string, input: ProjectBindingRequest): Promise<ProjectDetail> {
-    await this.requireActive(projectId);
+    const project = await this.requireActive(projectId);
     if (typeof input?.vmId !== "string" || !input.vmId.trim()) {
       throw new PersistenceError("validation_failed", "必须选择要绑定的 VM");
     }
@@ -437,8 +448,21 @@ export class ProjectService {
       .where("id", "=", vmId)
       .executeTakeFirst();
     if (!vm) throw new NotFoundError(`VM 不存在：${vmId}`);
-    const guestWorkspacePath = normalizeWorkspacePathForVm(input.guestWorkspacePath, vm.os_family);
-    await this.assertSshWorkspaceUsable(vmId, vm, guestWorkspacePath);
+    let guestWorkspacePath =
+      typeof input.guestWorkspacePath === "string" && input.guestWorkspacePath.trim()
+        ? normalizeWorkspacePathForVm(input.guestWorkspacePath, vm.os_family)
+        : await this.defaultBindingWorkspacePath(project, vmId, vm);
+    if (this.workspaceService) {
+      guestWorkspacePath = await this.workspaceService.prepareForBinding(
+        vmId,
+        guestWorkspacePath,
+        vm.os_family,
+        vm.target_kind,
+      );
+    } else {
+      assertWorkspaceTaskPathBudget(guestWorkspacePath, vm.os_family);
+      await this.assertSshWorkspaceUsable(vmId, vm, guestWorkspacePath);
+    }
     const now = nowIso();
     await this.db.transaction().execute(async (trx) => {
       const existing = await trx
@@ -497,13 +521,14 @@ export class ProjectService {
     bindingId: string,
     input: ProjectBindingUpdateRequest,
   ): Promise<ProjectDetail> {
-    await this.requireActive(projectId);
-    // Run remote SSH filesystem checks outside the write transaction so a slow
-    // SSH round-trip never holds a SQLite write lock.
+    const project = await this.requireActive(projectId);
+    // Run remote filesystem checks and worker/task guards outside the write
+    // transaction so slow SSH round-trips never hold a SQLite write lock.
+    let preparedPath: string | undefined;
     if (input.guestWorkspacePath !== undefined) {
       const current = await this.db
         .selectFrom("project_vm_bindings")
-        .select("vm_id")
+        .select(["vm_id", "guest_workspace_path"])
         .where("id", "=", bindingId)
         .where("project_id", "=", projectId)
         .executeTakeFirst();
@@ -514,14 +539,26 @@ export class ProjectService {
           .where("id", "=", current.vm_id)
           .executeTakeFirst();
         if (!vm) throw new NotFoundError(`VM 不存在：${current.vm_id}`);
-        const nextPath = normalizeWorkspacePathForVm(input.guestWorkspacePath, vm.os_family);
-        const existingBinding = await this.db
-          .selectFrom("project_vm_bindings")
-          .select("guest_workspace_path")
-          .where("id", "=", bindingId)
-          .executeTakeFirst();
-        if (existingBinding && existingBinding.guest_workspace_path !== nextPath) {
-          await this.assertSshWorkspaceUsable(current.vm_id, vm, nextPath);
+        const nextCandidate =
+          typeof input.guestWorkspacePath === "string" && input.guestWorkspacePath.trim()
+            ? normalizeWorkspacePathForVm(input.guestWorkspacePath, vm.os_family)
+            : await this.defaultBindingWorkspacePath(project, current.vm_id, vm);
+        if (current.guest_workspace_path !== nextCandidate) {
+          await this.assertWorkspaceChangeAllowed(projectId, current.vm_id);
+          if (this.workspaceService) {
+            preparedPath = await this.workspaceService.prepareForBinding(
+              current.vm_id,
+              nextCandidate,
+              vm.os_family,
+              vm.target_kind,
+            );
+          } else {
+            assertWorkspaceTaskPathBudget(nextCandidate, vm.os_family);
+            await this.assertSshWorkspaceUsable(current.vm_id, vm, nextCandidate);
+            preparedPath = nextCandidate;
+          }
+        } else {
+          preparedPath = current.guest_workspace_path;
         }
       }
     }
@@ -534,15 +571,12 @@ export class ProjectService {
         .where("project_id", "=", projectId)
         .executeTakeFirst();
       if (!binding) throw new NotFoundError(`项目 VM 绑定不存在：${bindingId}`);
-      let guestWorkspacePath: string | undefined;
-      if (input.guestWorkspacePath !== undefined) {
-        const vm = await trx
-          .selectFrom("vm_instances")
-          .select("os_family")
-          .where("id", "=", binding.vm_id)
-          .executeTakeFirst();
-        if (!vm) throw new NotFoundError(`VM 不存在：${binding.vm_id}`);
-        guestWorkspacePath = normalizeWorkspacePathForVm(input.guestWorkspacePath, vm.os_family);
+      const guestWorkspacePath: string | undefined =
+        input.guestWorkspacePath !== undefined
+          ? (preparedPath ?? binding.guest_workspace_path)
+          : undefined;
+      if (guestWorkspacePath !== undefined && guestWorkspacePath !== binding.guest_workspace_path) {
+        await this.assertWorkspaceChangeAllowed(projectId, binding.vm_id, trx);
       }
       if (input.isPrimary === false && binding.is_primary === 1) {
         throw new PersistenceError("conflict", "请先将另一个绑定设为主 VM");
@@ -579,6 +613,76 @@ export class ProjectService {
       );
     });
     return this.get(projectId);
+  }
+
+  private async defaultBindingWorkspacePath(
+    project: ProjectRecord,
+    vmId: string,
+    vm: { os_family: string; target_kind: string },
+  ): Promise<string> {
+    const targetDefault =
+      vm.target_kind === "ssh"
+        ? ((
+            await this.db
+              .selectFrom("ssh_target_configs")
+              .select("default_workspace_path")
+              .where("vm_id", "=", vmId)
+              .executeTakeFirst()
+          )?.default_workspace_path ?? null)
+        : null;
+    try {
+      const computed = defaultIsolatedWorkspacePath({
+        projectId: project.id,
+        projectName: project.name,
+        osFamily: vm.os_family,
+        targetKind: vm.target_kind,
+        targetDefaultWorkspacePath: targetDefault,
+        legacyDefaultGuestWorkspacePath: project.workspaceConfig.defaultGuestWorkspacePath ?? null,
+      });
+      return normalizeWorkspacePathForVm(computed, vm.os_family);
+    } catch (error) {
+      throw new PersistenceError(
+        "validation_failed",
+        error instanceof Error ? error.message : "无法生成项目隔离工作目录",
+      );
+    }
+  }
+
+  private async assertWorkspaceChangeAllowed(
+    projectId: string,
+    vmId: string,
+    executor: DatabaseExecutor = this.db,
+  ): Promise<void> {
+    const [activeTask, liveWorker] = await Promise.all([
+      executor
+        .selectFrom("tasks")
+        .select("id")
+        .where("project_id", "=", projectId)
+        .where("vm_id", "=", vmId)
+        .where("status", "in", ACTIVE_TASK_STATUSES)
+        .limit(1)
+        .executeTakeFirst(),
+      executor
+        .selectFrom("workers")
+        .select("id")
+        .where("project_id", "=", projectId)
+        .where("vm_id", "=", vmId)
+        .where("status", "not in", ["archived", "failed"])
+        .limit(1)
+        .executeTakeFirst(),
+    ]);
+    if (activeTask) {
+      throw new PersistenceError(
+        "conflict",
+        "该项目在此目标上仍有未结束任务，不能修改工作目录；请等待完成或取消后再修改",
+      );
+    }
+    if (liveWorker) {
+      throw new PersistenceError(
+        "conflict",
+        "该目标上已有 Worker 会话（包含空闲会话），其进程目录仍是旧路径。请先归档这些 Worker 后再修改工作目录，以保证执行根目录与进程 cwd 一致",
+      );
+    }
   }
 
   private async assertSshWorkspaceUsable(
@@ -863,19 +967,86 @@ function normalizeDescription(value: unknown): string {
   return description;
 }
 
-function normalizeWorkspace(value: unknown): { defaultGuestWorkspacePath: string } {
-  if (value === undefined) return { defaultGuestWorkspacePath: "/home/aib-worker/workspace" };
+function normalizeWorkspaceCreate(value: unknown): ProjectWorkspaceConfig {
+  if (value === undefined) return { localDirectoryPath: null };
+  const patch = workspacePatchRecord(value);
+  const result: ProjectWorkspaceConfig = { localDirectoryPath: null };
+  applyWorkspacePatch(result, patch);
+  return result;
+}
+
+function normalizeWorkspaceUpdate(
+  current: ProjectWorkspaceConfig,
+  value: unknown,
+): ProjectWorkspaceConfig {
+  const patch = workspacePatchRecord(value);
+  const result: ProjectWorkspaceConfig = {
+    ...(current.defaultGuestWorkspacePath
+      ? { defaultGuestWorkspacePath: current.defaultGuestWorkspacePath }
+      : {}),
+    localDirectoryPath: current.localDirectoryPath ?? null,
+  };
+  applyWorkspacePatch(result, patch);
+  return result;
+}
+
+function workspacePatchRecord(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     throw new PersistenceError("validation_failed", "workspaceConfig 必须是对象");
   }
-  const path = (value as { defaultGuestWorkspacePath?: unknown }).defaultGuestWorkspacePath;
-  if (typeof path !== "string" || !path.trim()) {
+  const record = value as Record<string, unknown>;
+  if (!("defaultGuestWorkspacePath" in record) && !("localDirectoryPath" in record)) {
     throw new PersistenceError(
       "validation_failed",
-      "workspaceConfig.defaultGuestWorkspacePath 必须是非空字符串",
+      "workspaceConfig 至少需要包含 localDirectoryPath 或 defaultGuestWorkspacePath",
     );
   }
-  return { defaultGuestWorkspacePath: normalizeWorkspacePath(path) };
+  return record;
+}
+
+function applyWorkspacePatch(
+  target: ProjectWorkspaceConfig,
+  record: Record<string, unknown>,
+): void {
+  if (record.defaultGuestWorkspacePath !== undefined) {
+    const value = record.defaultGuestWorkspacePath;
+    if (value === null) {
+      delete target.defaultGuestWorkspacePath;
+    } else if (typeof value !== "string" || !value.trim()) {
+      throw new PersistenceError(
+        "validation_failed",
+        "workspaceConfig.defaultGuestWorkspacePath 必须是非空字符串",
+      );
+    } else {
+      target.defaultGuestWorkspacePath = normalizeWorkspacePath(value);
+    }
+  }
+  if (record.localDirectoryPath !== undefined) {
+    const value = record.localDirectoryPath;
+    target.localDirectoryPath =
+      value === null || value === "" ? null : validateHostLocalDirectoryPath(value);
+  }
+}
+
+export function validateHostLocalDirectoryPath(value: unknown): string {
+  if (typeof value !== "string") {
+    throw new PersistenceError("validation_failed", "本机资料与交付目录必须是绝对路径字符串");
+  }
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 1024 || trimmed.includes("\0") || !path.isAbsolute(trimmed)) {
+    throw new PersistenceError(
+      "validation_failed",
+      "本机资料与交付目录必须是这台电脑上的绝对路径（长度不超过 1024，不含 NUL）",
+    );
+  }
+  const resolved = path.resolve(trimmed);
+  if (path.parse(resolved).root === resolved) {
+    throw new PersistenceError(
+      "validation_failed",
+      "本机资料与交付目录不能是整个磁盘根目录，请选择普通文件夹",
+    );
+  }
+  return resolved;
 }
 
 function normalizeAgentConfig(value: unknown): { mcpEnabled: boolean } {

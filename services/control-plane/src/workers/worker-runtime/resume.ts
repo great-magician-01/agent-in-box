@@ -37,6 +37,7 @@ import { admitWorkerTargetMemory, type WorkerMemoryAdmissionSpec } from "./admis
 import { assertTargetBrowserAvailable } from "./browser-capability";
 import { scheduleTick } from "./claim";
 import { attach, detachActive } from "./lifecycle";
+import { ensureExecutionWorkspace } from "./workspace-prepare";
 import { assertWorkerModelForVm, workerSessionCapabilities } from "./vm-capabilities";
 import {
   brokerBaseUrl,
@@ -170,6 +171,15 @@ export async function resumeWorker(
     lastErrorMessage: null,
   });
   let connection = ctx.connectorFactory(target);
+  const workspacePath = await ensureExecutionWorkspace(ctx, {
+    connection,
+    target,
+    projectId: worker.projectId,
+    vmId: worker.vmId,
+    osFamily: vm.osFamily,
+    isSsh,
+    workspacePath: binding.guest_workspace_path,
+  });
   const { token, cuaToken } = await issueResumeTokens(
     ctx,
     worker,
@@ -190,7 +200,7 @@ export async function resumeWorker(
       throw new PersistenceError("unavailable", "插件开发 Broker 不可用");
     }
     const basePrompt = isSsh
-      ? remoteWorkspaceSystemPrompt(binding.guest_workspace_path, remoteBridge?.shellPath)
+      ? remoteWorkspaceSystemPrompt(workspacePath, remoteBridge?.shellPath)
       : headless
         ? headlessSystemPrompt(ctx.systemPrompt, vm.osFamily)
         : systemPromptForOs(ctx.systemPrompt, vm.osFamily);
@@ -201,7 +211,7 @@ export async function resumeWorker(
         ctx,
         worker,
         vmEdition,
-        binding.guest_workspace_path,
+        workspacePath,
         model.provider.id,
         model.model.id,
         token.token,
@@ -274,7 +284,7 @@ export async function resumeWorker(
     const context = await restoreContext(
       ctx,
       worker,
-      binding.guest_workspace_path,
+      workspacePath,
       archive ?? null,
       restoreMode,
       notice,

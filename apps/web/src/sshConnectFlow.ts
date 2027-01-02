@@ -247,12 +247,10 @@ export async function runSshConnectAndPrepare(
   if (failedMessage) throw new Error(failedMessage);
   if (!info) throw new Error("目标连接未完成，请重试");
 
-  const wsInput = (
-    input.workspacePath?.trim() ||
-    info.defaultWorkspacePath ||
-    testResult.homeDir
-  ).trim();
-  let workspacePath = wsInput || testResult.homeDir;
+  const explicitProjectPath = input.workspacePath?.trim() ?? "";
+  const targetBasePath = (info.defaultWorkspacePath || testResult.homeDir || "").trim();
+  const wsInput = explicitProjectPath || targetBasePath;
+  let workspacePath = wsInput;
   if (wsInput && typeof api.checkSshTargetWorkspace === "function") {
     hooks.onProgress?.({
       stage: "workspace",
@@ -278,17 +276,23 @@ export async function runSshConnectAndPrepare(
       if (existing) {
         alreadyBound = true;
         bindingId = existing.binding.id;
+        workspacePath = existing.binding.guestWorkspacePath || workspacePath;
       }
     }
     if (!alreadyBound) {
       try {
+        // Omit guestWorkspacePath when no explicit project path was supplied so
+        // the server creates a project-isolated subfolder under target default.
         const updated = await api.bindProjectVm(input.projectId, {
           vmId: targetId,
-          guestWorkspacePath: workspacePath || testResult.homeDir,
+          ...(explicitProjectPath ? { guestWorkspacePath: workspacePath } : {}),
           ...(input.isPrimary !== undefined ? { isPrimary: input.isPrimary } : {}),
         });
         const createdBinding = updated.bindings.find((b) => b.vm.id === targetId);
         bindingId = createdBinding?.binding.id ?? null;
+        if (createdBinding?.binding.guestWorkspacePath) {
+          workspacePath = createdBinding.binding.guestWorkspacePath;
+        }
         boundToProject = true;
       } catch (cause) {
         const msg = apiErrorMessage(cause, "");
@@ -303,7 +307,11 @@ export async function runSshConnectAndPrepare(
       boundToProject = true;
       if (bindingId === null && typeof api.project === "function") {
         const detail = await api.project(input.projectId).catch(() => null);
-        bindingId = detail?.bindings.find((b) => b.vm.id === targetId)?.binding.id ?? null;
+        const match = detail?.bindings.find((b) => b.vm.id === targetId);
+        bindingId = match?.binding.id ?? null;
+        if (match?.binding.guestWorkspacePath) {
+          workspacePath = match.binding.guestWorkspacePath;
+        }
       }
     }
   }

@@ -23,6 +23,7 @@ export const WORKER_RUNTIME_DIST_FILES = Object.freeze([
   "fetch-safe-port.js",
   "worker-rpc-client.js",
   "worker-rpc-server.js",
+  "workspace-directories.js",
 ]);
 
 export const WORKER_RUNTIME_EXTENSION_FILES = Object.freeze([

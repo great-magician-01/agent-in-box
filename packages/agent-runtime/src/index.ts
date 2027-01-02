@@ -326,6 +326,19 @@ export {
 } from "./model-proxy";
 export { validModelTokenLimits } from "./model-limits";
 export {
+  MAX_WORKSPACE_DIRECTORY_ENTRIES,
+  WORKSPACE_FS_FEATURE,
+  WorkspaceFsError,
+  createWorkspaceDirectory,
+  isDirectoryWithinOrEqual,
+  listWorkspaceDirectories,
+  prepareWorkspaceDirectory,
+  validateWorkspaceFolderName,
+  type WorkspaceFsListResult,
+  type WorkspaceFsMkdirResult,
+  type WorkspaceFsPrepareResult,
+} from "./workspace-directories";
+export {
   SessionJournal,
   type SessionJournalInput,
   type SessionJournalKind,

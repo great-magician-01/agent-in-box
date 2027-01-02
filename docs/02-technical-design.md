@@ -1037,7 +1037,15 @@ OpenSSH 默认 `MaxSessions=10` 限制单连接的通道数，若隧道、工具
 - 中止与重启：`abort` 丢弃全部持有消息，向 CLI 发 interrupt 并等该回合的 `result`（`abortTimeoutMs`，默认 5 秒）；超时或控制通道失败时杀掉整个进程树并解绑旧进程（迟到事件不再产生 `session_ended` / `session_failed`），只补发一次 `turn_finished`。被杀后下一次 `prompt` 用**新的** CLI 会话 id 启动新进程，不 `--resume` 被杀的会话（避免悬空 `tool_use`），因此硬杀后对话上下文丢失；引擎句柄 id 不变，`archiveRef` 为当前 CLI 会话 id。
 - 边界：宿主 `resume.ts` 拒绝恢复所有带 `offline` 能力的 Worker，失败的 Claude Code Worker 不能恢复，需新建；引擎级 `resume` 仅为接口完整保留。sink 令牌同时是该 Worker 会话的 RPC bearer，CLI 进程环境可读，与 Pi 离线同等暴露。真实 CLI 2.1.358 只在收到首条用户消息后才发 `init`，所以启动时先等 1.5 秒宽限再挂 init 看门狗（默认 10 秒）；POSIX 进程组终止分支未在 Linux 实跑。
 
-## 22. 参考资料
+## 22. 项目工作目录：本机资料目录与按项目隔离的执行目录（2027-01-03）
+
+每个项目有两个互不重叠的目录概念，二者之间只通过用户明确发起的导入 / 保存操作传递文件。
+
+- **本机资料与交付目录（`projects.workspace_config_json.localDirectoryPath`）**：用户自选的宿主文件夹，由控制平面直接读写，永不挂载或共享进 VM / SSH。`ProjectLocalFilesService` 只做三类操作：`GET /api/v1/projects/:id/local-files` 列顶层普通文件（跳过隐藏文件与符号链接，上限 500）；`POST …/local-files/import` 按文件名以 `O_NOFOLLOW` 打开并复制进既有 `InboxService`（每批 ≤20，之后仍走原有任务附件链路才会进入目标）；`POST …/deliverables/save` 把 `task_artifacts` 中已校验的产物写入该目录（每批 ≤50，校验产物属于本项目，默认不覆盖，`overwrite=true` 才覆盖，拒绝目标位置上的符号链接，先写 `.aib-save-*.tmp` 再原子落位）。路径在保存时校验为绝对路径且非文件系统根。Electron 侧新增 `dialog.chooseProjectDirectory` / `dialog.openProjectDirectory`（后者只接受已存在的本机目录）；纯网页模式手填路径。没有新增数据库 Migration，Router 工具不接触该目录。
+- **执行目录（`project_vm_bindings.guest_workspace_path`）**：`guestWorkspacePath` 改为可选，省略时由 `defaultIsolatedWorkspacePath` 生成 `<工作区>/projects/<项目名 slug>-<项目ID>`——Linux VM 基于默认 `/home/aib-worker/workspace`（旧项目显式设置且仍在其内的默认路径可作为基目录），Windows VM 基于 `C:\Users\aib\AgentInBox\workspace`，SSH 基于目标 `default_workspace_path`（未配置则拒绝并提示先配置）。使用完整项目 ID 保证同名项目不会共用目录；旧项目已有的显式绑定保持原样，不自动迁移。`TargetWorkspaceService.prepareForBinding` 在目标在线时创建目录并把真实路径（去掉符号链接别名）回写绑定，使 Pi 进程 cwd、Workspace Broker 的 `workspaceRoot` 与数据库完全一致；离线目标只做词法校验，启动或恢复 Worker 前由 `ensureExecutionWorkspace` 统一创建与预检（新运行时走 Worker RPC；旧 Guest 运行时回退为经 Guest Agent 上传 `.agent-in-box/workspace-init` 标记，受 Guest Agent `workspaceRoots` 限制）。修改已有绑定目录前检查该项目在该目标上没有未结束任务和未归档 Worker（含空闲会话），并在写事务内复查。`assertWorkspaceTaskPathBudget` 提前拒绝会导致任务附件路径超过 240 字符的过深目录。
+- **目标上的目录选择器**：Worker RPC 新增可选特性 `workspace_fs`（协议版本仍为 `0.2.0`）：`/v1/workspace/directories/list`、`/v1/workspace/directories/mkdir`、`/v1/workspace/prepare`，在 Worker 自身的用户与挂载命名空间内执行，所以「可写」与 Pi 实际可写一致。选择范围默认是 `/home/aib-worker/workspace`（Windows 为 Worker 用户主目录，可用 Worker 进程环境变量 `AGENT_IN_BOX_WORKSPACE_FS_ROOT` 覆盖）。这些路由刻意不用 HTTP 404 表达业务失败，宿主据此识别旧运行时并返回 `browseSupported:false`，界面降级为自动隔离目录或手动输入。控制平面侧新增 `POST /api/v1/projects/:id/targets/:targetId/directories/browse`、`POST …/directories`（新建）与 `POST …/directories/prepare`：SSH 分支经 SFTP，只在目标默认工作目录内探测可写与新建；VM 分支要求 VM 运行中。三条路由都在既有本地认证与 CSRF 保护之后，模型工具不可达。
+
+## 23. 参考资料
 
 - Pi 官方仓库：https://github.com/badlogic/pi-mono
 - Pi SDK：https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/sdk.md

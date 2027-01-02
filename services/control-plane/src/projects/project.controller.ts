@@ -2,6 +2,8 @@ import { Body, Controller, Delete, Get, Param, Patch, Post, Query } from "@nestj
 import type {
   ConversationRecord,
   CreateProjectBackupRequest,
+  ImportProjectLocalFilesRequest,
+  ImportProjectLocalFilesResult,
   ProjectBackupImpact,
   ProjectBackupRecord,
   ProjectBackupVerifyResult,
@@ -9,18 +11,31 @@ import type {
   ProjectBindingUpdateRequest,
   ProjectCreateRequest,
   ProjectDetail,
+  ProjectLocalFilesResponse,
   ProjectUpdateRequest,
   ProjectView,
   RestoreProjectBackupRequest,
+  SaveProjectDeliverablesRequest,
+  SaveProjectDeliverablesResult,
+  WorkspaceDirectoryBrowseRequest,
+  WorkspaceDirectoryBrowseResult,
+  WorkspaceDirectoryCreateRequest,
+  WorkspaceDirectoryCreateResult,
+  WorkspaceDirectoryPrepareRequest,
+  WorkspaceDirectoryPrepareResult,
 } from "@agent-in-box/protocol";
 import { ProjectBackupService } from "./project-backup.service";
+import { ProjectLocalFilesService } from "./project-local-files.service";
 import { ProjectService } from "./project.service";
+import { TargetWorkspaceService } from "./target-workspace.service";
 
 @Controller("/api/v1/projects")
 export class ProjectController {
   constructor(
     private readonly projects: ProjectService,
     private readonly backups: ProjectBackupService,
+    private readonly workspace: TargetWorkspaceService,
+    private readonly localFiles: ProjectLocalFilesService,
   ) {}
 
   @Get()
@@ -83,6 +98,54 @@ export class ProjectController {
     @Body() body: { title?: string },
   ): Promise<ConversationRecord> {
     return this.projects.createConversation(id, body?.title ?? "");
+  }
+
+  @Post(":id/targets/:targetId/directories/browse")
+  browseTargetDirectories(
+    @Param("id") id: string,
+    @Param("targetId") targetId: string,
+    @Body() body: WorkspaceDirectoryBrowseRequest,
+  ): Promise<WorkspaceDirectoryBrowseResult> {
+    return this.workspace.browse(id, targetId, body ?? {});
+  }
+
+  @Post(":id/targets/:targetId/directories")
+  createTargetDirectory(
+    @Param("id") id: string,
+    @Param("targetId") targetId: string,
+    @Body() body: WorkspaceDirectoryCreateRequest,
+  ): Promise<WorkspaceDirectoryCreateResult> {
+    return this.workspace.createDirectory(id, targetId, body ?? { parentPath: "", name: "" });
+  }
+
+  @Post(":id/targets/:targetId/directories/prepare")
+  prepareTargetDirectory(
+    @Param("id") id: string,
+    @Param("targetId") targetId: string,
+    @Body() body: WorkspaceDirectoryPrepareRequest,
+  ): Promise<WorkspaceDirectoryPrepareResult> {
+    return this.workspace.prepareSelected(id, targetId, body ?? { path: "" });
+  }
+
+  @Get(":id/local-files")
+  listLocalFiles(@Param("id") id: string): Promise<ProjectLocalFilesResponse> {
+    return this.localFiles.listLocalFiles(id);
+  }
+
+  @Post(":id/local-files/import")
+  importLocalFiles(
+    @Param("id") id: string,
+    @Body() body: ImportProjectLocalFilesRequest,
+  ): Promise<ImportProjectLocalFilesResult> {
+    return this.localFiles.importLocalFiles(id, body ?? { names: [] });
+  }
+
+  @Post(":id/deliverables/save")
+  saveDeliverables(
+    @Param("id") id: string,
+    @Body() body: SaveProjectDeliverablesRequest,
+  ): Promise<SaveProjectDeliverablesResult> {
+    return this.localFiles.saveDeliverables(id, body ?? { items: [] });
   }
 
   @Get(":id/backups")

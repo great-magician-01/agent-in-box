@@ -89,6 +89,7 @@ export class TaskFileService {
         guestPath,
         sha256: file.sha256,
         sizeBytes: file.size_bytes,
+        projectId: task.project_id,
       });
       await this.db
         .updateTable("task_attachments")
@@ -151,7 +152,13 @@ export class TaskFileService {
 
     const stagingDirectory = path.join(this.database.layout.artifacts, ".staging", randomUUID());
     const stagedPath = path.join(stagingDirectory, name);
-    const vmId = await inputTaskVm(this.db, taskId);
+    const taskRow = await this.db
+      .selectFrom("tasks")
+      .select(["id", "vm_id", "project_id"])
+      .where("id", "=", taskId)
+      .executeTakeFirst();
+    if (!taskRow) throw new PersistenceError("not_found", `任务不存在：${taskId}`);
+    const vmId = taskRow.vm_id;
     try {
       await mkdir(stagingDirectory, { recursive: true, mode: 0o700 });
       await this.guest.downloadFile(vmId, {
@@ -160,6 +167,7 @@ export class TaskFileService {
         sha256,
         sizeBytes: input.sizeBytes,
         maxBytes,
+        projectId: taskRow.project_id,
       });
     } catch (error) {
       await rm(stagingDirectory, { recursive: true, force: true }).catch(() => undefined);
@@ -322,14 +330,4 @@ function withinRoot(root: string, candidate: string): string {
 
 function guestBaseName(value: string): string {
   return value.replace(/\\/g, "/").split("/").pop() || "artifact";
-}
-
-async function inputTaskVm(db: Kysely<DatabaseSchema>, taskId: string): Promise<string> {
-  const task = await db
-    .selectFrom("tasks")
-    .select("vm_id")
-    .where("id", "=", taskId)
-    .executeTakeFirst();
-  if (!task) throw new PersistenceError("not_found", `任务不存在：${taskId}`);
-  return task.vm_id;
 }

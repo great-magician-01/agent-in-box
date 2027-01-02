@@ -9,7 +9,11 @@
 
 import net from "node:net";
 import os from "node:os";
-import { isGuestVolumeRoot, normalizeGuestWorkspacePath } from "@agent-in-box/domain";
+import {
+  defaultIsolatedWorkspacePath,
+  isGuestVolumeRoot,
+  normalizeGuestWorkspacePath,
+} from "@agent-in-box/domain";
 import type {
   GuestAgentCapabilities,
   ProjectDetail,
@@ -87,9 +91,6 @@ const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
 const MAX_WAIT_TIMEOUT_MS = 120_000;
 const POLL_INTERVAL_MS = 1_000;
 const MAX_TOOL_TEXT = 500;
-
-const DEFAULT_LINUX_WORKSPACE = "/home/aib-worker/workspace";
-const DEFAULT_WINDOWS_WORKSPACE = "C:\\agent-workspace";
 
 /** Paths below these prefixes are never valid project workspaces. */
 const FORBIDDEN_POSIX_SUBTREES = [
@@ -960,7 +961,7 @@ function ensureProjectWorkspace(deps: RouterEnvironmentToolDeps): RouterWorkerTo
     definition: {
       name: "ensure_project_workspace",
       description:
-        "Idempotently ensure a project-to-target workspace binding. Existing binding directories are NEVER modified by the model (only isPrimary can be promoted). For a NEW SSH binding, guestWorkspacePath must equal the target's explicitly configured default workspace or be a safe subdirectory inside it (no adjacent prefixes, .., dot segments, repeated slashes or hidden credential directories such as .ssh/.aws); if the target lacks a safe default workspace root, this refuses with instructions for the user to configure it in SSH Settings. Never unbinds targets or widens additionalAllowedRoots.",
+        "Idempotently ensure a project-to-target workspace binding. Existing binding directories are NEVER modified by the model (only isPrimary can be promoted). When guestWorkspacePath is omitted on a NEW binding, a per-project isolated subdirectory is created (under /home/aib-worker/workspace/projects for Linux VM, or under the target's explicitly configured default workspace for SSH). Explicit guestWorkspacePath for a NEW SSH binding must equal the target's explicitly configured default workspace or be a safe subdirectory inside it (no adjacent prefixes, .., dot segments, repeated slashes or hidden credential directories such as .ssh/.aws); if the target lacks a safe default workspace root, this refuses with instructions for the user to configure it in SSH Settings. Never unbinds targets or widens additionalAllowedRoots.",
       parameters: {
         type: "object",
         properties: targetIdProperties({
@@ -968,7 +969,7 @@ function ensureProjectWorkspace(deps: RouterEnvironmentToolDeps): RouterWorkerTo
           guestWorkspacePath: {
             type: "string",
             description:
-              "Optional guest directory. For SSH: target default workspace or its safe subdirectory (new binding only). For existing bindings: must match the already-bound path or be omitted.",
+              "Optional guest directory; omit to create a per-project isolated directory. For SSH: must stay inside target's default workspace root (new binding only). For existing bindings: must match the already-bound path or be omitted.",
           },
           isPrimary: {
             type: "boolean",
@@ -1941,7 +1942,16 @@ async function ensureWorkspaceForProject(
   if (isSsh) {
     const authorizedRoot = requireSshAuthorizedRoot(targetDefaultWorkspace, record.osFamily);
     if (input.guestWorkspacePath === undefined) {
-      normalizedPath = authorizedRoot;
+      normalizedPath = validateSafeWorkspacePath(
+        defaultIsolatedWorkspacePath({
+          projectId: input.projectId,
+          projectName: project.project.name,
+          osFamily: record.osFamily,
+          targetKind: "ssh",
+          targetDefaultWorkspacePath: authorizedRoot,
+        }),
+        record.osFamily,
+      );
     } else {
       const requested = validateSafeWorkspacePath(input.guestWorkspacePath, record.osFamily);
       if (!isPathEqualOrWithin(authorizedRoot, requested)) {
@@ -2044,15 +2054,33 @@ function requireSshAuthorizedRoot(rawRoot: string | null | undefined, osFamily: 
 }
 
 function defaultLocalVmWorkspace(project: ProjectDetail, osFamily: string): string {
-  const projectDefault = project.project.workspaceConfig.defaultGuestWorkspacePath;
-  if (typeof projectDefault === "string") {
-    try {
-      return validateSafeWorkspacePath(projectDefault, osFamily);
-    } catch {
-      // Fall through to the safe OS-specific default below.
-    }
+  try {
+    return validateSafeWorkspacePath(
+      defaultIsolatedWorkspacePath({
+        projectId: project.project.id,
+        projectName: project.project.name,
+        osFamily,
+        targetKind: "vm",
+        legacyDefaultGuestWorkspacePath:
+          project.project.workspaceConfig.defaultGuestWorkspacePath ?? null,
+      }),
+      osFamily,
+    );
+  } catch {
+    return osFamily === "windows"
+      ? defaultIsolatedWorkspacePath({
+          projectId: project.project.id,
+          projectName: null,
+          osFamily: "windows",
+          targetKind: "vm",
+        })
+      : defaultIsolatedWorkspacePath({
+          projectId: project.project.id,
+          projectName: null,
+          osFamily: "linux",
+          targetKind: "vm",
+        });
   }
-  return osFamily === "windows" ? DEFAULT_WINDOWS_WORKSPACE : DEFAULT_LINUX_WORKSPACE;
 }
 
 function validateSafeWorkspacePath(value: unknown, osFamily: string): string {

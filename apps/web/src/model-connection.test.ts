@@ -94,7 +94,7 @@ describe("modelConnection helpers", () => {
     });
     expect(capabilitySummaryLines({ supportsImage: false })).toMatchObject({
       tools: "工具调用：未实测",
-      image: "图片输入：未声明（按文本模型配置）",
+      image: "图片输入：未声明（按纯文本模型处理）",
     });
   });
 });

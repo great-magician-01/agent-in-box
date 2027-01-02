@@ -44,4 +44,26 @@ describe("application routes", () => {
   it("does not throw for a malformed escape sequence", () => {
     expect(parseRoute("#/tasks/%E0%A4%A").taskId).toBeNull();
   });
+
+  it("parses hash query parameters without changing path parsing", () => {
+    const route = parseRoute("#/tasks/task-1?project=project-1&scope=active&search=整理");
+    expect(route.view).toBe("tasks");
+    expect(route.taskId).toBe("task-1");
+    expect(route.query).toEqual({ project: "project-1", scope: "active", search: "整理" });
+    expect(parseRoute("#/tasks/task-1").query).toEqual({});
+    expect(parseRoute("#/tasks?empty=&scope=active").query).toEqual({ scope: "active" });
+  });
+
+  it("serialises a non-empty query in stable key order after the path", () => {
+    const route = {
+      ...routeFor("tasks", "task-1"),
+      query: { scope: "active", project: "项目 1", search: "a&b" },
+    };
+    const hash = routeHash(route);
+    expect(hash).toBe("#/tasks/task-1?project=%E9%A1%B9%E7%9B%AE%201&scope=active&search=a%26b");
+    expect(parseRoute(hash)).toEqual(route);
+    expect(routeHash(routeFor("tasks", "task-1"))).toBe("#/tasks/task-1");
+    expect(DEFAULT_ROUTE.query).toEqual({});
+    expect(routeFor("tasks").query).toEqual({});
+  });
 });

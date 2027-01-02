@@ -180,10 +180,10 @@ describe("ModelSettings shared connection form", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /编辑/ }));
     fireEvent.click(screen.getByText("高级设置"));
-    expect((screen.getByLabelText("直连 Worker 凭据") as HTMLElement).textContent).toContain(
-      "可签发子密钥",
-    );
-    chooseOption("直连 Worker 凭据", "仅主密钥");
+    expect(
+      (screen.getByLabelText("直连 Worker 时的密钥用法") as HTMLElement).textContent,
+    ).toContain("可签发子密钥");
+    chooseOption("直连 Worker 时的密钥用法", "只用主密钥");
     validateSave();
 
     await waitFor(() => expect(mocks.upsertModelProvider).toHaveBeenCalledTimes(1));
@@ -358,9 +358,7 @@ describe("ModelSettings shared connection form", () => {
     render(<ModelSettings bridge={null} />);
     await screen.findByText("1 套配置");
     fireEvent.click(screen.getByRole("button", { name: "编辑" }));
-    expect(screen.getByText(/首版只支持隧道模式，禁止直连档案/).textContent).toContain(
-      "不读取也不发送密钥",
-    );
+    expect(screen.getByText(/只能通过本机隧道访问/).textContent).toContain("不读取也不发送密钥");
   });
 
   it("disables key entry without a desktop bridge and allows non-key saving", async () => {
@@ -410,6 +408,37 @@ describe("ModelSettings shared connection form", () => {
     expect(await screen.findByText(/请输入阿里云百炼业务空间 ID/)).toBeTruthy();
     expect(mocks.validateModelDraft).not.toHaveBeenCalled();
     expect(screen.getByLabelText("百炼业务空间 ID")).toBeTruthy();
+  });
+
+  it("asks before discarding unsaved editor changes and keeps the draft when continuing", async () => {
+    render(<ModelSettings bridge={null} />);
+    fireEvent.click(await screen.findByText("添加服务商"));
+
+    // A clean editor closes without confirmation.
+    fireEvent.click(screen.getByRole("button", { name: "收起" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("button", { name: /添加服务商/ })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /添加服务商/ }));
+    fill("Base URL", "https://draft.example.org/v1");
+    fireEvent.click(screen.getByRole("button", { name: "收起" }));
+
+    const confirm = await screen.findByRole("dialog");
+    expect(confirm.textContent).toContain("放弃未保存的修改");
+    // 继续编辑 keeps the typed draft in place.
+    fireEvent.click(within(confirm).getByRole("button", { name: "继续编辑" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect((screen.getByLabelText("Base URL") as HTMLInputElement).value).toBe(
+      "https://draft.example.org/v1",
+    );
+
+    // The form's own 取消 button shares the same confirmation path.
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    const confirmAgain = await screen.findByRole("dialog");
+    fireEvent.click(within(confirmAgain).getByRole("button", { name: "放弃修改" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.queryByLabelText("Base URL")).toBeNull();
+    expect(screen.getByRole("button", { name: /添加服务商/ })).toBeTruthy();
   });
 });
 
@@ -470,7 +499,7 @@ describe("ModelSettings discovery and model list", () => {
     expect(screen.getByTestId("model-discovered-list").textContent).toContain("fresh-model");
     fill("API Key", "third-secret");
     expect(screen.queryByTestId("model-discovered-list")).toBeNull();
-    expect(screen.getByTestId("model-discover-button").textContent).toContain("拉取模型");
+    expect(screen.getByTestId("model-discover-button").textContent).toContain("获取模型列表");
   });
 
   it("uses saved key for unchanged provider discovery without prompting", async () => {
@@ -530,12 +559,19 @@ describe("ModelSettings discovery and model list", () => {
 
     fireEvent.click(screen.getByText("高级设置"));
     fireEvent.click(screen.getByLabelText("展开模型 1 的参数与 Token 上限"));
-    const context = within(screen.getByRole("group", { name: "上下文窗口快捷选择" }));
-    const output = within(screen.getByRole("group", { name: "最大输出快捷选择" }));
+    const context = within(screen.getByRole("group", { name: "上下文长度快捷选择" }));
+    const output = within(screen.getByRole("group", { name: "单次回复上限快捷选择" }));
+    // Technical field names stay available as titles only.
+    expect(screen.getByLabelText("上下文长度（单位 token）").getAttribute("title")).toContain(
+      "contextWindow",
+    );
+    expect(screen.getByLabelText("单次回复上限（单位 token）").getAttribute("title")).toContain(
+      "maxTokens",
+    );
     fireEvent.click(context.getByRole("button", { name: "128K" }));
     fireEvent.click(output.getByRole("button", { name: "256K" }));
     validateSave();
-    expect(await screen.findByText(/不能超过上下文窗口/)).toBeTruthy();
+    expect(await screen.findByText(/不能超过上下文长度/)).toBeTruthy();
     expect(save).not.toHaveBeenCalled();
     expect(mocks.validateModelDraft).not.toHaveBeenCalled();
 
@@ -635,7 +671,7 @@ describe("ModelSettings default model selection", () => {
     await screen.findByText("1 套配置");
 
     fireEvent.click(screen.getByRole("button", { name: "保存并应用" }));
-    expect(await screen.findByText(/请选择 Router Provider 和模型/)).toBeTruthy();
+    expect(await screen.findByText(/请选择 Router 服务商和模型/)).toBeTruthy();
     expect(mocks.updateModelConfiguration).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: "仅保存 Worker 默认" }));

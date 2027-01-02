@@ -198,8 +198,19 @@ describe("SshSettings", () => {
 
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("SHA256:fullfingerprintvalue")).toBeTruthy();
+    // Plain-language lead; the man-in-the-middle explanation stays collapsed.
+    expect(dialog.textContent).toContain("这是第一次连接这台主机");
+    const why = within(dialog).getByText("为什么要核对指纹？").closest("details") as HTMLElement;
+    expect(why.hasAttribute("open")).toBe(false);
+    expect(why.textContent).toContain("中间人攻击");
+    // Safe default: initial focus lands on 取消; both actions stay reachable.
+    const cancelButton = within(dialog).getByRole("button", { name: "取消" });
+    expect(document.activeElement).toBe(cancelButton);
+    expect((cancelButton as HTMLButtonElement).disabled).toBe(false);
+    const trustButton = within(dialog).getByRole("button", { name: "确认并信任此指纹" });
+    expect((trustButton as HTMLButtonElement).disabled).toBe(false);
 
-    fireEvent.click(within(dialog).getByRole("button", { name: "确认并信任此指纹" }));
+    fireEvent.click(trustButton);
     await waitFor(() => expect(mocks.confirmSshHostKey).toHaveBeenCalledWith("c1"));
     await waitFor(() => expect(mocks.testSshProfile).toHaveBeenCalledTimes(2));
     expect(await screen.findByText(/glibc/)).toBeTruthy();

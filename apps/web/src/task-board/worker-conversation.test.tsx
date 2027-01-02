@@ -110,8 +110,8 @@ function pendingApproval(): CuaApprovalRecord {
     actionType: "click",
     contextSummary: "点击桌面上的安装确认按钮",
     status: "pending",
-    requestedAt: "2026-01-01T00:00:00.000Z",
-    expiresAt: "2026-01-01T00:05:00.000Z",
+    requestedAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
     resolvedAt: null,
     resolvedBy: null,
     resolutionNote: null,
@@ -206,11 +206,20 @@ describe("WorkerConversation prompts and approval entry points", () => {
     expect(screen.getByText("是否允许删除旧日志目录")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "批准操作" }));
+    expect(api.approveApproval).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "确认批准" }));
     await waitFor(() =>
       expect(api.approveApproval).toHaveBeenCalledWith("ap-1", expect.any(String)),
     );
+    await waitFor(() =>
+      expect((screen.getByRole("button", { name: /批准决策/ }) as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    );
 
     fireEvent.click(screen.getByRole("button", { name: /批准决策/ }));
+    expect(api.resolveTaskDecision).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: /确认批准/ }));
     await waitFor(() =>
       expect(api.resolveTaskDecision).toHaveBeenCalledWith(
         "task-1",

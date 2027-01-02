@@ -1,6 +1,7 @@
 import type { TaskStreamState, VmInstanceView, VmListResponse } from "@agent-in-box/protocol";
 import { Plus, Server, Sparkles, Terminal as TerminalIcon } from "lucide-react";
 import { EmptyState, ErrorState, LoadingState, ScrollArea } from "../ui";
+import { QUICK_PREPARE_LABEL } from "./types";
 import { VmListItem } from "./VmListItem";
 
 export function VmListPane({
@@ -14,8 +15,9 @@ export function VmListPane({
   selectedVmId,
   retryVms,
   openManualCreate,
-  triggerQuickCreate,
-  quickInProgress,
+  triggerQuickPrepare,
+  quickPrepareDisabledReason = null,
+  quickPrepareBusy = false,
   selectVm,
   onAddSsh,
 }: {
@@ -29,8 +31,9 @@ export function VmListPane({
   selectedVmId: string;
   retryVms(): Promise<void>;
   openManualCreate(): void;
-  triggerQuickCreate(): void;
-  quickInProgress: boolean;
+  triggerQuickPrepare(): void;
+  quickPrepareDisabledReason?: string | null;
+  quickPrepareBusy?: boolean;
   selectVm(view: VmInstanceView): void;
   onAddSsh?: () => void;
 }): React.JSX.Element {
@@ -69,7 +72,7 @@ export function VmListPane({
           title={supervisorAvailable ? "还没有虚拟机" : "虚拟机服务未连接"}
           description={
             supervisorAvailable
-              ? "创建后不会自动启动；确认配置后再手动启动。"
+              ? "创建后可随时启动；「创建并启动」会立即开始初始化。"
               : "连接本地服务后即可创建和启动虚拟机。"
           }
           icon={<Server />}
@@ -77,21 +80,24 @@ export function VmListPane({
             <>
               <button
                 type="button"
+                className="primary"
+                onClick={triggerQuickPrepare}
+                disabled={
+                  !supervisorAvailable || Boolean(quickPrepareDisabledReason) || quickPrepareBusy
+                }
+                title={quickPrepareDisabledReason ?? undefined}
+              >
+                <Sparkles aria-hidden="true" />
+                {QUICK_PREPARE_LABEL}
+              </button>
+              <button
+                type="button"
                 className="secondary"
                 onClick={() => openManualCreate()}
                 disabled={!supervisorAvailable}
               >
                 <Plus aria-hidden="true" />
-                新建虚拟机
-              </button>
-              <button
-                type="button"
-                className="ghost"
-                onClick={triggerQuickCreate}
-                disabled={!supervisorAvailable || quickInProgress}
-              >
-                <Sparkles aria-hidden="true" />
-                一键创建
+                自定义创建
               </button>
               {onAddSsh ? (
                 <button type="button" className="secondary" onClick={onAddSsh}>

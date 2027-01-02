@@ -42,8 +42,11 @@ interface DashboardOverviewProps {
   controlPlaneState: ControlPlaneState | null;
   tasks: TaskBoardSnapshot | null;
   vms: VmListResponse | null;
+  tasksError: string | null;
+  vmsError: string | null;
   error: string | null;
   onRetry(): void;
+  onRetryAggregates(): void;
   onNavigate(view: string): void;
   onOpenSettings(section: SettingsSection): void;
 }
@@ -56,8 +59,11 @@ export function DashboardOverview({
   controlPlaneState,
   tasks,
   vms,
+  tasksError,
+  vmsError,
   error,
   onRetry,
+  onRetryAggregates,
   onNavigate,
   onOpenSettings,
 }: DashboardOverviewProps): React.JSX.Element {
@@ -101,6 +107,12 @@ export function DashboardOverview({
   const feed = [...(tasks?.tasks ?? [])]
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, 5);
+  const aggregateError =
+    tasksError || vmsError
+      ? [
+          ...new Set([tasksError, vmsError].filter((value): value is string => Boolean(value))),
+        ].join("；")
+      : null;
   const virtualizationCheck = checks.find((check) => check.id === "cpu_virtualization");
   const policy = settings?.resourcePolicy;
   const checkTone =
@@ -187,14 +199,20 @@ export function DashboardOverview({
                   虚拟机
                 </span>
                 <span className="t-val">
-                  {vms && vmServiceReady ? runningVms + " / " + totalVms + " 运行" : "暂不可用"}
+                  {vmsError
+                    ? "读取失败"
+                    : vms && vmServiceReady
+                      ? runningVms + " / " + totalVms + " 运行"
+                      : "暂不可用"}
                 </span>
-                <span className="t-sub">
-                  {vms
-                    ? vmServiceReady
-                      ? vmNames || "尚未创建虚拟机"
-                      : "虚拟机服务暂不可用"
-                    : "无法读取虚拟机列表"}
+                <span className="t-sub" title={vmsError ?? undefined}>
+                  {vmsError
+                    ? vmsError
+                    : vms
+                      ? vmServiceReady
+                        ? vmNames || "尚未创建虚拟机"
+                        : "虚拟机服务暂不可用"
+                      : "无法读取虚拟机列表"}
                 </span>
               </button>
 
@@ -203,15 +221,29 @@ export function DashboardOverview({
                   <ListChecks aria-hidden="true" />
                   任务
                 </span>
-                <span className="t-val">{tasks ? activeTasks.length + " 进行中" : "暂不可用"}</span>
-                <span className="t-sub">
-                  {tasks
-                    ? approvalTasks.length + " 待审批 · " + queuedTasks.length + " 排队"
-                    : "无法读取任务列表"}
+                <span className="t-val">
+                  {tasksError ? "读取失败" : tasks ? activeTasks.length + " 进行中" : "暂不可用"}
+                </span>
+                <span className="t-sub" title={tasksError ?? undefined}>
+                  {tasksError
+                    ? tasksError
+                    : tasks
+                      ? approvalTasks.length + " 待审批 · " + queuedTasks.length + " 排队"
+                      : "无法读取任务列表"}
                 </span>
               </button>
             </div>
-            <p className="overview-note muted small">点击任意磁贴可直达对应页面。</p>
+            {aggregateError ? (
+              <div className="overview-error" role="alert">
+                <AlertTriangle aria-hidden="true" />
+                <span className="overview-error-text">部分状态读取失败：{aggregateError}</span>
+                <button type="button" className="secondary sm" onClick={onRetryAggregates}>
+                  重试
+                </button>
+              </div>
+            ) : (
+              <p className="overview-note muted small">点击任意磁贴可直达对应页面。</p>
+            )}
 
             <div className="cols-2">
               <section className="card" aria-labelledby="overview-resources-title">
@@ -302,7 +334,7 @@ export function DashboardOverview({
               </section>
             </div>
 
-            {tasks && (
+            {(tasks !== null || tasksError !== null) && (
               <section className="card" aria-labelledby="overview-activity-title">
                 <div className="card-h">
                   <History aria-hidden="true" />
@@ -313,7 +345,13 @@ export function DashboardOverview({
                   </button>
                 </div>
                 <div className="card-b tight">
-                  {feed.length === 0 ? (
+                  {tasksError ? (
+                    <ErrorState
+                      title="读取最近活动失败"
+                      message={tasksError}
+                      onRetry={onRetryAggregates}
+                    />
+                  ) : feed.length === 0 ? (
                     <EmptyState
                       icon={<History aria-hidden="true" />}
                       title="暂无最近活动"

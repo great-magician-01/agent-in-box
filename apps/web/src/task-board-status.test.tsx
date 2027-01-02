@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TaskBoardItem, TaskBoardSnapshot } from "@agent-in-box/protocol";
 import { TASK_STATUS_LABELS } from "./format";
 import { TaskStatusPill } from "./task-board/TaskStatusPill";
@@ -73,8 +73,14 @@ function FilterHarness({ board }: { board: TaskBoardSnapshot }): React.JSX.Eleme
   );
 }
 
+beforeEach(() => {
+  window.history.replaceState(null, "", "#/tasks");
+});
+
 afterEach(() => {
   cleanup();
+  window.history.replaceState(null, "", "#/tasks");
+  vi.restoreAllMocks();
 });
 
 describe("cloud-offline task statuses in the web UI", () => {
@@ -133,5 +139,41 @@ describe("cloud-offline task statuses in the web UI", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /全部/ }));
     expect(screen.getAllByRole("listitem")).toHaveLength(3);
+  });
+});
+
+describe("task board filters in the URL", () => {
+  it("writes scope changes with replaceState and never pushes history", () => {
+    const pushState = vi.spyOn(window.history, "pushState");
+    const board = snapshot([
+      boardTask("task-offline", "disconnected", "离线继续执行的任务"),
+      boardTask("task-running", "running", "运行中的任务"),
+    ]);
+    render(<FilterHarness board={board} />);
+    expect(screen.getAllByRole("listitem")).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole("button", { name: /失联/ }));
+    expect(window.location.hash).toBe("#/tasks?scope=disconnected");
+    expect(screen.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      "离线继续执行的任务",
+    ]);
+    expect(pushState).not.toHaveBeenCalled();
+  });
+
+  it("restores filters from the hash query and drops ids missing from the board", async () => {
+    window.history.replaceState(null, "", "#/tasks?scope=disconnected&project=gone&search=离线");
+    const board = snapshot([
+      boardTask("task-offline", "disconnected", "离线继续执行的任务"),
+      boardTask("task-running", "running", "运行中的任务"),
+    ]);
+    render(<FilterHarness board={board} />);
+    expect(screen.getByRole("button", { name: /失联/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      "离线继续执行的任务",
+    ]);
+
+    await waitFor(() => expect(window.location.hash).not.toContain("project="));
+    expect(window.location.hash).toContain("scope=disconnected");
+    expect(window.location.hash).toContain("search=");
   });
 });

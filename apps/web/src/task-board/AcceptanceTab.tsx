@@ -150,6 +150,7 @@ export function AcceptanceTab({
   const [criterionBusyId, setCriterionBusyId] = useState<string | null>(null);
   const [reviewError, setReviewError] = useState<string | null>(null);
   const [reviewSuccess, setReviewSuccess] = useState<string | null>(null);
+  const [confirmReject, setConfirmReject] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -254,6 +255,7 @@ export function AcceptanceTab({
       })
       .finally(() => {
         setReviewBusy(false);
+        setConfirmReject(false);
       });
   };
 
@@ -459,13 +461,34 @@ export function AcceptanceTab({
               >
                 {reviewBusy ? "提交中…" : "验收通过"}
               </button>
-              <button
-                type="button"
-                disabled={reviewBusy || completionUnreachable}
-                onClick={() => submitHumanReview("rejected")}
-              >
-                拒绝并返工
-              </button>
+              {confirmReject ? (
+                <>
+                  <button
+                    type="button"
+                    className="danger sm"
+                    disabled={reviewBusy || completionUnreachable}
+                    onClick={() => submitHumanReview("rejected")}
+                  >
+                    确认拒绝并返工
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost sm"
+                    disabled={reviewBusy}
+                    onClick={() => setConfirmReject(false)}
+                  >
+                    取消
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={reviewBusy || completionUnreachable}
+                  onClick={() => setConfirmReject(true)}
+                >
+                  拒绝并返工
+                </button>
+              )}
             </div>
           </div>
         </section>

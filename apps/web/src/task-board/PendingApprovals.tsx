@@ -1,5 +1,5 @@
 /* eslint-disable react-hooks/set-state-in-effect -- approval and decision lists load asynchronously from server */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   isWorkspaceTraceActionType,
   type CuaApprovalRecord,
@@ -9,8 +9,11 @@ import { api, subscribeTaskEvents } from "../api";
 import { apiErrorMessage } from "../errorMessage";
 import { formatDate } from "../format";
 import { usePolling } from "../usePolling";
+import { ApprovalExpiry, useApprovalExpiry } from "./ApprovalExpiry";
 import { ACTION_TYPE_LABELS } from "./taskBoardModel";
 import { WorkspaceActionDetails } from "./WorkspaceActionDetails";
+
+type DecisionConfirmation = "approve" | "reject";
 
 function DecisionItem({
   decision,
@@ -22,6 +25,13 @@ function DecisionItem({
   onResolve(decisionId: string, approve: boolean, note?: string): void;
 }): React.JSX.Element {
   const [note, setNote] = useState("");
+  const [confirming, setConfirming] = useState<DecisionConfirmation | null>(null);
+
+  function submit(approve: boolean): void {
+    setConfirming(null);
+    onResolve(decision.id, approve, note.trim() || undefined);
+  }
+
   return (
     <div className="callout warn" data-testid={"decision-request-" + decision.id}>
       <strong>Worker 请求决策确认</strong>
@@ -44,24 +54,68 @@ function DecisionItem({
         />
       </label>
       <div className="flex wrap">
-        <button
-          type="button"
-          className="primary sm"
-          disabled={busy}
-          aria-label={"批准决策：" + decision.what.slice(0, 40)}
-          onClick={() => onResolve(decision.id, true, note.trim() || undefined)}
-        >
-          批准决策
-        </button>
-        <button
-          type="button"
-          className="danger sm"
-          disabled={busy}
-          aria-label={"拒绝决策：" + decision.what.slice(0, 40)}
-          onClick={() => onResolve(decision.id, false, note.trim() || undefined)}
-        >
-          拒绝决策
-        </button>
+        {confirming === "approve" ? (
+          <>
+            <button
+              type="button"
+              className="primary sm"
+              disabled={busy}
+              aria-label={"确认批准：" + decision.what.slice(0, 40)}
+              onClick={() => submit(true)}
+            >
+              确认批准
+            </button>
+            <button
+              type="button"
+              className="ghost sm"
+              disabled={busy}
+              onClick={() => setConfirming(null)}
+            >
+              取消
+            </button>
+          </>
+        ) : confirming === "reject" ? (
+          <>
+            <button
+              type="button"
+              className="danger sm"
+              disabled={busy}
+              aria-label={"确认拒绝：" + decision.what.slice(0, 40)}
+              onClick={() => submit(false)}
+            >
+              确认拒绝
+            </button>
+            <button
+              type="button"
+              className="ghost sm"
+              disabled={busy}
+              onClick={() => setConfirming(null)}
+            >
+              取消
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="primary sm"
+              disabled={busy}
+              aria-label={"批准决策：" + decision.what.slice(0, 40)}
+              onClick={() => setConfirming("approve")}
+            >
+              批准决策
+            </button>
+            <button
+              type="button"
+              className="danger sm"
+              disabled={busy}
+              aria-label={"拒绝决策：" + decision.what.slice(0, 40)}
+              onClick={() => setConfirming("reject")}
+            >
+              拒绝决策
+            </button>
+          </>
+        )}
         <span className="xs muted">请求于 {formatDate(decision.createdAt)}</span>
       </div>
     </div>
@@ -87,6 +141,86 @@ export function PendingDecisionList({
   );
 }
 
+export type ApprovalConfirmation = "approve" | "reject";
+
+/**
+ * The one approval card: two-step approve and reject, one-shot scope and the
+ * live expiry. Every surface that resolves a CUA approval renders this.
+ */
+export function ApprovalCard({
+  approval,
+  busy,
+  confirming,
+  onConfirm,
+  onCancel,
+  onResolve,
+  extraAction,
+}: {
+  approval: CuaApprovalRecord;
+  busy: boolean;
+  confirming: ApprovalConfirmation | null;
+  onConfirm(action: ApprovalConfirmation): void;
+  onCancel(): void;
+  onResolve(approve: boolean): void;
+  /** Surface-specific action shown beside the buttons, hidden while confirming. */
+  extraAction?: ReactNode;
+}): React.JSX.Element {
+  const expiry = useApprovalExpiry(approval.expiresAt);
+  const disabled = busy || expiry.expired;
+  return (
+    <div className="approve" data-testid={"cua-approval-" + approval.id}>
+      <strong>Worker 请求执行敏感操作</strong>
+      <p>{approval.contextSummary}</p>
+      {isWorkspaceTraceActionType(approval.actionType) ? (
+        <WorkspaceActionDetails action={approval.action} />
+      ) : null}
+      <div className="flex wrap">
+        <span className="pill warn">
+          {ACTION_TYPE_LABELS[approval.actionType] ?? approval.actionType}
+        </span>
+        <span className="spacer" />
+        <span className="xs muted approval-scope">仅本次有效</span>
+        {confirming === null ? (
+          <>
+            <button
+              type="button"
+              className="primary sm"
+              disabled={disabled}
+              onClick={() => onConfirm("approve")}
+            >
+              批准操作
+            </button>
+            <button
+              type="button"
+              className="danger sm"
+              disabled={disabled}
+              onClick={() => onConfirm("reject")}
+            >
+              拒绝操作
+            </button>
+            {extraAction}
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              className={(confirming === "approve" ? "primary" : "danger") + " sm"}
+              disabled={disabled}
+              onClick={() => onResolve(confirming === "approve")}
+            >
+              {confirming === "approve" ? "确认批准" : "确认拒绝"}
+            </button>
+            <button type="button" className="ghost sm" disabled={busy} onClick={onCancel}>
+              取消
+            </button>
+          </>
+        )}
+      </div>
+      <ApprovalExpiry expiresAt={approval.expiresAt} state={expiry} />
+    </div>
+  );
+}
+
 /**
  * Self-contained approval + decision entry for a Worker task conversation.
  * Surfaces CUA / workspace approvals and decision requests for the Worker's
@@ -105,14 +239,17 @@ export function WorkerTaskApprovalsPanel({
   const [decisions, setDecisions] = useState<TaskDecisionRequestRecord[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [confirmRejectId, setConfirmRejectId] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState<{
+    id: string;
+    approve: boolean;
+  } | null>(null);
   const requestRef = useRef(0);
   const onChangedRef = useRef(onChanged);
   const [prevTaskId, setPrevTaskId] = useState(taskId);
   if (prevTaskId !== taskId) {
     // React-endorsed state reset during render when the target task switches.
     setPrevTaskId(taskId);
-    setConfirmRejectId(null);
+    setConfirming(null);
     setApprovals([]);
     setDecisions([]);
     setError(null);
@@ -172,7 +309,7 @@ export function WorkerTaskApprovalsPanel({
       setError(apiErrorMessage(cause, "处理审批失败，请稍后重试"));
     } finally {
       setBusy(false);
-      setConfirmRejectId(null);
+      setConfirming(null);
     }
   }
 
@@ -216,57 +353,19 @@ export function WorkerTaskApprovalsPanel({
           </p>
         ) : null}
         {approvals.map((approval) => (
-          <div className="approve" key={approval.id} data-testid={"cua-approval-" + approval.id}>
-            <strong>Worker 请求执行敏感操作</strong>
-            <p>{approval.contextSummary}</p>
-            {isWorkspaceTraceActionType(approval.actionType) ? (
-              <WorkspaceActionDetails action={approval.action} />
-            ) : null}
-            <div className="flex wrap">
-              <span className="pill warn">
-                {ACTION_TYPE_LABELS[approval.actionType] ?? approval.actionType}
-              </span>
-              <span className="spacer" />
-              <button
-                type="button"
-                className="primary sm"
-                disabled={busy}
-                onClick={() => void resolveApproval(approval.id, true)}
-              >
-                批准操作
-              </button>
-              {confirmRejectId === approval.id ? (
-                <>
-                  <button
-                    type="button"
-                    className="danger sm"
-                    disabled={busy}
-                    onClick={() => void resolveApproval(approval.id, false)}
-                  >
-                    确认拒绝
-                  </button>
-                  <button
-                    type="button"
-                    className="ghost sm"
-                    disabled={busy}
-                    onClick={() => setConfirmRejectId(null)}
-                  >
-                    取消
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  className="danger sm"
-                  disabled={busy}
-                  onClick={() => setConfirmRejectId(approval.id)}
-                >
-                  拒绝操作
-                </button>
-              )}
-            </div>
-            <span className="xs muted">有效期至 {formatDate(approval.expiresAt)}</span>
-          </div>
+          <ApprovalCard
+            key={approval.id}
+            approval={approval}
+            busy={busy}
+            confirming={
+              confirming?.id === approval.id ? (confirming.approve ? "approve" : "reject") : null
+            }
+            onConfirm={(action) =>
+              setConfirming({ id: approval.id, approve: action === "approve" })
+            }
+            onCancel={() => setConfirming(null)}
+            onResolve={(approve) => void resolveApproval(approval.id, approve)}
+          />
         ))}
         <PendingDecisionList
           decisions={decisions}

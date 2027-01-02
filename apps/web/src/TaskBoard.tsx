@@ -118,8 +118,6 @@ export function TaskBoard({
     uploadTaskAttachments,
     cancelTarget,
     setCancelTarget,
-    rejectTarget,
-    setRejectTarget,
     createPanelRef,
     selectedVmId,
     selectedConversationId,
@@ -127,7 +125,6 @@ export function TaskBoard({
     run,
     createTask,
     confirmCancel,
-    confirmReject,
     closeCreate,
     openCreateTask,
     changeCreateProject,
@@ -155,6 +152,8 @@ export function TaskBoard({
     pendingApproval,
     pendingVerification,
     pendingDecisions,
+    pendingError,
+    pendingLoading,
     refreshPending,
     eventsLoadingOlder,
     eventPaging,
@@ -190,8 +189,9 @@ export function TaskBoard({
   }
 
   const hasTasks = (board?.tasks.length ?? 0) > 0;
+  const projectsMissing = board !== null && (board.projects?.length ?? 0) === 0;
   const resources = board?.resources ?? null;
-  const detailActionError = error && !createOpen && !cancelTarget && !rejectTarget ? error : null;
+  const detailActionError = error && !createOpen && !cancelTarget ? error : null;
   const overviewProvisioning = useMemo(() => {
     if (!detail) return null;
     const fromEvents = provisioningFromEvents(detail.events);
@@ -289,16 +289,23 @@ export function TaskBoard({
         title="任务"
         sub="每台虚拟机串行执行，不同虚拟机可以并行"
         actions={
-          <button
-            type="button"
-            className="primary"
-            disabled={!canCreate || busy}
-            title={canCreate ? undefined : "先选择一个未归档且已绑定虚拟机的项目"}
-            onClick={openCreateTask}
-          >
-            <Plus aria-hidden="true" />
-            新建任务
-          </button>
+          <>
+            {projectsMissing ? (
+              <span className="xs muted tasks-create-hint">还没有项目，请先创建项目</span>
+            ) : null}
+            <button
+              type="button"
+              className="primary"
+              disabled={projectsMissing || !canCreate || busy}
+              title={
+                projectsMissing || canCreate ? undefined : "先选择一个未归档且已绑定虚拟机的项目"
+              }
+              onClick={openCreateTask}
+            >
+              <Plus aria-hidden="true" />
+              新建任务
+            </button>
+          </>
         }
       />
 
@@ -419,11 +426,29 @@ export function TaskBoard({
         <PageBody className="tasks-empty-body">
           <div className="card">
             <EmptyState
-              title="还没有任务"
+              title={projectsMissing ? "还没有项目" : "还没有任务"}
               description={
-                canCreate
-                  ? "从主会话描述目标，或点击右上角「新建任务」为项目创建第一个任务。"
-                  : "先在项目页创建项目并绑定虚拟机，再回到这里新建任务。"
+                projectsMissing
+                  ? "先在项目页创建项目并绑定虚拟机，再回来新建任务。"
+                  : canCreate
+                    ? "从主会话描述目标，或点击「新建任务」为项目创建第一个任务。"
+                    : "先在项目页为项目绑定虚拟机，再回来新建任务。"
+              }
+              action={
+                projectsMissing ? (
+                  <button type="button" className="primary" onClick={() => onOpenProject("")}>
+                    创建项目
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={!canCreate || busy}
+                    onClick={openCreateTask}
+                  >
+                    新建任务
+                  </button>
+                )
               }
             />
           </div>
@@ -644,6 +669,8 @@ export function TaskBoard({
                     pendingApproval={pendingApproval}
                     pendingVerification={pendingVerification}
                     pendingDecisions={pendingDecisions}
+                    pendingError={pendingError}
+                    pendingLoading={pendingLoading}
                     provisioning={overviewProvisioning}
                     workers={board?.workers ?? []}
                     onProject={() => jumpToProject(detail.task.projectId)}
@@ -666,9 +693,15 @@ export function TaskBoard({
                         onRetryTaskDetail();
                       });
                     }}
-                    onReject={(approvalId, summary) => {
-                      setError(null);
-                      setRejectTarget({ id: approvalId, summary });
+                    onReject={(approvalId) => {
+                      // The shared approval card already asked for confirmation.
+                      void run(
+                        () => api.rejectApproval(approvalId, "界面拒绝"),
+                        "已拒绝这次操作",
+                      ).then(() => {
+                        refreshPending();
+                        onRetryTaskDetail();
+                      });
                     }}
                     onResolveHuman={(verificationId) => {
                       void run(
@@ -679,6 +712,7 @@ export function TaskBoard({
                         onRetryTaskDetail();
                       });
                     }}
+                    onRetryPending={refreshPending}
                     onResolveDecision={(decisionId, approve, note) => {
                       void run(
                         () =>
@@ -856,24 +890,6 @@ export function TaskBoard({
         onConfirm={() => void confirmCancel()}
       >
         {cancelTarget ? <p className="tasks-confirm-target">「{cancelTarget.objective}」</p> : null}
-        {error ? <ErrorState message={error} /> : null}
-      </ConfirmDialog>
-
-      <ConfirmDialog
-        open={rejectTarget !== null}
-        title="拒绝这次操作？"
-        description="拒绝后 Worker 会停止这次操作。"
-        confirmLabel="拒绝操作"
-        cancelLabel="再想想"
-        danger
-        busy={busy}
-        onCancel={() => {
-          setRejectTarget(null);
-          setError(null);
-        }}
-        onConfirm={() => void confirmReject()}
-      >
-        {rejectTarget ? <p className="tasks-confirm-target">{rejectTarget.summary}</p> : null}
         {error ? <ErrorState message={error} /> : null}
       </ConfirmDialog>
     </Page>

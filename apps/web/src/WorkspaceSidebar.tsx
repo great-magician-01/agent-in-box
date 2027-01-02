@@ -31,12 +31,21 @@ import {
   type ThemePreference,
 } from "./theme";
 import { useModalFocus } from "./useModalFocus";
+import { workerLabelParts, workerLabelText } from "./workerLabel";
+import "./WorkspaceSidebar.css";
+
+interface PendingCounts {
+  pendingApprovals: number;
+  pendingInputs: number;
+}
 
 interface WorkspaceSidebarProps {
   view: AppView;
   selectedWorkerId: string | null;
   revision: number;
   modal: boolean;
+  /** False while the sidebar is collapsed/hidden: roster badges pause fetching. */
+  visible?: boolean;
   unreadCount: number;
   version: string | null;
   canLock: boolean;
@@ -69,6 +78,7 @@ export function WorkspaceSidebar({
   selectedWorkerId,
   revision,
   modal,
+  visible = true,
   unreadCount,
   version,
   canLock,
@@ -85,6 +95,9 @@ export function WorkspaceSidebar({
   const [conversationTitles, setConversationTitles] = useState<ReadonlyMap<string, string>>(
     new Map(),
   );
+  const [pendingByWorker, setPendingByWorker] = useState<ReadonlyMap<string, PendingCounts>>(
+    new Map(),
+  );
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -92,6 +105,7 @@ export function WorkspaceSidebar({
   const [theme, setTheme] = useState<ThemePreference>(() => getThemePreference());
   const loadInFlight = useRef(false);
   const loadQueued = useRef(false);
+  const visibleRef = useRef(visible);
   const expandedRef = useRef<Set<string>>(new Set());
   const titlesRequest = useRef(0);
   const sidebarRef = useModalFocus<HTMLElement>(modal, onCollapse);
@@ -139,10 +153,27 @@ export function WorkspaceSidebar({
       do {
         loadQueued.current = false;
         try {
-          const [allProjects, nextWorkers] = await Promise.all([api.projects(true), api.workers()]);
+          // Pending badges come from the roster; hidden sidebars skip that call.
+          const [allProjects, nextWorkers, roster] = await Promise.all([
+            api.projects(true),
+            api.workers(),
+            visibleRef.current ? api.activeRoster().catch(() => null) : Promise.resolve(null),
+          ]);
           const nextProjects = allProjects.filter((item) => item.project.archivedAt === null);
           setProjects(nextProjects);
           setWorkers(nextWorkers.filter((item) => item.worker.archivedAt === null));
+          if (roster) {
+            const pending = new Map<string, PendingCounts>();
+            for (const card of roster.workers) {
+              if (card.pendingApprovals > 0 || card.pendingInputs > 0) {
+                pending.set(card.workerId, {
+                  pendingApprovals: card.pendingApprovals,
+                  pendingInputs: card.pendingInputs,
+                });
+              }
+            }
+            setPendingByWorker(pending);
+          }
           setExpanded((current) => {
             if (current.size > 0) return current;
             return new Set(nextProjects.slice(0, 1).map((item) => item.project.id));
@@ -187,6 +218,13 @@ export function WorkspaceSidebar({
     void load();
     if (expandedRef.current.size > 0) void loadTitles([...expandedRef.current]);
   }, [load, revision, loadTitles]);
+
+  useEffect(() => {
+    const wasVisible = visibleRef.current;
+    visibleRef.current = visible;
+    // Becoming visible again catches up on roster badges skipped while hidden.
+    if (visible && !wasVisible) void load();
+  }, [visible, load]);
 
   useEffect(
     () =>
@@ -365,12 +403,24 @@ export function WorkspaceSidebar({
                           projectWorkers.map((worker) => {
                             const active = selectedWorkerId === worker.worker.id;
                             const status = worker.worker.status;
+                            const conversationTitle = conversationTitles.get(
+                              worker.worker.conversationId,
+                            );
+                            const label = workerLabelParts({
+                              workerId: worker.worker.id,
+                              conversationTitle: conversationTitle ?? null,
+                            });
+                            const pending = pendingByWorker.get(worker.worker.id);
                             return (
                               <li key={worker.worker.id}>
                                 <button
                                   type="button"
                                   className={`side-item sub${active ? " active" : ""}`}
                                   aria-current={active ? "page" : undefined}
+                                  title={workerLabelText({
+                                    workerId: worker.worker.id,
+                                    conversationTitle: conversationTitle ?? null,
+                                  })}
                                   onClick={() =>
                                     onSelectWorker(
                                       worker.worker.id,
@@ -385,12 +435,18 @@ export function WorkspaceSidebar({
                                   {status === "failed" && (
                                     <span className="dot bad" aria-hidden="true" />
                                   )}
-                                  <span className="txt">
-                                    {conversationTitles.get(worker.worker.conversationId) ??
-                                      "新会话"}
-                                  </span>
+                                  <span className="txt">{label.title}</span>
+                                  <span className="sid">{label.shortId}</span>
                                   {status === "running" && <span className="tag">执行中</span>}
                                   {status === "failed" && <span className="tag bad">异常</span>}
+                                  {pending && pending.pendingApprovals > 0 && (
+                                    <span className="tag warn">
+                                      待审批 {pending.pendingApprovals}
+                                    </span>
+                                  )}
+                                  {pending && pending.pendingInputs > 0 && (
+                                    <span className="tag warn">待处理 {pending.pendingInputs}</span>
+                                  )}
                                 </button>
                               </li>
                             );

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { StrictMode } from "react";
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SshTerminalSession } from "@agent-in-box/protocol";
 
@@ -59,10 +59,12 @@ vi.mock("./api", () => ({
   api: {
     releaseVmLease: vi.fn(async () => ({ released: true })),
     heartbeatVmLease: vi.fn(async () => ({})),
+    openSshTerminal: vi.fn(() => new Promise(() => undefined)),
   },
 }));
 
 import { SshTerminal } from "./SshTerminal";
+import { SshTerminalModal } from "./SshTerminalModal";
 
 class FakeWebSocket {
   static readonly CONNECTING = 0;
@@ -306,5 +308,57 @@ describe("SshTerminal", () => {
       vi.runAllTimers();
     });
     expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+});
+
+describe("SshTerminalModal focus", () => {
+  afterEach(() => {
+    cleanup();
+    document.getElementById("root")?.remove();
+    document.querySelectorAll("body > button").forEach((node) => node.remove());
+    vi.restoreAllMocks();
+  });
+
+  it("traps Tab inside the dialog, leaves Escape to the PTY, inerts #root and restores focus", async () => {
+    const root = document.createElement("div");
+    root.id = "root";
+    document.body.appendChild(root);
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.textContent = "打开终端";
+    document.body.appendChild(trigger);
+    trigger.focus();
+    // jsdom reports empty client rects; the trap only considers rendered controls.
+    vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue([
+      {},
+    ] as unknown as DOMRectList);
+
+    const onClose = vi.fn();
+    const view = render(
+      <SshTerminalModal targetId="target-1" title="远程终端" onClose={onClose} />,
+    );
+
+    expect(root.hasAttribute("inert")).toBe(true);
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
+    await waitFor(() => expect(document.activeElement).toBe(dialog));
+
+    // Escape is never swallowed or converted into close: it stays for the PTY.
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+
+    const buttons = [...dialog.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
+    expect(buttons.length).toBeGreaterThan(1);
+    const first = buttons[0]!;
+    const last = buttons[buttons.length - 1]!;
+    last.focus();
+    fireEvent.keyDown(document, { key: "Tab" });
+    expect(document.activeElement).toBe(first);
+    first.focus();
+    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(last);
+
+    view.unmount();
+    expect(root.hasAttribute("inert")).toBe(false);
+    expect(document.activeElement).toBe(trigger);
   });
 });

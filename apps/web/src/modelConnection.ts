@@ -229,7 +229,7 @@ function mergeTargetModel(
     );
   }
   if (nonEmpty.length >= 50) {
-    throw new Error("模型白名单已满（50 个），请在高级设置的模型列表中移除不用的模型");
+    throw new Error("模型列表已满（50 个），请在高级设置的模型列表中移除不用的模型");
   }
   const preset =
     presetId !== CUSTOM_PRESET_ID ? PROVIDER_PRESETS.find((p) => p.id === presetId) : null;
@@ -307,7 +307,7 @@ export function capabilitySummaryLines(flags: ConnectionCapabilityFlags): {
     image = "图片输入：已声明支持（未实测）";
     imageTone = "muted";
   } else {
-    image = "图片输入：未声明（按文本模型配置）";
+    image = "图片输入：未声明（按纯文本模型处理）";
     imageTone = "muted";
   }
   return { tools, image, toolsTone, imageTone };

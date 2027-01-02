@@ -47,6 +47,7 @@ import type { WorkerRegistryService } from "../worker-registry.service";
 import type { DecisionRequestService } from "../../governance/decision-request.service";
 import type { HandoffService } from "../../governance/handoff.service";
 import type { RouterEventService } from "../../governance/router-event.service";
+import type { ActivityHintSink } from "../../runtime/turn-activity";
 
 export const WORKER_RUNTIME_OPTIONS = Symbol("AGENT_IN_BOX_WORKER_RUNTIME_OPTIONS");
 
@@ -215,6 +216,12 @@ export interface ActiveWorker {
   turnId: string | null;
   eventQueue: Promise<void>;
   textBuffer: string;
+  /** ISO start time of the running turn; null when no turn is running. */
+  turnStartedAt: string | null;
+  /** Tool call currently in flight; null while the model is thinking or writing. */
+  lastTool: string | null;
+  /** Throttled live-activity invalidation hints for the running turn. */
+  activityHints: ActivityHintSink;
   aborting: boolean;
   /** True while a turn is being torn down; blocks a new claim on this session. */
   finishing: boolean;

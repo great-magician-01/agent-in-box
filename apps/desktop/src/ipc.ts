@@ -1,4 +1,4 @@
-import { dialog, ipcMain, type BrowserWindow } from "electron";
+import { BrowserWindow, dialog, ipcMain, nativeTheme } from "electron";
 import type {
   CredentialSaveRequest,
   DesktopAppStatus,
@@ -14,6 +14,7 @@ import type { CredentialStore } from "./credential-store";
 import type { JsonLineLogger } from "./logger";
 import type { DesktopPaths } from "./app-config";
 import { IPC_CHANNELS } from "./ipc-channels";
+import { applyDesktopTheme } from "./theme-sync";
 
 export interface DesktopUpdateActions {
   status(): DesktopUpdateStatus;
@@ -143,6 +144,19 @@ export function registerDesktopIpc(dependencies: DesktopIpcDependencies): Deskto
   ipcMain.handle(IPC_CHANNELS.openLogs, async (event) => {
     assertTrustedSender(event, dependencies.isTrustedRendererUrl);
     await dependencies.openLogs();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.themeSet, (event, source: unknown) => {
+    assertTrustedSender(event, dependencies.isTrustedRendererUrl);
+    applyDesktopTheme(source, {
+      setThemeSource: (next) => {
+        nativeTheme.themeSource = next;
+      },
+      get shouldUseDarkColors() {
+        return nativeTheme.shouldUseDarkColors;
+      },
+      getAllWindows: () => BrowserWindow.getAllWindows(),
+    });
   });
 
   ipcMain.handle(
@@ -282,6 +296,7 @@ export function registerDesktopIpc(dependencies: DesktopIpcDependencies): Deskto
         IPC_CHANNELS.stopControlPlane,
         IPC_CHANNELS.quit,
         IPC_CHANNELS.openLogs,
+        IPC_CHANNELS.themeSet,
         IPC_CHANNELS.chooseDirectory,
         IPC_CHANNELS.getPreferences,
         IPC_CHANNELS.setPreferences,

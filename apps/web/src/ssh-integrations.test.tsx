@@ -6,6 +6,7 @@ import type {
   CuaApprovalRecord,
   ProjectBindingView,
   ProjectDetail,
+  RouterView,
   SshTerminalSession,
   TaskDetail,
   TaskTraceView,
@@ -19,6 +20,8 @@ const mocks = vi.hoisted(() => ({
   openSshTerminal: vi.fn(),
   releaseVmLease: vi.fn(async () => ({ released: true })),
   startVm: vi.fn(),
+  router: vi.fn(async (): Promise<RouterView | null> => null),
+  worker: vi.fn(async () => null),
 }));
 
 vi.mock("./api", () => ({
@@ -28,10 +31,10 @@ vi.mock("./api", () => ({
     openSshTerminal: mocks.openSshTerminal,
     releaseVmLease: mocks.releaseVmLease,
     startVm: mocks.startVm,
-    router: vi.fn(async () => null),
+    router: mocks.router,
     routerTools: vi.fn(async () => []),
     routerToolCalls: vi.fn(async () => []),
-    worker: vi.fn(async () => null),
+    worker: mocks.worker,
   },
   ApiRequestError: class ApiRequestError extends Error {},
   subscribeTaskEvents: () => () => undefined,
@@ -97,6 +100,8 @@ beforeAll(() => {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.router.mockResolvedValue(null);
+  mocks.worker.mockResolvedValue(null);
 });
 
 afterEach(() => {
@@ -268,7 +273,7 @@ describe("workspace trace and approvals", () => {
       contextSummary: "写入配置文件",
       status: "pending",
       requestedAt: "2026-01-01T00:00:00.000Z",
-      expiresAt: "2026-01-01T00:05:00.000Z",
+      expiresAt: "2099-01-01T00:05:00.000Z",
       resolvedAt: null,
       resolvedBy: null,
       resolutionNote: null,
@@ -319,7 +324,9 @@ describe("workspace trace and approvals", () => {
     expect(screen.getByText("/srv/app.conf")).toBeTruthy();
     expect(screen.getByText("hello remote")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "查看截图" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "批准" }));
+    fireEvent.click(screen.getByRole("button", { name: "批准操作" }));
+    expect(onApprove).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "确认批准" }));
     expect(onApprove).toHaveBeenCalledWith("ap-1");
   });
 });
@@ -429,6 +436,42 @@ describe("ObserverSidebar SSH host", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "释放终端" }));
     await waitFor(() => expect(mocks.releaseVmLease).toHaveBeenCalledWith("ssh-obs", "lease-ssh"));
+  });
+
+  it("shows a friendly model line in activity details and hides it without router context", async () => {
+    mocks.vms.mockResolvedValue({ items: [], supervisor: { available: true, message: null } });
+    const props = {
+      open: true,
+      tab: "activity" as const,
+      workerId: null,
+      preferredVmId: null,
+      revision: 0,
+      modal: false,
+      onTabChange: () => undefined,
+      onClose: () => undefined,
+    };
+
+    const first = render(<ObserverSidebar {...props} />);
+    await screen.findByText("最近工具调用");
+    expect(screen.queryByText(/模型：/)).toBeNull();
+    first.unmount();
+
+    mocks.router.mockResolvedValue({
+      status: "idle",
+      providerId: "gateway-a",
+      modelId: "model-a1",
+    } as unknown as RouterView);
+    const second = render(<ObserverSidebar {...props} />);
+    expect(await screen.findByText("模型：gateway-a / model-a1")).toBeTruthy();
+    second.unmount();
+
+    mocks.router.mockResolvedValue({
+      status: "idle",
+      providerId: null,
+      modelId: null,
+    } as unknown as RouterView);
+    render(<ObserverSidebar {...props} />);
+    expect(await screen.findByText("模型：未选择模型")).toBeTruthy();
   });
 
   it("keeps the takeover confirmation when clicked before the target-selection effects flush", async () => {

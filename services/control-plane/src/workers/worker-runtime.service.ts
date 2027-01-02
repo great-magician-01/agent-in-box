@@ -281,7 +281,10 @@ export class WorkerRuntimeService implements OnModuleInit, OnModuleDestroy {
     this.stopped = true;
     this.tickTask.stop();
     this.offlineTask.stop();
-    for (const worker of this.active.values()) worker.unsubscribe();
+    for (const worker of this.active.values()) {
+      worker.unsubscribe();
+      worker.activityHints.clear();
+    }
     this.active.clear();
     // Do not kill Guest Pi processes on control-plane exit. The next start
     // reconciles their persisted bindings instead of pretending they still run.

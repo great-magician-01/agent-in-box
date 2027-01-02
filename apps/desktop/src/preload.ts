@@ -27,6 +27,7 @@ const IPC_CHANNELS = {
   vmRestartSupervisor: "agent-in-box:vm-restart-supervisor",
   quit: "agent-in-box:quit",
   openLogs: "agent-in-box:open-logs",
+  themeSet: "agent-in-box:theme-set",
   chooseDirectory: "agent-in-box:choose-directory",
   getPreferences: "agent-in-box:get-preferences",
   setPreferences: "agent-in-box:set-preferences",
@@ -124,6 +125,9 @@ const bridge: DesktopBridge = {
         kind,
         providerId,
       ) as Promise<DesktopCredentialStatus>,
+  },
+  theme: {
+    set: (source) => ipcRenderer.invoke(IPC_CHANNELS.themeSet, source) as Promise<void>,
   },
   log: (level, message, data) => {
     ipcRenderer.send(IPC_CHANNELS.rendererLog, level, message, data);

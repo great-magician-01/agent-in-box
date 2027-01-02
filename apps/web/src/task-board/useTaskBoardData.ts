@@ -11,6 +11,7 @@ import type {
 } from "@agent-in-box/protocol";
 import { api, subscribeTaskEvents } from "../api";
 import { userFacingError } from "../errorMessage";
+import { workerLabelText } from "../workerLabel";
 import {
   EVENT_PAGE_SIZE,
   TRACE_PAGE_SIZE,
@@ -45,6 +46,8 @@ export function useTaskBoardData({
     null,
   );
   const [pendingDecisions, setPendingDecisions] = useState<TaskDecisionRequestRecord[]>([]);
+  const [pendingError, setPendingError] = useState<string | null>(null);
+  const [pendingLoading, setPendingLoading] = useState(true);
   const [pendingReload, setPendingReload] = useState(0);
   const refreshPending = useCallback((): void => {
     setPendingReload((value) => value + 1);
@@ -113,14 +116,17 @@ export function useTaskBoardData({
   );
   const vms = useMemo(() => new Map(board?.vms.map((vm) => [vm.id, vm]) ?? []), [board]);
   const workerLabels = useMemo(() => {
-    const sorted = [...(board?.workers ?? [])].sort(
-      (left, right) =>
-        left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id),
-    );
+    const titles = board?.conversationTitles;
     const labels = new Map<string, string>();
-    sorted.forEach((worker, index) => {
-      labels.set(worker.id, "Worker-" + String(index + 1).padStart(2, "0"));
-    });
+    for (const worker of board?.workers ?? []) {
+      labels.set(
+        worker.id,
+        workerLabelText({
+          workerId: worker.id,
+          conversationTitle: titles?.[worker.conversationId] ?? null,
+        }),
+      );
+    }
     return labels;
   }, [board]);
 
@@ -149,9 +155,13 @@ export function useTaskBoardData({
       setPendingApproval(null);
       setPendingVerification(null);
       setPendingDecisions([]);
+      setPendingError(null);
+      setPendingLoading(false);
       return;
     }
     let active = true;
+    setPendingLoading(true);
+    setPendingError(null);
     void Promise.all([
       needApprovals && typeof api.approvals === "function"
         ? api.approvals(selectedTaskId)
@@ -170,8 +180,13 @@ export function useTaskBoardData({
         setPendingApproval(approvals.find((item) => item.status === "pending") ?? null);
         setPendingVerification(verifications.find((item) => item.status === "pending") ?? null);
         setPendingDecisions(decisions.filter((item) => item.status === "pending"));
+        setPendingLoading(false);
       })
-      .catch(() => undefined);
+      .catch((cause: unknown) => {
+        if (!active) return;
+        setPendingError(userFacingError(cause, "加载审批请求失败，请稍后重试。"));
+        setPendingLoading(false);
+      });
     return () => {
       active = false;
     };
@@ -248,6 +263,8 @@ export function useTaskBoardData({
     pendingApproval,
     pendingVerification,
     pendingDecisions,
+    pendingError,
+    pendingLoading,
     refreshPending,
     eventsLoadingOlder,
     eventPaging,

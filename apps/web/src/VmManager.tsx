@@ -4,7 +4,7 @@ import { Image as ImageIcon, RefreshCw, Server, Sparkles, Wrench } from "lucide-
 import { buildVmMoreMenuItems, effectivePower } from "./vm-manager.policy";
 import { Page, PageBody, PageHead, LoadingState } from "./ui";
 import { CreateMenu } from "./vm-manager/CreateMenu";
-import type { VmManagerProps } from "./vm-manager/types";
+import { QUICK_PREPARE_LABEL, type VmManagerProps } from "./vm-manager/types";
 import { useVmManagerConsole } from "./vm-manager/useVmManagerConsole";
 import { useVmManagerCreation } from "./vm-manager/useVmManagerCreation";
 import { useVmManagerList } from "./vm-manager/useVmManagerList";
@@ -75,7 +75,6 @@ export function VmManager({
     hostReserveBytes,
     supervisorAvailable: list.supervisorAvailable,
     catalog: list.catalog,
-    setCatalog: list.setCatalog,
     setVms: list.setVms,
     replaceVm: list.replaceVm,
     load: list.load,
@@ -106,7 +105,13 @@ export function VmManager({
     supervisorAvailable &&
     (effectivePower(quickVm) === "running" || effectivePower(quickVm) === "suspended"),
   );
-  const quickInProgress = quickStart !== null && quickStart.stage !== "failed";
+  const serverQuickActive = creation.serverQuickActive;
+  const localVmCount = items.filter((view) => view.vm.targetKind !== "ssh").length;
+  const preferQuickPrepare = selectedView === null && localVmCount === 0;
+  const quickPrepareDisabledReason = supervisorAvailable
+    ? creation.quickPrepareDisabledReason
+    : "虚拟机运行服务尚未连接";
+  const quickPrepareBlocked = Boolean(quickPrepareDisabledReason) || creation.quickPrepareBusy;
 
   const runningCount = items.filter((view) => effectivePower(view) === "running").length;
   const suspendedCount = items.filter((view) => effectivePower(view) === "suspended").length;
@@ -129,7 +134,7 @@ export function VmManager({
         : "本机虚拟机运行服务未连接（不影响下方 SSH 远程主机）。";
     }
     if (items.length === 0) {
-      return "还没有本地虚拟机。可一键准备桌面版或服务器版工作环境。";
+      return "还没有本地虚拟机。可一键准备默认工作环境，或自定义创建。";
     }
     const parts = [`共 ${items.length} 个执行环境`, `运行/已连接 ${runningCount} 个`];
     if (suspendedCount > 0) parts.push(`休眠 ${suspendedCount} 台`);
@@ -174,10 +179,13 @@ export function VmManager({
               items={[
                 {
                   id: "quick",
-                  label: "一键准备 Linux 桌面工作环境",
-                  description: "自动下载镜像、创建、启动并初始化，无需手动配置",
+                  label: QUICK_PREPARE_LABEL,
+                  description: "自动下载镜像、创建、启动并初始化默认工作环境",
                   icon: Sparkles,
-                  disabled: !supervisorAvailable || quickInProgress,
+                  disabled: quickPrepareBlocked,
+                  ...(quickPrepareDisabledReason
+                    ? { disabledReason: quickPrepareDisabledReason }
+                    : {}),
                   onSelect: () => creation.triggerQuickCreate("desktop"),
                 },
                 {
@@ -185,7 +193,12 @@ export function VmManager({
                   label: "一键准备 Linux 服务器版（无桌面）",
                   description: "适合编程与命令行任务，支持纯文本模型",
                   icon: Server,
-                  disabled: !supervisorAvailable || quickInProgress,
+                  disabled: !supervisorAvailable || serverQuickActive,
+                  ...(serverQuickActive
+                    ? { disabledReason: "服务器版工作环境正在准备中，请先等待或取消" }
+                    : !supervisorAvailable
+                      ? { disabledReason: "虚拟机运行服务尚未连接" }
+                      : {}),
                   onSelect: () => creation.triggerQuickCreate("server"),
                 },
                 {
@@ -213,18 +226,26 @@ export function VmManager({
                 },
               ]}
             />
-            <VmPrimaryAction
-              selectedView={selectedView}
-              selectedPower={selectedPower}
-              selectedBusy={selectedBusy}
-              supervisorAvailable={supervisorAvailable}
-              createBusy={creation.createForm.createBusy}
-              openManualCreate={creation.openManualCreate}
-              showConsole={consoleState.showConsole}
-              resumeVm={selection.resumeVm}
-              startVm={selection.startVm}
-              stopVm={selection.stopVmFromButton}
-            />
+            {/* The empty list already offers the recommended action as the
+                page's primary button; a second one here would compete with it. */}
+            {!preferQuickPrepare && (
+              <VmPrimaryAction
+                selectedView={selectedView}
+                selectedPower={selectedPower}
+                selectedBusy={selectedBusy}
+                supervisorAvailable={supervisorAvailable}
+                createBusy={creation.createForm.createBusy}
+                preferQuickPrepare={preferQuickPrepare}
+                quickPrepareDisabledReason={quickPrepareDisabledReason}
+                quickPrepareBusy={creation.quickPrepareBusy}
+                triggerQuickPrepare={() => creation.triggerQuickCreate("desktop")}
+                openManualCreate={creation.openManualCreate}
+                showConsole={consoleState.showConsole}
+                resumeVm={selection.resumeVm}
+                startVm={selection.startVm}
+                stopVm={selection.stopVmFromButton}
+              />
+            )}
           </>
         }
       />
@@ -241,7 +262,9 @@ export function VmManager({
           quickVm={quickVm}
           quickConsoleAllowed={quickConsoleAllowed}
           supervisorAvailable={supervisorAvailable}
-          triggerQuickCreate={creation.triggerQuickCreate}
+          retryQuickStart={creation.retryQuickCreate}
+          cancelQuickStart={() => void creation.cancelQuickStart()}
+          quickCancelBusy={creation.quickCancelBusy}
           showConsole={consoleState.showConsole}
         />
       )}
@@ -267,8 +290,9 @@ export function VmManager({
           selectedVmId={selection.selectedVmId}
           retryVms={list.retryVms}
           openManualCreate={creation.openManualCreate}
-          triggerQuickCreate={creation.triggerQuickCreate}
-          quickInProgress={quickInProgress}
+          triggerQuickPrepare={() => creation.triggerQuickCreate("desktop")}
+          quickPrepareDisabledReason={quickPrepareDisabledReason}
+          quickPrepareBusy={creation.quickPrepareBusy}
           selectVm={selection.selectVm}
           onAddSsh={() => setSshDialogOpen(true)}
         />

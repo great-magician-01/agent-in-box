@@ -262,7 +262,7 @@ body button.danger:hover:not(:disabled),
 body button.danger-solid,
 .btn.danger-solid {
   background: var(--bad);
-  color: #fff;
+  color: var(--on-bad);
 }
 
 body button.primary:disabled,
@@ -462,8 +462,8 @@ body .radio small {
   height: 20px;
   padding: 0;
   border: 0;
-  border-radius: 999px;
-  background: var(--border-strong);
+  border-radius: var(--r-full);
+  background: var(--control);
   cursor: pointer;
   flex: none;
 }
@@ -737,10 +737,19 @@ body .action-row {
 }
 
 body .spinner {
+  flex: 0 0 auto;
   width: 18px;
   height: 18px;
   border: 2px solid var(--accent-soft);
   border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 body .loading-panel {
@@ -757,7 +766,7 @@ body .offline-panel {
 body .meter {
   height: 8px;
   margin-bottom: 12px;
-  border-radius: 999px;
+  border-radius: var(--r-full);
   background: var(--surface-3);
 }
 
@@ -803,7 +812,7 @@ body dd {
   place-items: center;
   width: 32px;
   height: 32px;
-  border-radius: 10px;
+  border-radius: var(--r-md);
   background: var(--accent);
   color: #fff;
 }
@@ -822,7 +831,7 @@ body dd {
 }
 .callout.warn .c-ic {
   background: var(--warn);
-  color: #1c1300;
+  color: var(--on-warn);
 }
 .callout.bad {
   border-color: var(--bad-border);
@@ -830,7 +839,7 @@ body dd {
 }
 .callout.bad .c-ic {
   background: var(--bad);
-  color: #fff;
+  color: var(--on-bad);
 }
 .callout.ok {
   border-color: var(--ok-border);
@@ -838,7 +847,7 @@ body dd {
 }
 .callout.ok .c-ic {
   background: var(--ok);
-  color: #fff;
+  color: var(--on-ok);
 }
 
 .toast-region {
@@ -960,7 +969,7 @@ body dd {
 
 .skel {
   height: 12px;
-  border-radius: 6px;
+  border-radius: var(--r-sm);
   background: var(--surface-3);
 }
 
@@ -1076,7 +1085,7 @@ body dd {
   height: 28px;
   padding: 0 12px;
   border: 1px solid var(--border);
-  border-radius: 999px;
+  border-radius: var(--r-full);
   background: var(--surface);
   color: var(--text-2);
   font-size: 13px;
@@ -1324,13 +1333,13 @@ body dd {
 }
 .bar-track {
   height: 8px;
-  border-radius: 999px;
+  border-radius: var(--r-full);
   background: var(--surface-3);
   overflow: hidden;
 }
 .bar-fill {
   height: 100%;
-  border-radius: 999px;
+  border-radius: var(--r-full);
   background: var(--accent);
 }
 .bar-fill.warn {
@@ -1631,6 +1640,19 @@ body .select-option.selected {
   font-weight: 600;
 }
 
+/* Mobile touch targets for the custom Select (beats the 38px desktop height). */
+@media (max-width: 560px) {
+  body .select-trigger {
+    min-height: 44px;
+    font-size: 1rem;
+  }
+
+  body .select-trigger.composer-model {
+    min-height: 44px;
+    font-size: 0.8125rem;
+  }
+}
+
 /* ---------- 14. 窄屏：分栏叠成一列，整页在 .page-body 内滚动 ---------- */
 @media (max-width: 1000px) {
   .page-body.split,
@@ -1683,5 +1705,6 @@ body .select-option.selected {
   body * {
     transition: none !important;
     animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
   }
 }

@@ -158,10 +158,14 @@ export function SchedulePanel({ onOpenTask }: SchedulePanelProps): React.JSX.Ele
       }
     };
     void load();
-    const unsubscribe = subscribeTaskEvents(() => {
-      void load();
-      setDetailTick((value) => value + 1);
-    });
+    const unsubscribe = subscribeTaskEvents(
+      () => {
+        void load();
+        setDetailTick((value) => value + 1);
+      },
+      undefined,
+      { excludeTopics: ["activity"] },
+    );
     const timer = window.setInterval(() => void load(), 15_000);
     return () => {
       active = false;

@@ -543,6 +543,11 @@ describe("AcceptanceTab", () => {
       target: { value: "请重新导出并校验行数" },
     });
     fireEvent.click(within(panel).getByRole("button", { name: "拒绝并返工" }));
+    expect(mocks.submitTaskReview).not.toHaveBeenCalled();
+    fireEvent.click(within(panel).getByRole("button", { name: "取消" }));
+    expect(within(panel).getByRole("button", { name: "拒绝并返工" })).toBeTruthy();
+    fireEvent.click(within(panel).getByRole("button", { name: "拒绝并返工" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "确认拒绝并返工" }));
     await waitFor(() =>
       expect(mocks.submitTaskReview).toHaveBeenCalledWith("task-1", {
         verdict: "rejected",

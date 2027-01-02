@@ -1,8 +1,16 @@
-/* eslint-disable react-hooks/set-state-in-effect -- selected task detail initializes its active tab */
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useId, useRef } from "react";
 import type { TaskDetail } from "@agent-in-box/protocol";
+import { useRouteQuery } from "../routeQuery";
 import { scrollIntoViewOnNarrow } from "../viewport";
 import { DETAIL_TABS, type DetailTab } from "./taskBoardModel";
+
+/** Hash query key that keeps the selected detail tab across reloads and back/forward. */
+export const DETAIL_TAB_PARAM = "tab";
+
+function isDetailTab(value: string | undefined): value is DetailTab {
+  if (!value) return false;
+  return DETAIL_TABS.some((tab) => tab.id === value);
+}
 
 interface UseTaskBoardDetailInput {
   taskDetail: TaskDetail | null;
@@ -16,13 +24,17 @@ export function useTaskBoardDetail({
   selectedTaskId,
   onSelectTask,
 }: UseTaskBoardDetailInput) {
-  const [detailTab, setDetailTab] = useState<DetailTab>("overview");
+  const { query, updateQuery } = useRouteQuery();
   const detailRef = useRef<HTMLElement | null>(null);
   const tabsId = useId();
-
-  useEffect(() => {
-    setDetailTab("overview");
-  }, [selectedTaskId]);
+  const rawTab = query[DETAIL_TAB_PARAM];
+  const detailTab: DetailTab = isDetailTab(rawTab) ? rawTab : "overview";
+  const setDetailTab = useCallback(
+    (tab: DetailTab) => {
+      updateQuery({ [DETAIL_TAB_PARAM]: tab === "overview" ? null : tab });
+    },
+    [updateQuery],
+  );
 
   function selectTaskAndFocus(taskId: string): void {
     onSelectTask(taskId);

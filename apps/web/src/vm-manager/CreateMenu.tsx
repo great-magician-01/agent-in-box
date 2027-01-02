@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { ChevronDown, Plus } from "lucide-react";
-import type { CreateMenuItem } from "./types";
+import { QUICK_PREPARE_LABEL, type CreateMenuItem } from "./types";
 
 export function CreateMenu({ items }: { items: CreateMenuItem[] }): React.JSX.Element {
   const [open, setOpen] = useState(false);
@@ -80,12 +80,15 @@ export function CreateMenu({ items }: { items: CreateMenuItem[] }): React.JSX.El
           <div className="menu-label">推荐</div>
           {items.map((item) => {
             const Icon = item.icon;
+            const hint =
+              item.disabled && item.disabledReason ? item.disabledReason : item.description;
             return (
               <button
                 key={item.id}
                 type="button"
                 role="menuitem"
                 disabled={item.disabled}
+                title={item.disabled ? item.disabledReason : undefined}
                 onClick={() => {
                   close();
                   item.onSelect();
@@ -94,13 +97,13 @@ export function CreateMenu({ items }: { items: CreateMenuItem[] }): React.JSX.El
                 {Icon ? <Icon aria-hidden="true" /> : null}
                 <span>
                   {item.label}
-                  {item.description ? <small>{item.description}</small> : null}
+                  {hint ? <small>{hint}</small> : null}
                 </span>
               </button>
             );
           })}
           <div className="sep" />
-          <p className="vm-menu-note">一键创建会先下载并校验 Ubuntu 官方镜像。</p>
+          <p className="vm-menu-note">「{QUICK_PREPARE_LABEL}」会先下载并校验 Ubuntu 官方镜像。</p>
         </div>
       ) : null}
     </div>

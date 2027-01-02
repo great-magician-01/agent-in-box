@@ -116,17 +116,43 @@ function ToastCard({
   item: ToastItem;
   onDismiss(id: string): void;
 }): React.JSX.Element {
-  const duration = item.durationMs ?? DEFAULT_DURATION[item.kind];
+  // A toast with an action waits for the user; it must not disappear while
+  // they decide. Auto-dismissing toasts pause while hovered or focused.
+  const duration = item.action ? 0 : (item.durationMs ?? DEFAULT_DURATION[item.kind]);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const paused = hovered || focused;
+  const remaining = useRef(duration);
+
   useEffect(() => {
-    if (duration <= 0) return;
-    const timer = window.setTimeout(() => onDismiss(item.id), duration);
-    return () => window.clearTimeout(timer);
-  }, [item.id, duration, onDismiss]);
+    remaining.current = duration;
+  }, [duration, item.id]);
+
+  useEffect(() => {
+    if (duration <= 0 || paused) return;
+    const startedAt = Date.now();
+    const timer = window.setTimeout(() => onDismiss(item.id), remaining.current);
+    return () => {
+      window.clearTimeout(timer);
+      remaining.current = Math.max(0, remaining.current - (Date.now() - startedAt));
+    };
+  }, [item.id, duration, paused, onDismiss]);
 
   const Icon =
     item.kind === "success" ? CheckCircle2 : item.kind === "error" ? AlertTriangle : Info;
   return (
-    <div className={`toast ${item.kind}`} role={item.kind === "error" ? "alert" : "status"}>
+    <div
+      className={`toast ${item.kind}`}
+      role={item.kind === "error" ? "alert" : "status"}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setFocused(false);
+        }
+      }}
+    >
       <Icon aria-hidden="true" />
       <div className="toast-text">
         {item.title ? <strong>{item.title}</strong> : null}

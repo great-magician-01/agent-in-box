@@ -17,15 +17,24 @@ export interface UseDashboardDataInput {
   onSettingsLoaded(settings: SettingsView): void;
 }
 
+// Task and VM aggregates retry with bounded backoff while the overview stays
+// open, so a transient failure never latches into a permanent-looking error.
+const AGGREGATE_RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 20_000] as const;
+
 export function useDashboardData({ view, dataRoot, onSettingsLoaded }: UseDashboardDataInput) {
   const [host, setHost] = useState<HostInspectionReport | null>(null);
   const [storage, setStorage] = useState<StorageReport | null>(null);
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [tasks, setTasks] = useState<TaskBoardSnapshot | null>(null);
   const [vms, setVms] = useState<VmListResponse | null>(null);
+  const [tasksError, setTasksError] = useState<string | null>(null);
+  const [vmsError, setVmsError] = useState<string | null>(null);
+  const [aggregateFailureTick, setAggregateFailureTick] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const retryTimerRef = useRef<number | null>(null);
+  const retryAttemptRef = useRef(0);
   const reloadInFlight = useRef(false);
   const queuedReloadScope = useRef<"none" | "aggregate" | "full">("none");
   const queuedReloadFresh = useRef(false);
@@ -62,8 +71,21 @@ export function useDashboardData({ view, dataRoot, onSettingsLoaded }: UseDashbo
         if (viewRef.current !== "overview") return;
         const [taskResult, vmResult] = await Promise.allSettled([api.taskBoard(), api.vms()]);
         if (!mountedRef.current) return;
-        if (taskResult.status === "fulfilled") setTasks(taskResult.value);
-        if (vmResult.status === "fulfilled") setVms(vmResult.value);
+        if (taskResult.status === "fulfilled") {
+          setTasks(taskResult.value);
+          setTasksError(null);
+        } else {
+          setTasksError(errorMessage(taskResult.reason));
+        }
+        if (vmResult.status === "fulfilled") {
+          setVms(vmResult.value);
+          setVmsError(null);
+        } else {
+          setVmsError(errorMessage(vmResult.reason));
+        }
+        if (taskResult.status === "rejected" || vmResult.status === "rejected") {
+          setAggregateFailureTick((value) => value + 1);
+        }
       } catch (error) {
         if (mountedRef.current) setLoadError(errorMessage(error));
       }
@@ -100,6 +122,45 @@ export function useDashboardData({ view, dataRoot, onSettingsLoaded }: UseDashbo
   // user refresh passes fresh=true to bypass the cache.
   const reload = useCallback((fresh = false) => runReload("full", fresh), [runReload]);
 
+  // Manual retry only refetches the two aggregates and restarts the backoff budget.
+  const retryAggregates = useCallback((): void => {
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    retryAttemptRef.current = 0;
+    void runReload("aggregate");
+  }, [runReload]);
+
+  useEffect(() => {
+    if (view !== "overview" || (!tasksError && !vmsError)) {
+      retryAttemptRef.current = 0;
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      return;
+    }
+    if (retryTimerRef.current !== null) return;
+    const delay = AGGREGATE_RETRY_DELAYS_MS[retryAttemptRef.current];
+    if (delay === undefined) return;
+    retryAttemptRef.current += 1;
+    retryTimerRef.current = window.setTimeout(() => {
+      retryTimerRef.current = null;
+      void runReload("aggregate");
+    }, delay);
+  }, [view, tasksError, vmsError, aggregateFailureTick, runReload]);
+
+  useEffect(
+    () => () => {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
   useEffect(() => {
     void reload();
   }, [reload, view]);
@@ -126,11 +187,14 @@ export function useDashboardData({ view, dataRoot, onSettingsLoaded }: UseDashbo
     settings,
     tasks,
     vms,
+    tasksError,
+    vmsError,
     loadError,
     busy,
     setBusy,
     setSettings,
     setStorage,
     reload,
+    retryAggregates,
   };
 }

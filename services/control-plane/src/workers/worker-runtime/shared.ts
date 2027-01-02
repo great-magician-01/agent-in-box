@@ -1,5 +1,6 @@
 import type { WorkerTurnContext } from "@agent-in-box/agent-runtime";
 import type { WorkerRecord, WorkerRuntimeView, WorkerView } from "@agent-in-box/protocol";
+import { turnActivityView } from "../../runtime/turn-activity";
 import { PersistenceError } from "../../persistence/errors";
 import type { ActiveWorker, WorkerExecutionExpectation, WorkerRuntimeContext } from "./types";
 
@@ -51,7 +52,22 @@ export function view(ctx: WorkerRuntimeContext, worker: WorkerRecord): WorkerVie
     restoreMode: active?.restoreMode ?? null,
     restoredAt: active?.restoredAt ?? null,
   };
-  return { worker, runtime };
+  const activity = active
+    ? turnActivityView({
+        turnId: active.turnId,
+        startedAt: active.turnStartedAt,
+        lastTool: active.lastTool,
+        textBuffer: active.textBuffer,
+      })
+    : null;
+  return { worker, runtime, ...(activity ? { activity } : {}) };
+}
+
+/** Clears the live turn-activity snapshot and its pending hint timer. */
+export function clearTurnActivity(active: ActiveWorker): void {
+  active.turnStartedAt = null;
+  active.lastTool = null;
+  active.activityHints.clear();
 }
 
 export async function requireWorker(

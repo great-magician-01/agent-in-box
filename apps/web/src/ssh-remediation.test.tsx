@@ -505,6 +505,43 @@ describe("SshTargetDialog one-click connect + TOFU cancel/retry", () => {
     expect(mocks.api["createSshProfile"]).toHaveBeenCalledTimes(1); // reused saved profile!
     expect(mocks.api["connectSshTarget"]).toHaveBeenCalledWith("t-new", { background: true });
   });
+
+  it("keeps 取消 enabled while connecting, aborts the in-flight flow and never calls onCreated", async () => {
+    mocks.api["listSshProfiles"]!.mockResolvedValue([profile({ id: "p-1" })]);
+    mocks.api["testSshProfile"]!.mockResolvedValue(testResult());
+    mocks.api["ensureSshTarget"]!.mockResolvedValue({ targetId: "t-1", created: false });
+    const connectingInfo = sshTargetInfo({
+      targetId: "t-1",
+      connectionPhase: "connecting",
+      progressPercent: 35,
+      progressMessage: "正在部署运行时",
+      additionalAllowedRoots: [],
+    });
+    mocks.api["connectSshTarget"]!.mockResolvedValue(connectingInfo);
+    mocks.api["getSshTarget"]!.mockResolvedValue(connectingInfo);
+    const onClose = vi.fn();
+    const onCreated = vi.fn();
+    render(<SshTargetDialog onClose={onClose} onCreated={onCreated} />);
+
+    await screen.findByText("开发机");
+    fireEvent.click(screen.getByRole("button", { name: "连接并准备" }));
+    await waitFor(() => expect(mocks.api["getSshTarget"]).toHaveBeenCalled());
+
+    const dialog = screen.getByRole("dialog", { name: "连接远程电脑" });
+    expect(dialog.getAttribute("aria-busy")).toBe("true");
+    const cancel = within(dialog).getByRole("button", { name: "取消" }) as HTMLButtonElement;
+    expect(cancel.disabled).toBe(false);
+    fireEvent.click(cancel);
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onCreated).not.toHaveBeenCalled();
+    const pollsAfterCancel = mocks.api["getSshTarget"]!.mock.calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    // Aborting stopped further polling and the late failure is ignored.
+    expect(mocks.api["getSshTarget"]!.mock.calls.length).toBe(pollsAfterCancel);
+    expect(onCreated).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("SshSettings readOnly warning, dirty-only save and orphan target rebind", () => {

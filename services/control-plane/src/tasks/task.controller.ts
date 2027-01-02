@@ -26,6 +26,7 @@ import {
   type TaskRecord,
 } from "@agent-in-box/protocol";
 import { PersistenceError } from "../persistence/errors";
+import { ConversationRepository } from "../persistence/repositories/conversation-repository";
 import { TaskService } from "../persistence/services/task-service";
 import { ResourceManagerService } from "../resources/resource-manager.service";
 import {
@@ -44,6 +45,9 @@ export class TaskController {
     @Optional()
     @Inject(WorkerTaskProvisioningService)
     private readonly provisioning?: WorkerTaskProvisioningService,
+    @Optional()
+    @Inject(ConversationRepository)
+    private readonly conversations?: ConversationRepository,
   ) {}
 
   @Get("board")
@@ -57,7 +61,16 @@ export class TaskController {
       this.tasks.board(parseFilters(projectId, vmId, workerId, status)),
       this.resources.report(),
     ]);
-    return { ...board, resources };
+    // Names on the board come from stored conversation titles so every page
+    // labels a Worker the same way; missing rows are simply omitted.
+    const conversationTitles = this.conversations
+      ? await this.conversations.titlesByIds(board.workers.map((worker) => worker.conversationId))
+      : undefined;
+    return {
+      ...board,
+      resources,
+      ...(conversationTitles ? { conversationTitles } : {}),
+    };
   }
 
   @Get()

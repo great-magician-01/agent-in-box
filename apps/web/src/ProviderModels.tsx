@@ -28,7 +28,7 @@ const MAX_TOKENS_PRESETS = [
 ];
 
 function supportsImageInput(model: ModelDefinition): boolean {
-  // 旧配置省略 input 时默认 text+image，与后端 worker-runtime 策略一致。
+  // 旧模型没有单独标注输入类型时，默认按支持文本和图片处理，与后端策略一致。
   return model.input ? model.input.includes("image") : true;
 }
 
@@ -95,7 +95,7 @@ export function ProviderModels({
     <section className="pm" aria-label="模型列表">
       <div className="pm-toolbar">
         <span className="pm-summary">
-          模型白名单 <span>{models.length} 个</span>
+          模型列表 <span>{models.length} 个</span>
         </span>
         <button
           type="button"
@@ -220,19 +220,21 @@ export function ProviderModels({
                         </label>
                       </div>
                       <TokenLimitFieldEditor
-                        label="上下文窗口（contextWindow）"
+                        label="上下文长度（单位 token）"
+                        fieldName="contextWindow"
                         placeholder="例如 1000000，留空用默认"
                         value={contextWindow}
                         presets={CONTEXT_WINDOW_PRESETS}
-                        presetGroupLabel="上下文窗口快捷选择"
+                        presetGroupLabel="上下文长度快捷选择"
                         onChange={(raw) => updateTokenLimit(index, "contextWindow", raw)}
                       />
                       <TokenLimitFieldEditor
-                        label="最大输出（maxTokens）"
+                        label="单次回复上限（单位 token）"
+                        fieldName="maxTokens"
                         placeholder="例如 128000，留空用默认"
                         value={maxTokens}
                         presets={MAX_TOKENS_PRESETS}
-                        presetGroupLabel="最大输出快捷选择"
+                        presetGroupLabel="单次回复上限快捷选择"
                         onChange={(raw) => updateTokenLimit(index, "maxTokens", raw)}
                       />
                     </div>
@@ -249,7 +251,9 @@ export function ProviderModels({
 
       <p className="pm-note pm-footnote">
         <Info aria-hidden="true" />
-        <span>「已声明」仅表示配置声明，图片与工具能力以连接验证实测结果为准。</span>
+        <span>
+          旧模型没有单独标注输入类型时，默认按支持图片处理；「已声明」只表示配置里这样填写，实际能力以连接验证的实测结果为准。
+        </span>
       </p>
     </section>
   );
@@ -257,6 +261,7 @@ export function ProviderModels({
 
 function TokenLimitFieldEditor({
   label,
+  fieldName,
   placeholder,
   value,
   presets,
@@ -264,6 +269,7 @@ function TokenLimitFieldEditor({
   onChange,
 }: {
   label: string;
+  fieldName: string;
   placeholder: string;
   value: number | undefined;
   presets: ReadonlyArray<{ label: string; value: number }>;
@@ -273,10 +279,13 @@ function TokenLimitFieldEditor({
   const id = useId();
   return (
     <div className="field pm-limit">
-      <label htmlFor={id}>{label}</label>
+      <label htmlFor={id} title={`配置字段名：${fieldName}`}>
+        {label}
+      </label>
       <input
         id={id}
         type="number"
+        title={`配置字段名：${fieldName}`}
         className="input"
         min={1}
         step={1}

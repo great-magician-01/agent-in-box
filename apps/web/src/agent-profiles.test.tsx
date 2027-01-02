@@ -294,7 +294,7 @@ describe("AgentProfiles", () => {
     });
     chooseOption("引擎类型", "Claude Code");
     chooseOption("模型来源", "自定义网关");
-    chooseOption("模型 Provider", "gateway-b");
+    chooseOption("模型服务商", "gateway-b");
     chooseOption("模型", "Model B2");
     chooseOption("凭据模式", "Worker 直接使用凭据");
     chooseOption("工具策略", "使用引擎原生工具");
@@ -419,7 +419,7 @@ describe("AgentProfiles", () => {
     render(<AgentProfiles />);
     const dialog = await openCustomEditor();
 
-    expect(within(dialog).queryByLabelText("子密钥引用 ID")).toBeNull();
+    expect(within(dialog).queryByLabelText("子密钥名称")).toBeNull();
     expect(within(dialog).queryByRole("button", { name: "保存子密钥" })).toBeNull();
     expect(within(dialog).queryByText(/子密钥/)).toBeNull();
     expect(within(dialog).queryByText(/主密钥/)).toBeNull();
@@ -434,7 +434,7 @@ describe("AgentProfiles", () => {
     const dialog = await screen.findByRole("dialog");
     chooseOption("凭据模式", "Worker 直接使用凭据");
 
-    const refInput = within(dialog).getByLabelText("子密钥引用 ID") as HTMLInputElement;
+    const refInput = within(dialog).getByLabelText("子密钥名称") as HTMLInputElement;
     expect(refInput.value).toMatch(/^subkey-[0-9a-f]{8}$/);
     fireEvent.change(refInput, { target: { value: "my-key" } });
     expect(refInput.value).toBe("my-key");
@@ -450,7 +450,7 @@ describe("AgentProfiles", () => {
     render(<AgentProfiles />);
     const dialog = await openCustomEditor();
 
-    expect((within(dialog).getByLabelText("子密钥引用 ID") as HTMLInputElement).value).toBe(
+    expect((within(dialog).getByLabelText("子密钥名称") as HTMLInputElement).value).toBe(
       "subkey-a1b2c3d4",
     );
     const secretInput = within(dialog).getByLabelText("子密钥") as HTMLInputElement;
@@ -459,10 +459,14 @@ describe("AgentProfiles", () => {
     expect(within(dialog).getByRole("button", { name: "保存子密钥" })).toBeTruthy();
     expect(within(dialog).getByText("尚未保存子密钥")).toBeTruthy();
     expect(
-      within(dialog).getByText("未配置子密钥：直连会把 Provider 主密钥交给云端进程（不落盘）"),
+      within(dialog).getByText(
+        "还没有配置子密钥：直连时会把服务商的主密钥交给云端进程使用（不会写入磁盘）。",
+      ),
     ).toBeTruthy();
     // gateway-a is scoped, so the form nudges the user to issue a sub-key.
-    expect(within(dialog).getByText("该网关支持子密钥，建议配置")).toBeTruthy();
+    expect(
+      within(dialog).getByText("这个服务商支持子密钥，建议配置（主密钥仍留在这台电脑上）。"),
+    ).toBeTruthy();
     await waitFor(() => expect(fake.status).toHaveBeenCalledTimes(1));
   });
 
@@ -481,13 +485,19 @@ describe("AgentProfiles", () => {
     render(<AgentProfiles />);
     const dialog = await openCustomEditor();
 
-    expect((within(dialog).getByLabelText("子密钥引用 ID") as HTMLInputElement).value).toBe("");
+    expect((within(dialog).getByLabelText("子密钥名称") as HTMLInputElement).value).toBe("");
     expect(within(dialog).getByText("尚未保存子密钥")).toBeTruthy();
     expect(
-      within(dialog).getByText("未配置子密钥：直连会把 Provider 主密钥交给云端进程（不落盘）"),
+      within(dialog).getByText(
+        "还没有配置子密钥：直连时会把服务商的主密钥交给云端进程使用（不会写入磁盘）。",
+      ),
     ).toBeTruthy();
-    expect(within(dialog).getByText("该网关只有主密钥，直连将把主密钥交给云端")).toBeTruthy();
-    expect(within(dialog).queryByText("该网关支持子密钥，建议配置")).toBeNull();
+    expect(
+      within(dialog).getByText("这个服务商不提供子密钥，直连时会把主密钥交给云端进程使用。"),
+    ).toBeTruthy();
+    expect(
+      within(dialog).queryByText("这个服务商支持子密钥，建议配置（主密钥仍留在这台电脑上）。"),
+    ).toBeNull();
     await waitFor(() => expect(fake.status).toHaveBeenCalled());
   });
 
@@ -514,9 +524,13 @@ describe("AgentProfiles", () => {
     });
     await waitFor(() => expect(secretInput.value).toBe(""));
     expect(await within(dialog).findByText("已保存子密钥")).toBeTruthy();
-    expect(within(dialog).queryByText(/未配置子密钥/)).toBeNull();
-    expect(within(dialog).queryByText("该网关支持子密钥，建议配置")).toBeNull();
-    expect(within(dialog).queryByText("该网关只有主密钥，直连将把主密钥交给云端")).toBeNull();
+    expect(within(dialog).queryByText(/还没有配置子密钥/)).toBeNull();
+    expect(
+      within(dialog).queryByText("这个服务商支持子密钥，建议配置（主密钥仍留在这台电脑上）。"),
+    ).toBeNull();
+    expect(
+      within(dialog).queryByText("这个服务商不提供子密钥，直连时会把主密钥交给云端进程使用。"),
+    ).toBeNull();
 
     // The secret must never land in persistent browser state.
     const stored = Object.keys(localStorage)
@@ -533,14 +547,14 @@ describe("AgentProfiles", () => {
     render(<AgentProfiles />);
     const dialog = await openCustomEditor();
 
-    fireEvent.change(within(dialog).getByLabelText("子密钥引用 ID"), {
+    fireEvent.change(within(dialog).getByLabelText("子密钥名称"), {
       target: { value: "Bad Ref!" },
     });
     fireEvent.click(within(dialog).getByRole("button", { name: "保存档案" }));
 
     expect(
       await within(dialog).findByText(
-        "子密钥引用 ID 须以小写字母或数字开头，只包含小写字母、数字、下划线和短横线，最长 40 个字符",
+        "子密钥名称须以小写字母或数字开头，只包含小写字母、数字、下划线和短横线，最长 40 个字符",
       ),
     ).toBeTruthy();
     expect(mocks.updateAgentProfile).not.toHaveBeenCalled();
@@ -549,7 +563,7 @@ describe("AgentProfiles", () => {
     mocks.updateAgentProfile.mockResolvedValue(
       profile({ credentialMode: "direct", credentialRef: "subkey-77777777" }),
     );
-    fireEvent.change(within(dialog).getByLabelText("子密钥引用 ID"), {
+    fireEvent.change(within(dialog).getByLabelText("子密钥名称"), {
       target: { value: "subkey-77777777" },
     });
     fireEvent.click(within(dialog).getByRole("button", { name: "保存档案" }));
@@ -572,7 +586,7 @@ describe("AgentProfiles", () => {
     expect(within(dialog).queryByRole("button", { name: "保存子密钥" })).toBeNull();
     expect(
       within(dialog).getByText(
-        "子密钥只保存在桌面应用的系统安全存储中；浏览器模式只能填写子密钥引用 ID。",
+        "子密钥只保存在这台电脑的系统安全存储里；浏览器模式只能填写它的名称（子密钥引用 ID）。",
       ),
     ).toBeTruthy();
   });
@@ -625,16 +639,20 @@ describe("AgentProfiles", () => {
     const dialog = await openCustomEditor();
 
     // The inline alert shows before submitting; no capability hint without a gateway.
-    expect(within(dialog).getByRole("alert").textContent).toBe("直连档案必须选择自己的网关与模型");
-    expect(within(dialog).queryByText("该网关支持子密钥，建议配置")).toBeNull();
+    expect(within(dialog).getByRole("alert").textContent).toBe("直连模式必须选择自己的网关与模型");
+    expect(
+      within(dialog).queryByText("这个服务商支持子密钥，建议配置（主密钥仍留在这台电脑上）。"),
+    ).toBeNull();
 
     fireEvent.click(within(dialog).getByRole("button", { name: "保存档案" }));
-    expect(screen.getAllByText("直连档案必须选择自己的网关与模型")).toHaveLength(1);
+    expect(screen.getAllByText("直连模式必须选择自己的网关与模型")).toHaveLength(1);
     expect(mocks.updateAgentProfile).not.toHaveBeenCalled();
 
     // Choosing its own gateway and model allows the profile to be saved.
     chooseOption("模型来源", "自定义网关");
-    expect(within(dialog).getByText("该网关支持子密钥，建议配置")).toBeTruthy();
+    expect(
+      within(dialog).getByText("这个服务商支持子密钥，建议配置（主密钥仍留在这台电脑上）。"),
+    ).toBeTruthy();
     fireEvent.click(within(dialog).getByRole("button", { name: "保存档案" }));
 
     await waitFor(() => expect(mocks.updateAgentProfile).toHaveBeenCalledTimes(1));
@@ -663,7 +681,7 @@ describe("AgentProfiles", () => {
     const dialog = await openCustomEditor();
     await waitFor(() => expect(fake.status).toHaveBeenCalled());
 
-    fireEvent.change(within(dialog).getByLabelText("子密钥引用 ID"), {
+    fireEvent.change(within(dialog).getByLabelText("子密钥名称"), {
       target: { value: "subkey-new12345" },
     });
     fireEvent.click(within(dialog).getByRole("button", { name: "保存档案" }));
@@ -697,7 +715,7 @@ describe("AgentProfiles", () => {
     const dialog = await openCustomEditor();
     await waitFor(() => expect(fake.status).toHaveBeenCalled());
 
-    fireEvent.change(within(dialog).getByLabelText("子密钥引用 ID"), {
+    fireEvent.change(within(dialog).getByLabelText("子密钥名称"), {
       target: { value: "subkey-new12345" },
     });
     fireEvent.click(within(dialog).getByRole("button", { name: "保存档案" }));

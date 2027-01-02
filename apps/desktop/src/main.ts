@@ -10,6 +10,7 @@ import {
   dialog,
   Menu,
   nativeImage,
+  nativeTheme,
   Notification,
   safeStorage,
   session,
@@ -45,6 +46,7 @@ import {
 } from "./service-shutdown";
 import { registerDesktopIpc, type DesktopIpcHandle, type DesktopUpdateActions } from "./ipc";
 import { IPC_CHANNELS } from "./ipc-channels";
+import { themeBackgroundColor } from "./theme-sync";
 import { JsonLineLogger } from "./logger";
 import { applyLoginItem } from "./login-item";
 import { loadOrCreateInstanceKey } from "./instance-identity";
@@ -542,7 +544,7 @@ function createWindow(show = !startHidden): BrowserWindow {
     height: 820,
     minWidth: 900,
     minHeight: 620,
-    backgroundColor: "#fbfbfc",
+    backgroundColor: themeBackgroundColor(nativeTheme.shouldUseDarkColors),
     show: false,
     title: "Agent-in-Box",
     icon: windowIcon(),

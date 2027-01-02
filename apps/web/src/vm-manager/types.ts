@@ -46,12 +46,17 @@ export const RESOURCE_PRESSURE_LABELS: Record<ResourceReport["pressure"], string
   critical: "紧张",
 };
 
+/** The single user-facing name for the recommended prepare path. */
+export const QUICK_PREPARE_LABEL = "一键准备默认工作环境";
+
 export interface CreateMenuItem {
   id: string;
   label: string;
   description?: string;
   icon?: LucideIcon;
   disabled?: boolean;
+  /** Shown in place of the description while the item is disabled. */
+  disabledReason?: string;
   onSelect(): void;
 }
 

@@ -269,6 +269,21 @@ export function ObserverSidebar({
 
   const selected = vms.find((item) => item.vm.id === selectedVmId) ?? null;
   const status = worker?.worker.status ?? router?.status;
+  // Worker follows Router when it has no explicit model of its own.
+  const modelSelection = worker
+    ? {
+        providerId: worker.worker.providerId?.trim() || router?.providerId?.trim() || null,
+        modelId: worker.worker.modelId?.trim() || router?.modelId?.trim() || null,
+      }
+    : router
+      ? { providerId: router.providerId?.trim() || null, modelId: router.modelId?.trim() || null }
+      : null;
+  const modelSummary =
+    modelSelection === null
+      ? null
+      : modelSelection.providerId && modelSelection.modelId
+        ? `模型：${modelSelection.providerId} / ${modelSelection.modelId}`
+        : "模型：未选择模型";
 
   return (
     <aside
@@ -337,11 +352,7 @@ export function ObserverSidebar({
             <strong>
               {status === "running" ? "正在执行" : status === "failed" ? "执行失败" : "当前空闲"}
             </strong>
-            <span className="muted small">
-              {worker
-                ? `${worker.worker.providerId ?? "默认模型"} / ${worker.worker.modelId ?? "默认"}`
-                : `${router?.providerId ?? "未配置"} / ${router?.modelId ?? "未配置"}`}
-            </span>
+            {modelSummary ? <span className="muted small">{modelSummary}</span> : null}
           </div>
           <h3>最近工具调用</h3>
           {toolCalls.length === 0 ? (

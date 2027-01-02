@@ -9,6 +9,7 @@ import type {
   WorkerStatus,
 } from "./common";
 import type { WorkerRecord } from "./records";
+import type { TurnActivityView } from "./router";
 
 /* Phase 6: in-guest Worker sessions and the host-side Model Broker. */
 export type WorkerModelApi = "openai-completions" | "anthropic-messages";
@@ -47,6 +48,8 @@ export interface WorkerRuntimeView {
 export interface WorkerView {
   worker: WorkerRecord;
   runtime: WorkerRuntimeView;
+  /** Present only while a Worker turn is running on the host. */
+  activity?: TurnActivityView | null;
 }
 
 export interface WorkerPromptRequest {

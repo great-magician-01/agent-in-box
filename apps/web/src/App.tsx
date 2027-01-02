@@ -61,6 +61,17 @@ const NAV_ITEMS: Array<{ id: AppView; label: string; hint: string }> = [
   { id: "settings", label: "设置", hint: "存储、资源、桌面与更新" },
 ];
 
+const KNOWN_VIEW_IDS: ReadonlySet<string> = new Set(NAV_ITEMS.map((item) => item.id));
+
+// Views where the observer panel has a Worker or VM context to show.
+const OBSERVER_VIEWS: ReadonlySet<AppView> = new Set(["session", "projects", "tasks", "vms"]);
+
+function hasKnownViewHash(hash: string): boolean {
+  const path = hash.replace(/^#\/?/, "").split("?")[0] ?? "";
+  const [view] = path.split("/").filter(Boolean);
+  return view !== undefined && KNOWN_VIEW_IDS.has(view);
+}
+
 type AuthState =
   | { state: "checking" }
   | { state: "anonymous"; info: LocalAuthSessionView }
@@ -292,11 +303,21 @@ function AuthenticatedApp({
 
   const commitRoute = useCallback(
     (next: AppRoute, replace = false) => {
-      setRoute(next);
+      // View state kept in the query (task filters, detail tab) survives a
+      // navigation inside the same view; another view starts with a clean query.
+      const current = parseRoute(window.location.hash);
+      const route =
+        next.view === current.view && Object.keys(next.query).length === 0
+          ? { ...next, query: current.query }
+          : next;
+      setRoute(route);
       if (compactShell) setSidebarCollapsed(true);
-      const hash = routeHash(next);
+      const hash = routeHash(route);
       if (window.location.hash !== hash) {
         window.history[replace ? "replaceState" : "pushState"](null, "", hash);
+        // pushState/replaceState do not fire hashchange, which the route-query
+        // readers rely on to stay in step with the URL.
+        window.dispatchEvent(new Event("hashchange"));
       }
     },
     [compactShell],
@@ -355,20 +376,37 @@ function AuthenticatedApp({
     };
   }, []);
 
+  // The compact shell collapses the sidebar on the user's behalf, so widening
+  // the window has to restore it instead of leaving it hidden behind the toggle.
+  const autoCollapsedRef = useRef(false);
   useEffect(() => {
-    if (compactShell) setSidebarCollapsed(true);
+    if (compactShell) {
+      autoCollapsedRef.current = true;
+      setSidebarCollapsed(true);
+      return;
+    }
+    if (autoCollapsedRef.current) {
+      autoCollapsedRef.current = false;
+      setSidebarCollapsed(false);
+    }
   }, [compactShell]);
 
   useEffect(() => {
     if (!bridge) return;
-    // The desktop app always opens on the session view; a hash left over from
-    // a previous run must not resurrect an old page.
-    if (window.location.hash !== "#/session") {
-      window.history.replaceState(null, "", "#/session");
-      setRoute(DEFAULT_ROUTE);
-      setSelectedWorkerContext(null);
-    }
+    // Desktop launch honours a valid deep link (tasks, a worker session,
+    // projects, settings, overview, …). Only an empty or unrecognised hash
+    // falls back to the main session; a missing worker id is handled by
+    // WorkerConversation's own error state.
+    if (hasKnownViewHash(window.location.hash)) return;
+    window.history.replaceState(null, "", "#/session");
+    setRoute(DEFAULT_ROUTE);
+    setSelectedWorkerContext(null);
   }, [bridge]);
+
+  useEffect(() => {
+    // The observer panel has no context outside its views; close it there.
+    if (!OBSERVER_VIEWS.has(view)) setObserverOpen(false);
+  }, [view]);
 
   useEffect(() => {
     if (!bridge) return;
@@ -631,6 +669,7 @@ function AuthenticatedApp({
           selectedWorkerId={route.workerId}
           revision={workspaceRevision}
           modal={compactShell}
+          visible={!sidebarCollapsed}
           unreadCount={notifications.view?.unreadCount ?? 0}
           version={online ? `协议 ${online.protocolVersion}` : null}
           canLock={!bridge}
@@ -683,7 +722,7 @@ function AuthenticatedApp({
             </div>
           </div>
           <div className="header-actions">
-            {workspaceVisible && (
+            {workspaceVisible && OBSERVER_VIEWS.has(view) && (
               <button
                 type="button"
                 className={observerOpen ? "header-tool active" : "header-tool"}
@@ -829,6 +868,7 @@ function AuthenticatedApp({
                     <WorkerConversation
                       workerId={route.workerId}
                       revision={workspaceRevision}
+                      conversationTitle={selectedWorkerContext?.conversationTitle ?? null}
                       onChanged={onWorkspaceChanged}
                     />
                   </section>

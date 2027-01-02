@@ -25,6 +25,7 @@ import { effectiveModelSelection, updateModelConfigurationWithApply } from "./mo
 import { ModelConnectionForm, type ModelConnectionSaveResult } from "./ModelConnectionForm";
 import { ErrorState, LoadingState } from "./ui";
 import { CUSTOM_PRESET_ID, DEFAULT_PRESET_ID, PROVIDER_PRESETS } from "./provider-presets";
+import "./OnboardingWizard.css";
 
 interface OnboardingWizardProps {
   initialState: OnboardingState;
@@ -274,40 +275,15 @@ export function OnboardingWizard({
 
       <div className="onb-body">
         <div className={step === "model" ? "card onb-main onb-main-model" : "card onb-main"}>
-          {step === "storage" ? (
-            <div className="onb-step">
-              <h1>文件保存在哪里？</h1>
-              <p className="onb-sub">
-                工作文件、镜像和虚拟机都会放在这个目录。直接用推荐目录即可。
-              </p>
-              <div className="dir-pick">
-                <label className="field">
-                  <span>保存目录</span>
-                  {canBrowse ? (
-                    <div className="input-affix">
-                      <input
-                        className="input"
-                        value={dataRoot}
-                        onChange={(event) => {
-                          setDataRoot(event.target.value);
-                          storageValidationGeneration.current += 1;
-                          setStorage(null);
-                          setError(null);
-                        }}
-                        disabled={initialState.dataRootSource === "environment"}
-                        spellCheck={false}
-                      />
-                      <button
-                        type="button"
-                        className="ibtn"
-                        aria-label="浏览选择保存目录"
-                        title="浏览…"
-                        onClick={() => void browse()}
-                      >
-                        <FolderOpen aria-hidden="true" />
-                      </button>
-                    </div>
-                  ) : (
+          {/* Both steps stay mounted so 「上一步」 keeps everything typed in the model form. */}
+          <div className="onb-step" hidden={step !== "storage"}>
+            <h1>文件保存在哪里？</h1>
+            <p className="onb-sub">工作文件、镜像和虚拟机都会放在这个目录。直接用推荐目录即可。</p>
+            <div className="dir-pick">
+              <label className="field">
+                <span>保存目录</span>
+                {canBrowse ? (
+                  <div className="input-affix">
                     <input
                       className="input"
                       value={dataRoot}
@@ -320,124 +296,145 @@ export function OnboardingWizard({
                       disabled={initialState.dataRootSource === "environment"}
                       spellCheck={false}
                     />
-                  )}
-                </label>
-                <button
-                  type="button"
-                  className="btn secondary"
-                  onClick={() => void validateStorage(dataRoot)}
-                  disabled={storageBusy || !dataRoot.trim()}
-                >
-                  {storageBusy ? "检查中…" : "检查目录"}
-                </button>
+                    <button
+                      type="button"
+                      className="ibtn"
+                      aria-label="浏览选择保存目录"
+                      title="浏览…"
+                      onClick={() => void browse()}
+                    >
+                      <FolderOpen aria-hidden="true" />
+                    </button>
+                  </div>
+                ) : (
+                  <input
+                    className="input"
+                    value={dataRoot}
+                    onChange={(event) => {
+                      setDataRoot(event.target.value);
+                      storageValidationGeneration.current += 1;
+                      setStorage(null);
+                      setError(null);
+                    }}
+                    disabled={initialState.dataRootSource === "environment"}
+                    spellCheck={false}
+                  />
+                )}
+              </label>
+              <button
+                type="button"
+                className="btn secondary"
+                onClick={() => void validateStorage(dataRoot)}
+                disabled={storageBusy || !dataRoot.trim()}
+              >
+                {storageBusy ? "检查中…" : "检查目录"}
+              </button>
+            </div>
+            <p className="field-help muted xs">
+              {DATA_ROOT_SOURCE_LABELS[initialState.dataRootSource]}
+            </p>
+            {storage?.ok && (
+              <div className="dir-ok">
+                <CircleCheck aria-hidden="true" />
+                <span>
+                  <b>目录可用</b> · 可用 {formatBytes(storage.freeBytes)} / 共{" "}
+                  {formatBytes(storage.totalBytes)}
+                </span>
               </div>
-              <p className="field-help muted xs">
-                {DATA_ROOT_SOURCE_LABELS[initialState.dataRootSource]}
+            )}
+            {storage?.warnings.map((warning) => (
+              <p key={warning} className="onb-warn">
+                <AlertTriangle aria-hidden="true" />
+                <span>{warning}</span>
               </p>
-              {storage?.ok && (
-                <div className="dir-ok">
-                  <CircleCheck aria-hidden="true" />
-                  <span>
-                    <b>目录可用</b> · 可用 {formatBytes(storage.freeBytes)} / 共{" "}
-                    {formatBytes(storage.totalBytes)}
+            ))}
+            {storageBusy && !storage && <LoadingState label="正在检查保存目录…" />}
+            {error && <ErrorState message={error} />}
+          </div>
+          <div className="onb-step onb-model-step" hidden={step !== "model"}>
+            <h1>连接你的 AI 模型</h1>
+            <p className="onb-sub">
+              填入 API Key（本地免密网关可勾选无需 API
+              Key），点底部「验证并保存」一次完成；也可跳过模型先进入桌面。
+            </p>
+
+            <fieldset className="onb-vm-fieldset" data-testid="onb-vm-choice">
+              <legend>是否现在准备本机虚拟机环境？</legend>
+              <div className="onb-vm-options">
+                <label className="onb-vm-option">
+                  <input
+                    type="radio"
+                    name="onboarding-local-vm"
+                    data-testid="onb-vm-skip"
+                    checked={!prepareLocalVm}
+                    disabled={busyAll}
+                    onChange={() => setPrepareLocalVm(false)}
+                  />
+                  <span className="onb-vm-option-body">
+                    <strong>
+                      <Server aria-hidden="true" />
+                      暂不准备本机（可先仅用 SSH）
+                    </strong>
+                    <span>不下载本机镜像；稍后可在首页手动一键准备。</span>
                   </span>
-                </div>
-              )}
-              {storage?.warnings.map((warning) => (
-                <p key={warning} className="onb-warn">
-                  <AlertTriangle aria-hidden="true" />
-                  <span>{warning}</span>
-                </p>
-              ))}
-              {storageBusy && !storage && <LoadingState label="正在检查保存目录…" />}
-              {error && <ErrorState message={error} />}
-            </div>
-          ) : (
-            <div className="onb-step onb-model-step">
-              <h1>连接你的 AI 模型</h1>
-              <p className="onb-sub">
-                填入 API Key（本地免密网关可勾选无需 API
-                Key），点底部「验证并保存」一次完成；也可跳过模型先进入桌面。
-              </p>
+                </label>
+                <label className="onb-vm-option">
+                  <input
+                    type="radio"
+                    name="onboarding-local-vm"
+                    data-testid="onb-vm-prepare"
+                    checked={prepareLocalVm}
+                    disabled={busyAll}
+                    onChange={() => setPrepareLocalVm(true)}
+                  />
+                  <span className="onb-vm-option-body">
+                    <strong>
+                      <Monitor aria-hidden="true" />
+                      现在准备本机环境
+                    </strong>
+                    <span>下载 QEMU 与 Linux 镜像（通常数 GB）；无模型也可先准备。</span>
+                  </span>
+                </label>
+              </div>
+            </fieldset>
 
-              <fieldset className="onb-vm-fieldset" data-testid="onb-vm-choice">
-                <legend>是否现在准备本机虚拟机环境？</legend>
-                <div className="onb-vm-options">
-                  <label className="onb-vm-option">
-                    <input
-                      type="radio"
-                      name="onboarding-local-vm"
-                      data-testid="onb-vm-skip"
-                      checked={!prepareLocalVm}
-                      disabled={busyAll}
-                      onChange={() => setPrepareLocalVm(false)}
-                    />
-                    <span className="onb-vm-option-body">
-                      <strong>
-                        <Server aria-hidden="true" />
-                        暂不准备本机（可先仅用 SSH）
-                      </strong>
-                      <span>不下载本机镜像；稍后可在首页手动一键准备。</span>
-                    </span>
-                  </label>
-                  <label className="onb-vm-option">
-                    <input
-                      type="radio"
-                      name="onboarding-local-vm"
-                      data-testid="onb-vm-prepare"
-                      checked={prepareLocalVm}
-                      disabled={busyAll}
-                      onChange={() => setPrepareLocalVm(true)}
-                    />
-                    <span className="onb-vm-option-body">
-                      <strong>
-                        <Monitor aria-hidden="true" />
-                        现在准备本机环境
-                      </strong>
-                      <span>下载 QEMU 与 Linux 镜像（通常数 GB）；无模型也可先准备。</span>
-                    </span>
-                  </label>
-                </div>
-              </fieldset>
+            {!modelConfigLoaded ? (
+              <LoadingState label="正在读取已有模型配置…" />
+            ) : modelConfigError ? (
+              <ErrorState
+                title="已有模型配置读取失败"
+                message={modelConfigError}
+                onRetry={() => {
+                  setModelConfigLoaded(false);
+                  void loadModelConfig();
+                }}
+              />
+            ) : (
+              <ModelConnectionForm
+                formId={MODEL_CONNECTION_FORM_ID}
+                hideActions
+                bridge={bridge}
+                providers={modelConfig?.providers ?? []}
+                initialPresetId={initialPresetId}
+                submitLabel="验证并保存"
+                onBusyChange={setConnectionBusy}
+                onSaved={handleConnectionSaved}
+                notice={
+                  bridge === null ? (
+                    <div className="notice info" role="status">
+                      <strong>浏览器无法写入系统密钥库。</strong>
+                      <span>
+                        可以使用「无需 API
+                        Key」的本地网关，或点击底部「跳过模型设置」，稍后在桌面应用中配置。
+                      </span>
+                    </div>
+                  ) : undefined
+                }
+              />
+            )}
 
-              {!modelConfigLoaded ? (
-                <LoadingState label="正在读取已有模型配置…" />
-              ) : modelConfigError ? (
-                <ErrorState
-                  title="已有模型配置读取失败"
-                  message={modelConfigError}
-                  onRetry={() => {
-                    setModelConfigLoaded(false);
-                    void loadModelConfig();
-                  }}
-                />
-              ) : (
-                <ModelConnectionForm
-                  formId={MODEL_CONNECTION_FORM_ID}
-                  hideActions
-                  bridge={bridge}
-                  providers={modelConfig?.providers ?? []}
-                  initialPresetId={initialPresetId}
-                  submitLabel="验证并保存"
-                  onBusyChange={setConnectionBusy}
-                  onSaved={handleConnectionSaved}
-                  notice={
-                    bridge === null ? (
-                      <div className="notice info" role="status">
-                        <strong>浏览器无法写入系统密钥库。</strong>
-                        <span>
-                          可以使用「无需 API
-                          Key」的本地网关，或点击底部「跳过模型设置」，稍后在桌面应用中配置。
-                        </span>
-                      </div>
-                    ) : undefined
-                  }
-                />
-              )}
-
-              {error && <ErrorState message={error} />}
-            </div>
-          )}
+            {error && <ErrorState message={error} />}
+          </div>
         </div>
 
         <aside className="card onb-side" aria-labelledby="onb-auto-title">

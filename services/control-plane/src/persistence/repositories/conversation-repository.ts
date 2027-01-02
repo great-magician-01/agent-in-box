@@ -87,6 +87,22 @@ export class ConversationRepository {
     return { inserted: true, id };
   }
 
+  /** Stored titles (trimmed) for the given conversation ids; missing rows are omitted. */
+  async titlesByIds(ids: readonly string[]): Promise<Record<string, string>> {
+    const unique = [...new Set(ids)].filter(Boolean);
+    const titles: Record<string, string> = {};
+    for (let index = 0; index < unique.length; index += 500) {
+      const batch = unique.slice(index, index + 500);
+      const rows = await this.db
+        .selectFrom("conversations")
+        .select(["id", "title"])
+        .where("id", "in", batch)
+        .execute();
+      for (const row of rows) titles[row.id] = row.title.trim();
+    }
+    return titles;
+  }
+
   private async resolveWorkerId(
     input: AppendConversationMessageInput,
     executor: DatabaseExecutor,

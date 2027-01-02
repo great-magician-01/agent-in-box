@@ -53,10 +53,13 @@ export function SshTargetDialog({
   const savedProfileId = savedProfile?.id ?? null;
   const finishedRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
+  const cancelRequestedRef = useRef(false);
+  // Incremented for every submitted run and on cancel; stale runs ignore results.
+  const runTokenRef = useRef(0);
 
   const finish = useCallback(
     (view: VmInstanceView): void => {
-      if (finishedRef.current) return;
+      if (finishedRef.current || cancelRequestedRef.current) return;
       finishedRef.current = true;
       void onCreated(view);
       onClose();
@@ -74,6 +77,23 @@ export function SshTargetDialog({
     // Cancel never masquerades as completed connect/creation: do NOT call onCreated.
     onClose();
   }, [busy, clearTrust, onClose, trust.challenge, trust.mismatch]);
+
+  // 取消 stays available while connecting/preparing: abort the in-flight flow
+  // and close right away. Late results are ignored via cancelRequestedRef, so a
+  // cancelled flow never calls onCreated.
+  function cancelFlow(): void {
+    if (!busy) {
+      requestClose();
+      return;
+    }
+    cancelRequestedRef.current = true;
+    runTokenRef.current += 1;
+    abortRef.current?.abort();
+    clearTrust();
+    setProgress(null);
+    setBusy(false);
+    onClose();
+  }
 
   const panelRef = useModalFocus<HTMLFormElement>(open, requestClose);
 
@@ -128,9 +148,14 @@ export function SshTargetDialog({
     }
   }
 
-  async function runPrepare(profileId: string, workspace: string): Promise<void> {
+  async function runPrepare(profileId: string, workspace: string, runToken: number): Promise<void> {
     const controller = new AbortController();
     abortRef.current = controller;
+    const stale = (): boolean =>
+      !mountedRef.current ||
+      runTokenRef.current !== runToken ||
+      cancelRequestedRef.current ||
+      controller.signal.aborted;
     setPrecheckChecks([]);
     setFlowNotice(null);
     try {
@@ -149,11 +174,11 @@ export function SshTargetDialog({
           },
         },
       );
-      if (!mountedRef.current) return;
+      if (stale()) return;
       toast.success("远程电脑已连接并可以使用");
       const view =
         typeof api.vm === "function" ? await api.vm(result.targetId).catch(() => null) : null;
-      if (!mountedRef.current) return;
+      if (stale()) return;
       if (view) {
         finish(view);
       } else {
@@ -161,7 +186,7 @@ export function SshTargetDialog({
         onClose();
       }
     } catch (cause) {
-      if (!mountedRef.current) return;
+      if (stale()) return;
       if (isSshFlowCancelled(cause)) {
         setFlowNotice(
           "已取消自动连接：档案与已创建目标（如有）均已保留，可重新点击「连接并准备」继续，或点「取消」关闭。",
@@ -212,25 +237,30 @@ export function SshTargetDialog({
     setFormError(null);
     setFlowNotice(null);
     setPrecheckChecks([]);
+    const runToken = ++runTokenRef.current;
+    cancelRequestedRef.current = false;
     try {
       let profileId = savedProfile?.id ?? selectedProfileId;
       if (mode === "new" && !savedProfile) {
         setProgress({ message: "正在保存连接档案…", percent: 3 });
         const createdProfile = await api.createSshProfile(buildSshCreateRequest(draft));
         profileId = createdProfile.id;
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || runTokenRef.current !== runToken || cancelRequestedRef.current)
+          return;
         setSavedProfile(createdProfile);
       } else if (mode === "new" && savedProfile) {
         const diff = buildSshUpdateRequest(draft, savedProfile);
         if (Object.keys(diff).length > 0) {
           const updatedProfile = await api.updateSshProfile(savedProfile.id, diff);
           profileId = updatedProfile.id;
-          if (mountedRef.current) setSavedProfile(updatedProfile);
+          if (mountedRef.current && runTokenRef.current === runToken && !cancelRequestedRef.current)
+            setSavedProfile(updatedProfile);
         }
       }
 
+      if (cancelRequestedRef.current || runTokenRef.current !== runToken) return;
       if (connectAfter) {
-        await runPrepare(profileId, workspace);
+        await runPrepare(profileId, workspace, runToken);
         return;
       }
 
@@ -240,11 +270,13 @@ export function SshTargetDialog({
         ...(targetName.trim() ? { name: targetName.trim() } : {}),
         ...(workspace ? { defaultWorkspacePath: workspace } : {}),
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || runTokenRef.current !== runToken || cancelRequestedRef.current)
+        return;
       toast.success(`已添加执行目标「${created.vm.name}」（尚未连接）`);
       finish(created);
     } catch (cause) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || runTokenRef.current !== runToken || cancelRequestedRef.current)
+        return;
       const status =
         cause !== null && typeof cause === "object" ? (cause as { status?: unknown }).status : null;
       if (status === 409) {
@@ -258,7 +290,7 @@ export function SshTargetDialog({
         setFormError(apiErrorMessage(cause));
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && runTokenRef.current === runToken) {
         setProgress(null);
         setBusy(false);
       }
@@ -482,7 +514,7 @@ export function SshTargetDialog({
             </p>
           </div>
           <div className="dlg-foot">
-            <button type="button" className="secondary" disabled={busy} onClick={requestClose}>
+            <button type="button" className="secondary" onClick={cancelFlow}>
               取消
             </button>
             <button type="submit" className="primary" disabled={busy} aria-busy={busy}>

@@ -51,6 +51,12 @@ import { PrincipleService } from "../governance/principle.service";
 import { buildRouterSystemPrompt } from "./router-prompt";
 import { learnFromHumanUserMessage } from "./router-preference-learning";
 import { buildLoadedSkillsSection, isRouterSkillId, selectTurnSkills } from "./skills";
+import {
+  ActivityHintThrottle,
+  TURN_ACTIVITY_HINT_INTERVAL_MS,
+  TURN_ACTIVITY_HINT_TOPIC,
+  turnActivityView,
+} from "../runtime/turn-activity";
 import { RouterToolBrokerService } from "./router-tool-broker.service";
 import { RouterToolService } from "./router-tool.service";
 import { routerExtensionSource } from "./router-extension";
@@ -110,6 +116,10 @@ interface ActiveRouter {
   textBuffer: string;
   aborting: boolean;
   lastTool: string | null;
+  /** ISO start time of the running turn; null when idle. */
+  turnStartedAt: string | null;
+  /** Throttled live-activity invalidation hints for the running turn. */
+  activityHints: ActivityHintThrottle;
   turnTimer: NodeJS.Timeout | null;
   /** Current Router/Bot turn, echoed in message and status events. */
   turnId: string | null;
@@ -225,6 +235,7 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     this.active = null;
     if (!active) return;
     active.unsubscribe();
+    active.activityHints.clear();
     if (active.turnTimer) clearTimeout(active.turnTimer);
     await active.engine.dispose?.().catch(() => undefined);
     await this.tokens.revokeRouter(active.modelTokenId, "router_stopped").catch(() => undefined);
@@ -275,7 +286,17 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
       .where("conversation_id", "=", conversationId)
       .executeTakeFirst();
     const selection = await this.selectionInfo();
+    const active = this.active;
+    const activity = active
+      ? turnActivityView({
+          turnId: active.turnId,
+          startedAt: active.turnStartedAt,
+          lastTool: active.lastTool,
+          textBuffer: active.textBuffer,
+        })
+      : null;
     return {
+      ...(activity ? { activity } : {}),
       conversationId,
       status: this.turnInFlight ? "running" : normalizeStatus(row.status),
       providerId: row.provider_id,
@@ -434,6 +455,8 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
       session.turnId = turnId;
       session.textBuffer = "";
       session.aborting = false;
+      session.lastTool = null;
+      session.turnStartedAt = nowIso();
       await this.db
         .updateTable("router_sessions")
         .set({ status: "running", last_error: null, updated_at: nowIso() })
@@ -654,6 +677,7 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     if (active) {
       this.active = null;
       active.unsubscribe();
+      active.activityHints.clear();
       if (active.turnTimer) clearTimeout(active.turnTimer);
       const activeConversationId =
         this.conversationId ?? (await this.existingRouterConversationId());
@@ -822,6 +846,10 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
       textBuffer: "",
       aborting: false,
       lastTool: null,
+      turnStartedAt: null,
+      activityHints: new ActivityHintThrottle(TURN_ACTIVITY_HINT_INTERVAL_MS, () =>
+        this.outbox.append(TURN_ACTIVITY_HINT_TOPIC, { conversationId }, nowIso()),
+      ),
       turnTimer: null,
       turnId: null,
       principlesKey: principlesSignature(activePrinciples),
@@ -871,12 +899,15 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     switch (event.type) {
       case "text_delta":
         active.textBuffer = `${active.textBuffer}${event.delta}`.slice(-200_000);
+        if (active.turnId) active.activityHints.notify();
         return;
       case "tool_started":
         active.lastTool = event.toolName;
+        if (active.turnId) active.activityHints.notify();
         return;
       case "tool_finished":
         active.lastTool = null;
+        if (active.turnId) active.activityHints.notify();
         return;
       case "turn_finished":
         // An explicit Abort/timeout handler owns the resulting state.
@@ -947,6 +978,9 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     if (this.active !== active) return;
     const turnId = active.turnId;
     active.turnId = null;
+    active.turnStartedAt = null;
+    active.lastTool = null;
+    active.activityHints.clear();
     const status: RouterStatus = errorCode ? "failed" : "idle";
     const error = errorCode ? (active.aborting ? "Router 回合已被用户中止" : errorCode) : null;
     let update = this.db
@@ -981,6 +1015,9 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     this.active = null;
     if (active) {
       active.unsubscribe();
+      active.activityHints.clear();
+      active.turnStartedAt = null;
+      active.lastTool = null;
       if (active.turnTimer) clearTimeout(active.turnTimer);
       try {
         await active.engine.dispose?.();
@@ -1106,6 +1143,7 @@ export class RouterRuntimeService implements OnModuleInit, OnModuleDestroy {
     if (this.active !== active) return;
     this.active = null;
     active.unsubscribe();
+    active.activityHints.clear();
     if (active.turnTimer) {
       clearTimeout(active.turnTimer);
       active.turnTimer = null;

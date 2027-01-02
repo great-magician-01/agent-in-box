@@ -1,5 +1,13 @@
 /* eslint-disable react-hooks/set-state-in-effect -- server snapshots refresh from event revisions */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -10,16 +18,27 @@ import {
   Square,
 } from "lucide-react";
 import type {
+  BootstrapState,
   ModelConfigurationView,
   ModelProviderView,
   RouterMessageRecord,
   RouterToolCallRecord,
   RouterView,
+  TaskStreamState,
 } from "@agent-in-box/protocol";
 import { api, subscribeTaskEvents } from "./api";
+import { BOOTSTRAP_STATE_EVENT } from "./bootstrapEvents";
+import {
+  clearComposerDraft,
+  getComposerDraft,
+  ROUTER_DRAFT_KEY,
+  setComposerDraft,
+} from "./composerDraft";
 import { errorMessage } from "./errorMessage";
+import { formatElapsed, LiveTurnActivity, useElapsedSeconds } from "./LiveTurnActivity";
 import { MarkdownContent } from "./MarkdownContent";
 import { Select } from "./Select";
+import { useAssistantAnnouncement } from "./useAssistantAnnouncement";
 import { useConversationScroll } from "./useConversationScroll";
 import {
   ConfirmDialog,
@@ -57,7 +76,20 @@ const ROUTER_TOOL_LABELS: Record<string, string> = {
   archive_worker: "归档 Worker",
 };
 
-const SUGGESTIONS = ["整理下载目录", "批量重命名文件", "定时检查网站更新"];
+const SUGGESTIONS = [
+  {
+    label: "整理下载目录",
+    prompt: "帮我整理下载目录：按文件类型分类，重复文件先列出来给我确认。",
+  },
+  {
+    label: "批量重命名文件",
+    prompt: "帮我批量重命名文件：按内容和日期先列一份改名清单给我确认。",
+  },
+  {
+    label: "定时检查网站更新",
+    prompt: "帮我定时检查网站更新：有变化时整理成摘要发给我。",
+  },
+];
 
 export function RouterPanel({
   revision,
@@ -73,6 +105,10 @@ export function RouterPanel({
   const [switchProvider, setSwitchProvider] = useState("");
   const [switchModel, setSwitchModel] = useState("");
   const [confirmAbort, setConfirmAbort] = useState(false);
+  const [streamState, setStreamState] = useState<TaskStreamState>("reconnecting");
+  const [seenLive, setSeenLive] = useState(false);
+  const [preparingVm, setPreparingVm] = useState(false);
+  const composerHandle = useRef<ComposerFillHandle | null>(null);
 
   const load = useCallback(async (): Promise<void> => {
     try {
@@ -105,7 +141,15 @@ export function RouterPanel({
   }, [load, revision]);
 
   useEffect(
-    () => subscribeTaskEvents(() => void load(), undefined, { topics: ["router"] }),
+    () =>
+      subscribeTaskEvents(
+        () => void load(),
+        (state) => {
+          if (state === "live") setSeenLive(true);
+          setStreamState(state);
+        },
+        { topics: ["router"] },
+      ),
     [load],
   );
 
@@ -159,6 +203,14 @@ export function RouterPanel({
   }
 
   const running = view?.status === "running";
+  const activity = view?.activity ?? null;
+  const elapsed = useElapsedSeconds(activity?.startedAt ?? null);
+  const announcement = useAssistantAnnouncement(messages, {
+    label: "Router",
+    resetKey: view?.conversationId ?? null,
+    loaded: view !== null,
+  });
+  const showReconnect = streamState === "reconnecting" && seenLive && view !== null;
   const enabledProviders = (modelConfig?.providers ?? []).filter((provider) => provider.enabled);
   const selectedModel = JSON.stringify([switchProvider, switchModel]);
   const timeline = useMemo(
@@ -199,7 +251,7 @@ export function RouterPanel({
     onScroll,
     jumpToLatest,
   } = useConversationScroll(
-    `${messages.length}:${lastMessage?.id ?? ""}:${lastMessage?.content.length ?? 0}:${toolCalls.length}`,
+    `${messages.length}:${lastMessage?.id ?? ""}:${lastMessage?.content.length ?? 0}:${toolCalls.length}:${activity?.turnId ?? ""}:${activity?.partialText.length ?? 0}`,
     view?.conversationId ?? null,
     !welcomeMode,
   );
@@ -226,6 +278,7 @@ export function RouterPanel({
 
   const composer = (
     <RouterComposer
+      handleRef={composerHandle}
       canSend={canSend}
       running={running}
       busy={busy}
@@ -234,9 +287,28 @@ export function RouterPanel({
       selectedModel={selectedModel}
       abortItems={abortItems}
       onModelChange={(providerId, model) => void applyModel(providerId, model)}
+      onStop={() => setConfirmAbort(true)}
       onSubmit={send}
     />
   );
+
+  // Same action and label as the preparation banner above: start the
+  // server-side preparation and let the banner pick the new state up.
+  async function prepareVm(): Promise<void> {
+    if (preparingVm) return;
+    setPreparingVm(true);
+    setError(null);
+    try {
+      const next = await api.startBootstrap();
+      window.dispatchEvent(
+        new CustomEvent<BootstrapState>(BOOTSTRAP_STATE_EVENT, { detail: next }),
+      );
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setPreparingVm(false);
+    }
+  }
 
   const welcome = (
     <div className="welcome">
@@ -268,11 +340,16 @@ export function RouterPanel({
           </span>
           <div>
             <strong>准备虚拟机</strong>
-            <p>自动安装组件、下载镜像并创建第一台 Linux VM，约 5–20 分钟。</p>
+            <p>自动安装组件、下载镜像并创建第一台 Linux VM；耗时取决于网络和电脑性能。</p>
           </div>
-          <a className="btn secondary" href="#/vms">
-            一键准备
-          </a>
+          <button
+            type="button"
+            className="btn secondary"
+            disabled={preparingVm}
+            onClick={() => void prepareVm()}
+          >
+            {preparingVm ? "正在准备…" : "一键准备默认工作环境"}
+          </button>
         </li>
         <li>
           <span className="num" aria-hidden="true">
@@ -287,19 +364,14 @@ export function RouterPanel({
           </a>
         </li>
       </ol>
-      <div className="suggest">
-        <span>之后可以试试：</span>
-        {SUGGESTIONS.map((item) => (
-          <span className="chip" key={item}>
-            {item}
-          </span>
-        ))}
-      </div>
     </div>
   );
 
   return (
     <section className="conv router-panel" aria-label="主会话">
+      <p className="sr-only" aria-live="polite" aria-atomic="true">
+        {announcement}
+      </p>
       <div className="chat">
         <div className="chat-body">
           <div className="chat-scroll" ref={conversationRef} onScroll={onScroll} data-scroll>
@@ -325,13 +397,30 @@ export function RouterPanel({
                         : "模型服务可用后，就可以在这里开始对话。"
                     }
                   />
+                  {canSend ? (
+                    <div className="suggest-actions">
+                      <span className="suggest-label">之后可以试试：</span>
+                      {SUGGESTIONS.map((item) => (
+                        <button
+                          key={item.label}
+                          type="button"
+                          className="chip"
+                          onClick={() => composerHandle.current?.fill(item.prompt)}
+                        >
+                          {item.label}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
                 </div>
               ) : (
                 <>
-                  {running ? (
+                  {running || activity ? (
                     <p className="conv-status" role="status">
                       <span className="dot run" aria-hidden="true" />
-                      正在执行任务
+                      {activity
+                        ? `正在执行任务 · 已用时 ${formatElapsed(elapsed)}`
+                        : "正在执行任务"}
                     </p>
                   ) : null}
                   {timeline.map((item) => {
@@ -396,6 +485,18 @@ export function RouterPanel({
                       </div>
                     );
                   })}
+                  {activity ? (
+                    <LiveTurnActivity
+                      key={activity.turnId}
+                      activity={activity}
+                      speaker="Router"
+                      toolLabel={
+                        activity.lastTool
+                          ? (ROUTER_TOOL_LABELS[activity.lastTool] ?? activity.lastTool)
+                          : null
+                      }
+                    />
+                  ) : null}
                 </>
               )}
             </div>
@@ -407,8 +508,24 @@ export function RouterPanel({
             </button>
           ) : null}
         </div>
-        {view?.lastError ? <div className="notice chat-notice">{view.lastError}</div> : null}
-        {error && view !== null ? <div className="notice chat-notice">{error}</div> : null}
+        {showReconnect ? (
+          <div className="notice warn chat-notice conv-reconnect" role="status">
+            <span>实时连接中断，数据可能过期</span>
+            <button type="button" className="link-button" onClick={() => void load()}>
+              刷新
+            </button>
+          </div>
+        ) : null}
+        {view?.lastError ? (
+          <div className="notice chat-notice" role="alert">
+            {view.lastError}
+          </div>
+        ) : null}
+        {error && view !== null ? (
+          <div className="notice chat-notice" role="alert">
+            {error}
+          </div>
+        ) : null}
         <div className="composer-wrap">
           {composer}
           {composerNote ? <p className="composer-note">{composerNote}</p> : null}
@@ -460,7 +577,12 @@ function formatToolArguments(args: unknown): string {
   }
 }
 
+interface ComposerFillHandle {
+  fill(text: string): void;
+}
+
 function RouterComposer({
+  handleRef,
   canSend,
   running,
   busy,
@@ -469,8 +591,10 @@ function RouterComposer({
   selectedModel,
   abortItems,
   onModelChange,
+  onStop,
   onSubmit,
 }: {
+  handleRef: RefObject<ComposerFillHandle | null>;
   canSend: boolean;
   running: boolean;
   busy: boolean;
@@ -479,26 +603,48 @@ function RouterComposer({
   selectedModel: string;
   abortItems: MoreMenuItem[];
   onModelChange(providerId: string, model: string): void;
+  onStop(): void;
   onSubmit(text: string): Promise<boolean>;
 }): React.JSX.Element {
   // Draft state lives here so a keystroke repaints the composer only, not the
-  // whole message timeline (which can contain expensive markdown).
-  const [text, setText] = useState("");
+  // whole message timeline (which can contain expensive markdown). The draft
+  // store keeps the text when the session view unmounts on navigation.
+  const [text, setText] = useState(() => getComposerDraft(ROUTER_DRAFT_KEY));
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  function updateText(value: string): void {
+    setText(value);
+    setComposerDraft(ROUTER_DRAFT_KEY, value);
+  }
+
+  useImperativeHandle(handleRef, () => ({
+    fill(value: string): void {
+      updateText(value);
+      const element = textareaRef.current;
+      if (!element) return;
+      element.focus();
+      requestAnimationFrame(() => element.setSelectionRange(value.length, value.length));
+    },
+  }));
 
   async function submit(): Promise<void> {
     const value = text.trim();
     if (!value || busy || running || !canSend) return;
-    if (await onSubmit(value)) setText("");
+    if (await onSubmit(value)) {
+      setText("");
+      clearComposerDraft(ROUTER_DRAFT_KEY);
+    }
   }
 
   return (
     <div className={canSend ? "composer" : "composer disabled"}>
       <textarea
+        ref={textareaRef}
         aria-label="消息"
         rows={2}
         value={text}
         maxLength={20000}
-        onChange={(event) => setText(event.target.value)}
+        onChange={(event) => updateText(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
             event.preventDefault();
@@ -540,6 +686,17 @@ function RouterComposer({
         ) : null}
         <span className="spacer" />
         <span className="composer-hint">Enter 发送 · Shift + Enter 换行</span>
+        {running ? (
+          <button
+            type="button"
+            className="danger sm composer-stop"
+            disabled={busy}
+            onClick={onStop}
+          >
+            <Square aria-hidden="true" />
+            停止
+          </button>
+        ) : null}
         {running ? <MoreMenu items={abortItems} label="执行操作" /> : null}
         <button
           type="button"

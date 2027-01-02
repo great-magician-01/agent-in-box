@@ -65,6 +65,8 @@ export interface ModelConnectionFormProps {
   onSaved(result: ModelConnectionSaveResult): void | Promise<void>;
   onCancel?(): void;
   onBusyChange?: ((busy: boolean) => void) | undefined;
+  /** Reports whether the form has edits that differ from its initial values. */
+  onDirtyChange?: ((dirty: boolean) => void) | undefined;
   submitLabel?: string | undefined;
   testLabel?: string | undefined;
   notice?: ReactNode;
@@ -149,6 +151,7 @@ export function ModelConnectionForm(props: ModelConnectionFormProps): React.JSX.
     onSaved,
     onCancel,
     onBusyChange,
+    onDirtyChange,
     submitLabel = "验证并保存",
     testLabel,
     notice,
@@ -191,6 +194,19 @@ export function ModelConnectionForm(props: ModelConnectionFormProps): React.JSX.
   const discoveryGeneration = useRef(0);
   const credentialGeneration = useRef(0);
   const [sessionSavedSlots, setSessionSavedSlots] = useState<ReadonlySet<string>>(() => new Set());
+  const dirty =
+    secret !== "" ||
+    presetId !== initial.presetId ||
+    id !== initial.id ||
+    baseUrl !== initial.baseUrl ||
+    workspaceId !== initial.workspaceId ||
+    apiType !== initial.api ||
+    credentialProviderId !== initial.credentialProviderId ||
+    credentialCapability !== initial.credentialCapability ||
+    enabled !== initial.enabled ||
+    model !== initial.model ||
+    manualImage !== initial.manualImage ||
+    JSON.stringify(models) !== JSON.stringify(initial.models);
   const feedbackRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(true);
   const baseId = useId();
@@ -205,6 +221,10 @@ export function ModelConnectionForm(props: ModelConnectionFormProps): React.JSX.
       discoveryGeneration.current += 1;
     };
   }, []);
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
 
   useEffect(() => {
     let active = true;
@@ -841,7 +861,8 @@ export function ModelConnectionForm(props: ModelConnectionFormProps): React.JSX.
             </>
           ) : (
             <small className="muted">
-              无鉴权网关首版只支持隧道模式，禁止直连档案。请求不读取也不发送密钥。
+              无需 API Key 的网关目前只能通过本机隧道访问，不能用于直连
+              Worker；请求不读取也不发送密钥。
             </small>
           )}
         </div>
@@ -859,7 +880,7 @@ export function ModelConnectionForm(props: ModelConnectionFormProps): React.JSX.
               list={datalistId}
               value={model}
               disabled={busy}
-              placeholder="手填模型 ID，或拉取后点选"
+              placeholder="手填模型 ID，或获取模型列表后点选"
               autoComplete="off"
               spellCheck={false}
               onChange={(event) => {
@@ -889,7 +910,7 @@ export function ModelConnectionForm(props: ModelConnectionFormProps): React.JSX.
               onClick={() => void fetchDiscovered()}
             >
               <CloudDownload aria-hidden="true" />
-              {discovering ? "拉取中…" : discovered ? "重新拉取" : "拉取模型"}
+              {discovering ? "获取中…" : discovered ? "重新获取" : "获取模型列表"}
             </button>
           </div>
           <div className="mc-image-line">
@@ -909,7 +930,7 @@ export function ModelConnectionForm(props: ModelConnectionFormProps): React.JSX.
 
       {discoverError && (
         <p className="notice warn mc-discover-error" role="alert">
-          没有拉取到模型列表：{discoverError}。可以继续手动填写模型 ID。
+          没有获取到模型列表：{discoverError}。可以继续手动填写模型 ID。
         </p>
       )}
 
@@ -918,19 +939,19 @@ export function ModelConnectionForm(props: ModelConnectionFormProps): React.JSX.
           className="mc-discovered"
           data-testid="model-discovered-list"
           role="region"
-          aria-label="已拉取的模型"
+          aria-label="已获取的模型"
         >
           <div className="mc-discovered-head">
             <span>
               {discovered.length
-                ? `已拉取到 ${discovered.length} 个模型，点击填入`
+                ? `已获取 ${discovered.length} 个模型，点击填入`
                 : "服务商返回了空的模型列表，请手动填写模型 ID"}
             </span>
             {discovered.length > FILTERABLE_COUNT && (
               <input
                 type="search"
                 className="input mc-filter"
-                aria-label="筛选已拉取的模型"
+                aria-label="筛选已获取的模型"
                 placeholder="筛选模型"
                 value={filter}
                 onChange={(event) => setFilter(event.target.value)}
@@ -1010,9 +1031,9 @@ export function ModelConnectionForm(props: ModelConnectionFormProps): React.JSX.
             {authenticated && (
               <>
                 <label className="field">
-                  <span>直连 Worker 凭据</span>
+                  <span>直连 Worker 时的密钥用法</span>
                   <Select
-                    aria-label="直连 Worker 凭据"
+                    aria-label="直连 Worker 时的密钥用法"
                     value={credentialCapability}
                     disabled={busy}
                     onChange={(event) => {
@@ -1024,15 +1045,19 @@ export function ModelConnectionForm(props: ModelConnectionFormProps): React.JSX.
                       clearTransientFeedback();
                     }}
                   >
-                    <option value="main_only">仅主密钥</option>
+                    <option value="main_only">只用主密钥</option>
                     <option value="scoped">可签发子密钥</option>
                   </Select>
+                  <small className="muted">
+                    直连 Worker
+                    时：选「可签发子密钥」只有随时可吊销的子密钥会交给远程进程，主密钥仍留在这台电脑；选「只用主密钥」则会把主密钥交给云端进程使用。
+                  </small>
                 </label>
                 <label className="field">
-                  <span>密钥引用 ID</span>
+                  <span>密钥名称（密钥引用 ID）</span>
                   <input
                     className="input"
-                    aria-label="密钥引用 ID"
+                    aria-label="密钥名称（密钥引用 ID）"
                     value={credentialProviderId}
                     disabled={busy}
                     placeholder={id || "默认与服务商 ID 相同"}
@@ -1046,7 +1071,8 @@ export function ModelConnectionForm(props: ModelConnectionFormProps): React.JSX.
                     }}
                   />
                   <small className="muted">
-                    {keyImpact || "仅在需要共享其他已保存密钥时修改。"}
+                    {keyImpact ||
+                      "仅当多个服务商共用同一份已保存密钥时才需要修改，通常保持默认即可。"}
                   </small>
                 </label>
               </>
@@ -1085,7 +1111,11 @@ export function ModelConnectionForm(props: ModelConnectionFormProps): React.JSX.
             </div>
           )}
 
-          <ProviderModels models={models} onChange={handleModelsChange} idLabel="白名单模型 ID" />
+          <ProviderModels
+            models={models}
+            onChange={handleModelsChange}
+            idLabel="模型列表中的模型 ID"
+          />
         </div>
       </details>
 
@@ -1149,9 +1179,9 @@ export function ModelConnectionForm(props: ModelConnectionFormProps): React.JSX.
 
       <ConfirmDialog
         open={discoveryConfirm}
-        title="确认拉取模型列表？"
+        title="确认获取模型列表？"
         description={`将向 ${baseUrl.trim()} 发送引用 ${effectiveCredentialId} 对应的已保存密钥以读取模型列表。请确认该地址可信。${keyImpact}`}
-        confirmLabel="确认拉取"
+        confirmLabel="确认获取"
         busy={discovering}
         onConfirm={() => {
           setDiscoveryConfirm(false);

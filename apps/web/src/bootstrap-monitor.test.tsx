@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BootstrapState, DesktopBridge } from "@agent-in-box/protocol";
 
@@ -22,6 +22,7 @@ vi.mock("./api", () => ({
 }));
 
 import { BootstrapMonitor } from "./BootstrapMonitor";
+import { BOOTSTRAP_STATE_EVENT } from "./bootstrapEvents";
 
 function bootstrapState(overrides: Partial<BootstrapState> = {}): BootstrapState {
   return {
@@ -175,6 +176,27 @@ describe("BootstrapMonitor", () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(bridge.vm.installQemu).not.toHaveBeenCalled();
     expect(bridge.vm.restartSupervisor).not.toHaveBeenCalled();
+  });
+
+  it("appears when the VM page starts the bootstrap while the banner is mounted idle", async () => {
+    render(<BootstrapMonitor bridge={null} showNotStarted={false} />);
+    await waitFor(() => expect(mocks.bootstrap).toHaveBeenCalled());
+    expect(screen.queryByRole("list", { name: "虚拟机自动准备进度" })).toBeNull();
+
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(BOOTSTRAP_STATE_EVENT, {
+          detail: bootstrapState({
+            status: "running",
+            stage: "preparing_image",
+            progress: { message: "正在下载系统镜像" },
+          }),
+        }),
+      );
+    });
+
+    expect(await screen.findByRole("list", { name: "虚拟机自动准备进度" })).toBeTruthy();
+    expect(screen.getAllByText("正在下载系统镜像").length).toBeGreaterThan(0);
   });
 
   it("shows real handshake self-check failure and retries from current step", async () => {

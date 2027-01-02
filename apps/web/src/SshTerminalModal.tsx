@@ -5,6 +5,7 @@ import { PlugZap, RefreshCw, Square, X } from "lucide-react";
 import type { SshTerminalSession } from "@agent-in-box/protocol";
 import { api } from "./api";
 import { useSshHostKeyTrust } from "./SshTofuDialog";
+import { useModalFocusTrap } from "./useModalFocus";
 import type { SshTerminalStatus } from "./SshTerminal";
 
 const SshTerminal = lazy(() =>
@@ -47,7 +48,9 @@ export function SshTerminalModal({
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [connectNonce, setConnectNonce] = useState(0);
-  const panelRef = useRef<HTMLDivElement | null>(null);
+  // Trap Tab / Shift+Tab inside the dialog without binding Escape (Esc goes to
+  // the PTY). The modal is portaled outside #root, so #root is inert while open.
+  const panelRef = useModalFocusTrap<HTMLDivElement>(true, { inertRoot: true });
   const activeSessionRef = useRef<SshTerminalSession | null>(null);
   const trust = useSshHostKeyTrust();
   const { runProtected } = trust;
@@ -92,16 +95,6 @@ export function SshTerminalModal({
       releaseActiveSession();
     };
   }, [targetId, connectNonce, releaseActiveSession, runProtected]);
-
-  // Focus on open and restore trigger focus on close; intentionally no Escape
-  // listener so Esc keystrokes always go to the PTY.
-  useEffect(() => {
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    panelRef.current?.focus();
-    return () => {
-      previous?.focus();
-    };
-  }, []);
 
   function disconnectAndRelease(): void {
     releaseActiveSession();
